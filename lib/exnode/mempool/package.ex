@@ -89,17 +89,15 @@ defmodule Exnode.Mempool.Package do
   (`AcceptMultipleTransactionsAndCleanup` with `PackageTestAccept` args).
   Returns a package result.
   """
-  def test_accept(state, txs, chain) do
+  def test_accept(state, txs, chain, opts \\ []) do
+    verify = Keyword.get(opts, :verify, &Exnode.Kernel.verify_tx_all/3)
+
     {res, _} =
       multi(
         state,
         txs,
         chain,
-        Accept.normalize_args(
-          test_accept: true,
-          allow_replacement: false,
-          allow_sibling_eviction: false
-        )
+        Accept.normalize_args(mode: :package_test, verify: verify)
       )
 
     res
@@ -107,15 +105,19 @@ defmodule Exnode.Mempool.Package do
 
   @doc """
   Core `ProcessNewPackage(test_accept = false)` (`AcceptPackage` with
-  `PackageChildWithParents` args). Returns `{package_result, state}`.
+  `PackageChildWithParents` args). Supports `:verify` (script verifier function)
+  and `:max_feerate` (Core `client_maxfeerate`). Returns `{package_result, state}`.
   """
   # Core: MemPoolAccept::AcceptPackage (validation.cpp)
-  def accept(state, txs, chain) do
+  def accept(state, txs, chain, opts \\ []) do
+    verify = Keyword.get(opts, :verify, &Exnode.Kernel.verify_tx_all/3)
+    max_feerate = Keyword.get(opts, :max_feerate)
+
     args =
       Accept.normalize_args(
-        package_submission: true,
-        package_feerates: true,
-        allow_sibling_eviction: false
+        mode: :package_multi,
+        verify: verify,
+        max_feerate: if(max_feerate != nil and max_feerate > 0, do: {:package, max_feerate})
       )
 
     cond do
@@ -143,15 +145,7 @@ defmodule Exnode.Mempool.Package do
                  state}
 
               true ->
-                # AcceptSubPackage({tx}) with SingleInPackageAccept args.
-                single_args = [
-                  test_accept: false,
-                  package_submission: true,
-                  allow_replacement: true,
-                  allow_sibling_eviction: true
-                ]
-
-                case Accept.accept(state, tx, chain, single_args) do
+                case accept_single_in_package(state, tx, chain, verify, max_feerate) do
                   {:ok, res, state} ->
                     {Map.put(final, tx.wtxid, {:valid, res}), nonfinal, quit, eval, state}
 
@@ -168,17 +162,36 @@ defmodule Exnode.Mempool.Package do
 
         {multi_res, state} =
           cond do
-            quit_early -> {%{state: {:tx, "transaction failed", nil}, txs: %{}}, state}
-            to_eval == [] -> {%{state: :ok, txs: %{}}, state}
-            true -> multi(state, to_eval, chain, args)
+            quit_early ->
+              {%{state: {:tx, "transaction failed", nil}, txs: %{}}, state}
+
+            to_eval == [] ->
+              {%{state: :ok, txs: %{}}, state}
+
+            length(to_eval) == 1 ->
+              [only] = to_eval
+
+              case accept_single_in_package(state, only, chain, verify, max_feerate) do
+                {:ok, res, state} ->
+                  {%{state: :ok, txs: %{only.wtxid => {:valid, res}}}, state}
+
+                {:error, e, state} ->
+                  {%{
+                     state: {:tx, "transaction failed", nil},
+                     txs: %{only.wtxid => {:invalid, e}}
+                   }, state}
+              end
+
+            true ->
+              multi(state, to_eval, chain, args)
           end
 
         state = Accept.limit_size(state, chain.now)
+        # Core AcceptPackage (validation.cpp): TX_MEMPOOL_POLICY on package eviction.
+        full = Accept.err(:mempool_policy, "mempool full")
 
         {pkg_state, results} =
           Enum.reduce(txs, {multi_res.state, %{}}, fn tx, {ps, acc} ->
-            full = Accept.err(:mempool_policy, "mempool full")
-
             cond do
               Map.has_key?(multi_res.txs, tx.wtxid) ->
                 case multi_res.txs[tx.wtxid] do
@@ -210,6 +223,29 @@ defmodule Exnode.Mempool.Package do
         # A tx that failed alone counts as a package failure only if package
         # evaluation did not rescue it: AcceptPackage's quit_early state.
         {%{state: pkg_state, txs: results}, state}
+    end
+  end
+
+  defp accept_single_in_package(state, tx, chain, verify, max_feerate) do
+    single_args =
+      Accept.normalize_args(
+        mode: :single_in_package,
+        verify: verify,
+        max_feerate: if(max_feerate != nil and max_feerate > 0, do: {:package, max_feerate})
+      )
+
+    case Accept.accept(state, tx, chain, single_args) do
+      {:ok, res, state} ->
+        res =
+          Map.merge(res, %{
+            effective_feerate: div(res.fee * 1000, res.vsize),
+            effective_includes: [tx.wtxid]
+          })
+
+        {:ok, res, state}
+
+      {:error, e, state} ->
+        {:error, e, state}
     end
   end
 
@@ -279,9 +315,17 @@ defmodule Exnode.Mempool.Package do
              else: cluster_limits(state.pool, wss)
            ),
          :ok <- unspent_dust(txs, state),
-         :ok <- scripts(wss, chain) do
+         :ok <- scripts(wss, chain, args.verify) do
+      pkg_rate = div(total_fee * 1000, total_vsize)
+      pkg_includes = Enum.map(wss, & &1.tx.wtxid)
+
       results =
         Map.new(wss, fn ws ->
+          {eff_rate, includes} =
+            if args.package_feerates,
+              do: {pkg_rate, pkg_includes},
+              else: {div(ws.fee * 1000, ws.vsize), [ws.tx.wtxid]}
+
           {ws.tx.wtxid,
            {:valid,
             %{
@@ -289,7 +333,9 @@ defmodule Exnode.Mempool.Package do
               wtxid: ws.tx.wtxid,
               vsize: ws.vsize,
               fee: ws.fee,
-              replaced: MapSet.to_list(all_conflicts)
+              replaced: MapSet.to_list(all_conflicts),
+              effective_feerate: eff_rate,
+              effective_includes: includes
             }}}
         end)
 
@@ -346,9 +392,9 @@ defmodule Exnode.Mempool.Package do
     end
   end
 
-  defp scripts(wss, chain) do
+  defp scripts(wss, chain, verify) do
     Enum.find_value(wss, :ok, fn ws ->
-      case Accept.script_checks(ws, chain) do
+      case Accept.script_checks(ws, chain, verify) do
         :ok ->
           nil
 

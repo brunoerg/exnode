@@ -55,12 +55,99 @@ defmodule Exnode.Mempool.Accept do
   """
   def new_fee_state, do: %{rolling: 0.0, last_update: 0, block_since_bump: false}
 
+  @type mode ::
+          :single
+          | :test_single
+          | :reorg_readd
+          | :single_in_package
+          | :package_multi
+          | :package_test
+
+  @doc """
+  Pure total policy table mapping each canonical `MemPoolAccept` mode to its
+  boolean flags (Core `ATMPArgs` constructors in `validation.cpp`).
+  """
+  @spec mode_policy(mode()) :: %{
+          test_accept: boolean(),
+          bypass_limits: boolean(),
+          allow_replacement: boolean(),
+          allow_sibling_eviction: boolean(),
+          package_feerates: boolean(),
+          package_submission: boolean()
+        }
+  def mode_policy(:single) do
+    %{
+      test_accept: false,
+      bypass_limits: false,
+      allow_replacement: true,
+      allow_sibling_eviction: true,
+      package_feerates: false,
+      package_submission: false
+    }
+  end
+
+  def mode_policy(:test_single) do
+    %{
+      test_accept: true,
+      bypass_limits: false,
+      allow_replacement: true,
+      allow_sibling_eviction: true,
+      package_feerates: false,
+      package_submission: false
+    }
+  end
+
+  def mode_policy(:reorg_readd) do
+    %{
+      test_accept: false,
+      bypass_limits: true,
+      allow_replacement: true,
+      allow_sibling_eviction: true,
+      package_feerates: false,
+      package_submission: false
+    }
+  end
+
+  def mode_policy(:single_in_package) do
+    %{
+      test_accept: false,
+      bypass_limits: false,
+      allow_replacement: true,
+      allow_sibling_eviction: true,
+      package_feerates: false,
+      package_submission: true
+    }
+  end
+
+  def mode_policy(:package_multi) do
+    %{
+      test_accept: false,
+      bypass_limits: false,
+      allow_replacement: true,
+      allow_sibling_eviction: false,
+      package_feerates: true,
+      package_submission: true
+    }
+  end
+
+  def mode_policy(:package_test) do
+    %{
+      test_accept: true,
+      bypass_limits: false,
+      allow_replacement: false,
+      allow_sibling_eviction: false,
+      package_feerates: false,
+      package_submission: false
+    }
+  end
+
   # --- single transaction ------------------------------------------------------
 
   @doc """
-  Core `AcceptToMemoryPool` for one tx. Options: `:test_accept`,
-  `:bypass_limits` (re-adding a disconnected block's txs), `:allow_replacement`
-  (default true), `:allow_sibling_eviction` (default true).
+  Core `AcceptToMemoryPool` for one tx. Options: `:mode` (see `mode_policy/1`),
+  `:test_accept`, `:bypass_limits` (re-adding a disconnected block's txs),
+  `:allow_replacement` (default true), `:allow_sibling_eviction` (default true),
+  `:verify` (script verifier function, defaults to `Exnode.Kernel.verify_tx_all/3`).
   `state` is `%{pool, fees, opts}`.
   """
   # Core: MemPoolAccept::AcceptSingleTransactionInternal (validation.cpp)
@@ -68,7 +155,7 @@ defmodule Exnode.Mempool.Accept do
     args = normalize_args(args)
 
     case prepare(state, tx, chain, args) do
-      {:ok, ws} -> complete(state, ws, verify_scripts(ws, chain), chain, args)
+      {:ok, ws} -> complete(state, ws, verify_scripts(ws, chain, args.verify), chain, args)
       {:error, e} -> {:error, e, state}
     end
   end
@@ -82,8 +169,11 @@ defmodule Exnode.Mempool.Accept do
   def prepare(state, tx, chain, args) do
     with {:ok, ws} <- pre_checks(state, tx, chain, args),
          {:ok, ws} <-
-           if(ws.conflicts != MapSet.new(), do: replacement_checks(state, ws), else: {:ok, ws}),
-         :ok <- cluster_limits(state.pool, ws),
+           if(ws.conflicts != MapSet.new(),
+             do: replacement_checks(state, ws, args.bypass_limits),
+             else: {:ok, ws}
+           ),
+         :ok <- if(not args.bypass_limits, do: cluster_limits(state.pool, ws), else: :ok),
          :ok <- disjoint_ancestors(state.pool, ws),
          :ok <-
            if(not args.bypass_limits,
@@ -134,21 +224,24 @@ defmodule Exnode.Mempool.Accept do
   end
 
   @doc false
-  def normalize_args(args),
-    do:
-      Map.merge(
-        %{
-          test_accept: false,
-          bypass_limits: false,
-          allow_replacement: true,
-          allow_sibling_eviction: true,
-          package_feerates: false,
-          package_submission: false,
-          package_coins: %{},
-          max_feerate: nil
-        },
-        Map.new(args)
-      )
+  def normalize_args(mode) when is_atom(mode), do: normalize_args(mode: mode)
+
+  def normalize_args(args) do
+    {mode, rest} =
+      case Map.new(args) do
+        %{mode: m} = map -> {m, Map.delete(map, :mode)}
+        map -> {:single, map}
+      end
+
+    mode
+    |> mode_policy()
+    |> Map.merge(%{
+      package_coins: %{},
+      max_feerate: nil,
+      verify: &Exnode.Kernel.verify_tx_all/3
+    })
+    |> Map.merge(rest)
+  end
 
   @doc false
   def err(result, reason, detail \\ nil), do: %{result: result, reason: reason, detail: detail}
@@ -253,19 +346,31 @@ defmodule Exnode.Mempool.Accept do
                do: check_fee_rate(state, vsize, fee, chain.now),
                else: :ok
              ),
-           :ok <-
-             if(
-               args.max_feerate != nil and args.max_feerate > 0 and
-                 fee > Policy.fee_for(args.max_feerate, vsize),
-               do: {:error, err(:mempool_policy, "max-fee-exceeded")},
-               else: :ok
-             ),
+           :ok <- check_max_feerate(args.max_feerate, fee, vsize),
            {:ok, ws} <-
              if(not args.bypass_limits, do: single_truc_checks(pool, ws, args), else: {:ok, ws}) do
         {:ok, ws}
       end
     end
   end
+
+  defp check_max_feerate(nil, _fee, _vsize), do: :ok
+  defp check_max_feerate(0, _fee, _vsize), do: :ok
+  defp check_max_feerate({:package, r}, _fee, _vsize) when r in [nil, 0], do: :ok
+
+  defp check_max_feerate({:package, rate}, fee, vsize) when rate > 0 do
+    if fee * 1000 > rate * vsize,
+      do: {:error, err(:mempool_policy, "max feerate exceeded", "")},
+      else: :ok
+  end
+
+  defp check_max_feerate(rate, fee, vsize) when is_number(rate) and rate > 0 do
+    if fee > Policy.fee_for(rate, vsize),
+      do: {:error, err(:mempool_policy, "max-fee-exceeded")},
+      else: :ok
+  end
+
+  defp check_max_feerate(_rate, _fee, _vsize), do: :ok
 
   defp tag(:ok, _), do: :ok
   defp tag({:error, reason}, result), do: {:error, err(result, reason)}
@@ -528,7 +633,7 @@ defmodule Exnode.Mempool.Accept do
   # --- RBF (policy/rbf.cpp) ----------------------------------------------------
 
   # Core: MemPoolAccept::ReplacementChecks
-  defp replacement_checks(%{pool: pool, opts: opts}, ws) do
+  defp replacement_checks(%{pool: pool, opts: opts}, ws, bypass_limits?) do
     clusters = ws.conflicts |> Enum.map(&Pool.cluster(pool, &1)) |> Enum.uniq() |> length()
     suffix = if ws.sibling_eviction, do: " (including sibling eviction)", else: ""
 
@@ -565,7 +670,7 @@ defmodule Exnode.Mempool.Accept do
           staged = Pool.stage(pool, [ws.entry], all)
 
           cond do
-            staged.oversized ->
+            staged.oversized and not bypass_limits? ->
               {:error, err(:mempool_policy, "too-large-cluster", "")}
 
             true ->
@@ -629,15 +734,16 @@ defmodule Exnode.Mempool.Accept do
   # Core: PolicyScriptChecks then ConsensusScriptChecks. Both run with the
   # tip's consensus flags here (the kernel has no policy flags).
   @doc false
-  def script_checks(ws, chain), do: script_verdict(ws, verify_scripts(ws, chain))
+  def script_checks(ws, chain, verify \\ &Exnode.Kernel.verify_tx_all/3),
+    do: script_verdict(ws, verify_scripts(ws, chain, verify))
 
   @doc "The kernel call the script checks make: `{raw_tx, spent_outputs, flags}`."
   def script_input(ws, chain),
     do: {ws.tx.raw, for(c <- ws.coins, do: {c.script_pubkey, c.value}), chain.flags}
 
-  defp verify_scripts(ws, chain) do
+  defp verify_scripts(ws, chain, verify) do
     {raw, spent, flags} = script_input(ws, chain)
-    Exnode.Kernel.verify_tx_all(raw, spent, flags)
+    verify.(raw, spent, flags)
   end
 
   @doc false

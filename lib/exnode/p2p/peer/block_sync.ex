@@ -8,7 +8,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
   import Bitwise
   require Logger
 
-  alias Exnode.Chain.{HeaderIndex, Headers}
+  alias Exnode.Chain.{HeaderIndex, Headers, Outcome}
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Codec.Block
   alias Exnode.Consensus.Pow
@@ -286,21 +286,9 @@ defmodule Exnode.P2P.Peer.BlockSync do
 
   @doc "Core `MaybePunishNodeForBlock`."
   def maybe_punish_for_block(data, result, msg, via_compact \\ false) do
-    case result do
-      r when r in [:crash, :quarantined] ->
-        {:ok, data}
-
-      r when r in [:consensus, :mutated] ->
-        if via_compact, do: {:ok, data}, else: Peer.misbehaving(data, msg)
-
-      r when r in [:invalid_header, :invalid_prev, :missing_prev] ->
-        Peer.misbehaving(data, msg)
-
-      :cached_invalid ->
-        if data.inbound or via_compact, do: {:ok, data}, else: Peer.misbehaving(data, msg)
-
-      _ ->
-        {:ok, data}
+    case Outcome.peer_action(result, data.inbound, via_compact) do
+      :misbehaving -> Peer.misbehaving(data, msg)
+      :ignore -> {:ok, data}
     end
   end
 

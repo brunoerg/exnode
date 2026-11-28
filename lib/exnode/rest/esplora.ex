@@ -841,24 +841,65 @@ defmodule Exnode.REST.Esplora do
         _ -> nil
       end
 
-    chain_txids =
-      if start == :none,
-        do: [],
-        else:
-          Scripthash.history_page(ctx(opts).scripthash_index, sh, start, 25)
-          |> Enum.map(&{&1.height, &1.pos, &1.txid})
-          |> Enum.uniq()
-          |> Enum.map(&elem(&1, 2))
+    found_chain =
+      if start == :none do
+        []
+      else
+        collect_chain_page(opts, sh, start, 25, 16, [])
+      end
 
-    # Two mempool calls for the page: its confirmed txs (normally none is
-    # in the mempool), then the txs its inputs spend.
-    in_mempool = mempool_txs(opts, chain_txids, nil)
-    page = mem ++ Enum.map(chain_txids, &find_tx(opts, &1, in_mempool))
+    page = mem ++ found_chain
 
     known =
       mempool_txs(opts, for(f <- page, i <- tx_of(f).inputs, uniq: true, do: i.prev_hash), nil)
 
     Enum.map(page, &tx_json(opts, &1, known))
+  end
+
+  # Collects up to `need` active, archive-present confirmed transactions,
+  # advancing past stale rows left behind during a reorg rewind window so
+  # clients never receive a prematurely truncated page.
+  defp collect_chain_page(_opts, _sh, _start, need, _steps, acc) when need <= 0,
+    do: Enum.reverse(acc)
+
+  defp collect_chain_page(_opts, _sh, _start, _need, 0, acc), do: Enum.reverse(acc)
+
+  defp collect_chain_page(opts, sh, start, need, steps, acc) do
+    rows = Scripthash.history_page(ctx(opts).scripthash_index, sh, start, 25)
+
+    if rows == [] do
+      Enum.reverse(acc)
+    else
+      raw_distinct =
+        rows
+        |> Enum.map(&{&1.height, &1.pos, &1.txid})
+        |> Enum.uniq()
+
+      active = active_index_blocks(opts, tip_entry(opts), rows)
+
+      chain_txids =
+        raw_distinct
+        |> Enum.filter(fn {h, _pos, _txid} -> Map.has_key?(active, h) end)
+        |> Enum.map(&elem(&1, 2))
+
+      in_mempool = mempool_txs(opts, chain_txids, nil)
+
+      found =
+        chain_txids
+        |> Enum.map(&find_tx(opts, &1, in_mempool))
+        |> Enum.reject(&is_nil/1)
+
+      taken = Enum.take(found, need)
+      acc = Enum.reverse(taken, acc)
+      remaining = need - length(taken)
+
+      if remaining <= 0 or length(raw_distinct) < 25 do
+        Enum.reverse(acc)
+      else
+        {last_h, last_pos, _} = List.last(raw_distinct)
+        collect_chain_page(opts, sh, {last_h, last_pos}, remaining, steps - 1, acc)
+      end
+    end
   end
 
   # `{height, pos}` of a tx in the script's confirmed history, or :none.
