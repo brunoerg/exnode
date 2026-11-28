@@ -2199,7 +2199,7 @@ defmodule Exnode.Chain.State do
             unique_txids: unique_txids?(st, entry)
           )
 
-        View.put_tip(st.view, Archive.tip(a), a.batch.txindex)
+        View.put_tip(st.view, Archive.tip(a), Enum.map(block.txs, & &1.txid))
         a
       end)
 

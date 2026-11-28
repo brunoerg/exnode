@@ -14,7 +14,7 @@ defmodule Exnode.Chain.View do
   * slot 1 (`@ibd_done_slot`): `0` while still in IBD, `1` once finished
     (latched lock-free by any reader via `:atomics.put/3`);
   * slot 2 (`@active_gen_slot`): monotonic seqlock counter for lock-free
-    active-chain coin reads (Plan 02).
+    active-chain coin reads.
   """
 
   alias Exnode.Archive
@@ -30,8 +30,9 @@ defmodule Exnode.Chain.View do
   @doc "Creates the `:protected` `:chain_view` ETS table and publishes it if `name` is given."
   def new(kv, name \\ nil) do
     t = :ets.new(:chain_view, [:set, :protected, read_concurrency: true])
+    batch_txs = :ets.new(:chain_view_batch_txs, [:set, :protected, read_concurrency: true])
     atomics = :atomics.new(2, [])
-    :ets.insert(t, [{:kv, kv}, {:halted, false}, {:atomics, atomics}])
+    :ets.insert(t, [{:kv, kv}, {:halted, false}, {:atomics, atomics}, {:batch_txs, batch_txs}])
     if name, do: Runtime.put_handle({@handle_ns, name}, t)
     t
   end
@@ -101,8 +102,8 @@ defmodule Exnode.Chain.View do
         do_resolve_active(view, ops, retries - 1)
       else
         case lookup_active_snapshot(view) do
-          {:ok, tip, reader, overlay, batch_txids} ->
-            case resolve_with_overlay(reader, overlay, batch_txids, ops) do
+          {:ok, tip, reader, overlay, batch_txs} ->
+            case resolve_with_overlay(reader, overlay, batch_txs, ops) do
               :busy ->
                 :erlang.yield()
                 do_resolve_active(view, ops, retries - 1)
@@ -122,8 +123,9 @@ defmodule Exnode.Chain.View do
         end
       end
     rescue
-      # View or reader ETS tables (:chain_view / :archive_chain / :archive_onchain)
-      # can vanish mid-read if Chain.State restarts; fall back cleanly.
+      # View or reader ETS tables (:chain_view / :chain_view_batch_txs /
+      # :archive_chain / :archive_onchain) can vanish mid-read if Chain.State
+      # restarts; fall back cleanly.
       ArgumentError -> :retry
     end
   end
@@ -132,8 +134,8 @@ defmodule Exnode.Chain.View do
     with [{:tip, tip}] <- :ets.lookup(view, :tip),
          [{:reader, reader}] <- :ets.lookup(view, :reader),
          [{:overlay, overlay}] when overlay != nil <- :ets.lookup(view, :overlay),
-         [{:batch_txids, batch_txids}] <- :ets.lookup(view, :batch_txids) do
-      {:ok, tip, reader, overlay, batch_txids}
+         [{:batch_txs, batch_txs}] <- :ets.lookup(view, :batch_txs) do
+      {:ok, tip, reader, overlay, batch_txs}
     else
       _ -> :unavailable
     end
@@ -141,9 +143,9 @@ defmodule Exnode.Chain.View do
     ArgumentError -> :unavailable
   end
 
-  defp resolve_with_overlay(_reader, _overlay, _batch_txids, []), do: {:ok, %{}}
+  defp resolve_with_overlay(_reader, _overlay, _batch_txs, []), do: {:ok, %{}}
 
-  defp resolve_with_overlay(reader, overlay, batch_txids, ops) do
+  defp resolve_with_overlay(reader, overlay, batch_txs, ops) do
     case Enum.reduce_while(ops, {:ok, %{}, []}, fn {txid, _} = op, {:ok, known, rest} ->
            case Overlay.try_lookup(overlay, op) do
              {:ok, coin} ->
@@ -152,11 +154,10 @@ defmodule Exnode.Chain.View do
              :spent ->
                {:cont, {:ok, Map.put(known, op, :missing), rest}}
 
-             :unknown when is_map_key(batch_txids, txid) ->
-               {:cont, {:ok, Map.put(known, op, :missing), rest}}
-
              :unknown ->
-               {:cont, {:ok, known, [op | rest]}}
+               if :ets.member(batch_txs, txid),
+                 do: {:cont, {:ok, Map.put(known, op, :missing), rest}},
+                 else: {:cont, {:ok, known, [op | rest]}}
 
              :busy ->
                {:halt, :busy}
@@ -225,35 +226,49 @@ defmodule Exnode.Chain.View do
 
   @doc false
   def publish(view, %Archive{} = a) do
+    batch_txs = :ets.lookup_element(view, :batch_txs, 2)
+
+    cond do
+      map_size(a.batch.txindex) == 0 ->
+        :ets.delete_all_objects(batch_txs)
+
+      :ets.info(batch_txs, :size) == 0 ->
+        :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
+
+      true ->
+        :ok
+    end
+
     :ets.insert(view, [
       {:tip, Archive.tip(a)},
       {:committed, Archive.committed_tip(a).height},
       {:reader, Archive.reader(a)},
-      {:overlay, Overlay.hint(a.overlay)},
-      {:batch_txids, a.batch.txindex}
+      {:overlay, Overlay.hint(a.overlay)}
     ])
 
     :ok
   end
 
   @doc false
-  def put_tip(view, tip, batch_txids \\ nil) do
-    if batch_txids == nil do
-      :ets.insert(view, {:tip, tip})
-    else
-      :ets.insert(view, [{:tip, tip}, {:batch_txids, batch_txids}])
+  def put_tip(view, tip, new_txids \\ nil) do
+    if is_list(new_txids) and new_txids != [] do
+      batch_txs = :ets.lookup_element(view, :batch_txs, 2)
+      :ets.insert(batch_txs, Enum.map(new_txids, &{&1}))
     end
 
+    :ets.insert(view, {:tip, tip})
     :ok
   end
 
   @doc false
   def put_committed(view, %Archive{} = a) do
+    batch_txs = :ets.lookup_element(view, :batch_txs, 2)
+    :ets.delete_all_objects(batch_txs)
+
     :ets.insert(view, [
       {:committed, Archive.committed_tip(a).height},
       {:reader, Archive.reader(a)},
-      {:overlay, Overlay.hint(a.overlay)},
-      {:batch_txids, a.batch.txindex}
+      {:overlay, Overlay.hint(a.overlay)}
     ])
 
     :ok

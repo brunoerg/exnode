@@ -246,7 +246,7 @@ defmodule Exnode.Mempool.ActiveViewRaceTest do
     view = View.new(kv)
     ref_view = View.view(cs_name)
     # Populate local view from live archive view, then simulate a mid-mutation crash.
-    for k <- [:tip, :reader, :overlay, :batch_txids],
+    for k <- [:tip, :reader, :overlay],
         [{^k, v}] <- [:ets.lookup(ref_view, k)],
         do: :ets.insert(view, {k, v})
 
