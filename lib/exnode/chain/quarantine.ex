@@ -94,7 +94,18 @@ defmodule Exnode.Chain.Quarantine do
           "poisoned scan returned #{length(hashes)} row(s), expected #{expected}"
         )
 
-      _ ->
+      {:ok, <<_::32>>} ->
+        :ok
+
+      {:ok, bad} ->
+        StorageError.raise_and_latch!(
+          kv.guard,
+          :quarantine,
+          {:corrupt_poisoned_count, byte_size(bad)},
+          "corrupt poisoned_count metadata (#{byte_size(bad)} bytes)"
+        )
+
+      :not_found ->
         :ok
     end
 

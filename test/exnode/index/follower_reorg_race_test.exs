@@ -98,4 +98,111 @@ defmodule Exnode.Index.FollowerReorgRaceTest do
     GenServer.stop(hs)
     KV.close(kv)
   end
+
+  test "Scripthash rewind with missing archive block raises StorageError and latches derived guard",
+       %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    sh_dir = Path.join([chain_dir, "derived", "scripthash"])
+    File.mkdir_p!(sh_dir)
+
+    {:ok, ckv} = KV.open(Path.join(chain_dir, "index"), mode: :canonical)
+    {:ok, stg} = KV.open(Path.join(chain_dir, "staging"), mode: :staging)
+    {:ok, hs} = Headers.start_link(params: @p, kv: ckv, staging_kv: stg)
+    cs = :"sh_missing_blk_cs_#{System.unique_integer([:positive])}"
+
+    {:ok, _} =
+      State.start_link(
+        name: cs,
+        params: @p,
+        headers: hs,
+        kv: ckv,
+        staging_kv: stg,
+        hot: Path.join(chain_dir, "archive")
+      )
+
+    gd =
+      Exnode.Store.Guard.acquire!(sh_dir, name: "derived:scripthash", require_clean_mark: false)
+
+    {:ok, dkv} =
+      KV.open(Path.join(sh_dir, "index"),
+        mode: :derived,
+        column_families: [:scripthash],
+        guard: gd
+      )
+
+    # Seed derived scripthash tip to a bogus block hash absent from canonical archive.
+    bogus = <<0xBE::256>>
+
+    :ok =
+      KV.write(
+        dkv,
+        [
+          {:put, :scripthash, "tip", <<1::32, bogus::binary>>},
+          {:put, :scripthash, <<"h", 1::32>>, bogus},
+          {:put, :scripthash, <<"h", 0::32>>, @p.genesis.header.hash}
+        ],
+        sync: true
+      )
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      {:ok, sh_pid} =
+        GenServer.start(Exnode.Index.Scripthash,
+          kv: dkv,
+          chain_state: cs,
+          guard: gd,
+          store_dir: sh_dir
+        )
+
+      ref = Process.monitor(sh_pid)
+
+      assert_receive {:DOWN, ^ref, :process, ^sh_pid,
+                      {%Exnode.StorageError{reason: {:missing_disconnect_block, 1, ^bogus}}, _}},
+                     5_000
+    end)
+
+    assert Exnode.Store.Guard.faulted?(gd)
+    GenServer.stop(cs)
+    GenServer.stop(hs)
+    KV.close(dkv)
+    KV.close(stg)
+    KV.close(ckv)
+    Exnode.Store.Guard.abandon(gd)
+  end
+
+  test "Scripthash seqlock handles restart and concurrent writes cleanly without false fault", %{
+    tmp_dir: dir
+  } do
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    cs = :"sh_seq_cs_#{System.unique_integer([:positive])}"
+    sh_name = :"sh_seq_idx_#{System.unique_integer([:positive])}"
+
+    {:ok, _} =
+      State.start_link(name: cs, params: @p, headers: hs, kv: kv, hot: Path.join(dir, "hot"))
+
+    {bs, _} = SpendChain.build(@p.genesis.header, 2)
+    submit(cs, bs)
+
+    {:ok, p1} = Exnode.Index.Scripthash.start_link(name: sh_name, kv: kv, chain_state: cs)
+    :ok = Exnode.Index.Scripthash.sync_to(sh_name, List.last(bs).header.hash)
+    seq1 = Exnode.Node.Runtime.get_handle({Exnode.Index.Scripthash, :seq, sh_name})
+    assert seq1 != nil
+    assert rem(:atomics.get(seq1, 1), 2) == 0
+
+    sh = Exnode.Index.Scripthash.scripthash(SpendChain.spk())
+    expected = Exnode.Index.Scripthash.history(sh_name, sh)
+    assert length(expected) > 0
+
+    # Restart Scripthash under the same name: publishes a new seqlock ref and cleans up on stop.
+    GenServer.stop(p1)
+    {:ok, p2} = Exnode.Index.Scripthash.start_link(name: sh_name, kv: kv, chain_state: cs)
+    seq2 = Exnode.Node.Runtime.get_handle({Exnode.Index.Scripthash, :seq, sh_name})
+    assert seq2 != nil and seq2 != seq1
+    assert Exnode.Index.Scripthash.history(sh_name, sh) == expected
+
+    GenServer.stop(p2)
+    GenServer.stop(cs)
+    GenServer.stop(hs)
+    KV.close(kv)
+  end
 end

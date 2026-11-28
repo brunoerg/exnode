@@ -380,7 +380,8 @@ defmodule Exnode.Archive.SegmentsHandlesTest do
     # In a fresh process, so its handle cache and descriptors are its own.
     task =
       Task.async(fn ->
-        fds = fn -> length(File.ls!("/proc/self/fd")) end
+        fd_dir = if File.dir?("/proc/self/fd"), do: "/proc/self/fd", else: "/dev/fd"
+        fds = fn -> length(File.ls!(fd_dir)) end
         before = fds.()
         r = Segments.open_reader(root, :outputs)
 

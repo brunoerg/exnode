@@ -124,4 +124,51 @@ defmodule Exnode.Store.GuardTest do
     assert %{source: :archive, reason: :bad_checksum} = Guard.fault_info(g)
     Guard.abandon(g)
   end
+
+  test "pure transition and release decision tables make faulted absorbing" do
+    assert Guard.transition(:open, :mark_clean) == :clean_closed
+    assert Guard.transition(:open, :clear_clean) == :open
+    assert Guard.transition(:open, :latch_fault) == :faulted
+    assert Guard.transition(:clean_closed, :mark_clean) == :clean_closed
+    assert Guard.transition(:clean_closed, :clear_clean) == :open
+    assert Guard.transition(:clean_closed, :latch_fault) == :faulted
+    assert Guard.transition(:faulted, :mark_clean) == :faulted
+    assert Guard.transition(:faulted, :clear_clean) == :faulted
+    assert Guard.transition(:faulted, :latch_fault) == :faulted
+
+    assert Guard.release_decision(:clean_closed) == :release
+    assert Guard.release_decision(:open) == {:keep, :unclean}
+    assert Guard.release_decision(:faulted) == {:keep, :faulted}
+  end
+
+  test "single-word state prevents clear_clean_close! from clearing faulted and detach_on_fault keeps info_tab usable",
+       %{tmp_dir: dir} do
+    me = self()
+    g = Guard.acquire!(dir, name: "canonical", on_fault: fn info -> send(me, {:cb0, info}) end)
+    assert Guard.state(g) == :open
+
+    # detach_on_fault must suppress even an on_fault callback passed directly to acquire!/2.
+    Guard.detach_on_fault(g)
+    # Reattaching after transient restart works without ArgumentError.
+    Guard.set_on_fault(g, fn info -> send(me, {:cb2, info}) end)
+
+    Guard.mark_clean_close!(g)
+    assert Guard.state(g) == :clean_closed
+    Guard.clear_clean_close!(g)
+    assert Guard.state(g) == :open
+
+    capture_log(fn ->
+      Guard.latch_fault(g, :kv, :eio, "io error")
+    end)
+
+    assert_received {:cb2, %{source: :kv}}
+    refute_received {:cb0, _}
+    assert Guard.state(g) == :faulted
+
+    Guard.clear_clean_close!(g)
+    Guard.mark_clean_close!(g)
+    assert Guard.state(g) == :faulted
+    assert Guard.faulted?(g)
+    Guard.abandon(g)
+  end
 end

@@ -25,7 +25,7 @@ defmodule Exnode.Archive.Query do
         :missing
 
       {:ok, bin} ->
-        entries = Codec.decode_txindex(bin)
+        entries = Archive.decode_txindex!(a.kv.guard, bin)
 
         on =
           for {b, _, _, _, _} = e <- entries,
@@ -49,7 +49,9 @@ defmodule Exnode.Archive.Query do
         :missing
 
       {:ok, bin} ->
-        case Enum.find(Codec.decode_txindex(bin), fn {b, _, _, _, _} -> b == block_id end) do
+        case Enum.find(Archive.decode_txindex!(a.kv.guard, bin), fn {b, _, _, _, _} ->
+               b == block_id
+             end) do
           {^block_id, pos, _, _, _} -> {:ok, pos}
           nil -> :missing
         end
@@ -165,6 +167,14 @@ defmodule Exnode.Archive.Query do
       {id, {:ok, <<b::32, input::64>>}}, acc ->
         if Archive.on_chain?(a, b), do: Map.put(acc, id, {b, input}), else: acc
 
+      {id, {:ok, bad}}, _acc ->
+        StorageError.raise_and_latch!(
+          a.kv.guard,
+          :archive,
+          {:corrupt_spend_row, id, byte_size(bad)},
+          "corrupt spend row for output #{id} (#{byte_size(bad)} bytes)"
+        )
+
       {_, :not_found}, acc ->
         acc
     end)
@@ -254,12 +264,10 @@ defmodule Exnode.Archive.Query do
     if Archive.rec_pruned?(a, rec) do
       {:error, :witness_pruned}
     else
-      if_not_pruned(
-        a,
-        rec,
-        fn -> {:ok, tx_at_strict(a, rec, pos), rec} end,
-        {:error, :witness_pruned}
-      )
+      case tx_at_strict(a, rec, pos) do
+        {:ok, tx} -> {:ok, tx, rec}
+        {:error, :witness_pruned} = err -> err
+      end
     end
   end
 
@@ -268,22 +276,35 @@ defmodule Exnode.Archive.Query do
     in0 = Enum.reduce(before, 0, fn {_, _, n, _, _}, acc -> acc + n end)
     out0 = Enum.reduce(before, 0, fn {_, _, _, n, _}, acc -> acc + n end)
     ins = Archive.read_records(a, :inputs, rec.base_in + in0, ni, &Codec.decode_input/1)
-    wits = if ni == 0, do: [], else: read_tx_witness(a, rec, in0, ni)
-    outs = Archive.read_records(a, :outputs, rec.base_out + out0, no, &Codec.decode_output/1)
 
-    inputs =
-      for {{ph, pi, ss, seq}, w} <- Enum.zip(ins, wits),
-          do: %Tx.In{prev_hash: ph, prev_index: pi, script_sig: ss, sequence: seq, witness: w}
+    wits_res =
+      if ni == 0 do
+        {:ok, []}
+      else
+        if_not_pruned(
+          a,
+          rec,
+          fn -> {:ok, read_tx_witness(a, rec, in0, ni)} end,
+          {:error, :witness_pruned}
+        )
+      end
 
-    tx = %Tx{
-      version: ver,
-      inputs: inputs,
-      outputs: for({v, spk} <- outs, do: %Tx.Out{value: v, script_pubkey: spk}),
-      locktime: lt
-    }
+    with {:ok, wits} <- wits_res do
+      outs = Archive.read_records(a, :outputs, rec.base_out + out0, no, &Codec.decode_output/1)
 
-    {:ok, tx} = tx |> Tx.encode() |> IO.iodata_to_binary() |> Tx.decode_exact()
-    tx
+      inputs =
+        for {{ph, pi, ss, seq}, w} <- Enum.zip(ins, wits),
+            do: %Tx.In{prev_hash: ph, prev_index: pi, script_sig: ss, sequence: seq, witness: w}
+
+      tx = %Tx{
+        version: ver,
+        inputs: inputs,
+        outputs: for({v, spk} <- outs, do: %Tx.Out{value: v, script_pubkey: spk}),
+        locktime: lt
+      }
+
+      Tx.decode_exact(IO.iodata_to_binary(Tx.encode(tx)))
+    end
   end
 
   # --- undo / origin / filter queries ------------------------------------------
@@ -598,7 +619,7 @@ defmodule Exnode.Archive.Query do
 
     if Archive.rec_pruned?(a, rec),
       do: {:error, :witness_pruned},
-      else: if_not_pruned(a, rec, fn -> reconstruct(a, rec) end, {:error, :witness_pruned})
+      else: reconstruct(a, rec)
   end
 
   defp committed!(%Archive{batch: %{blocks: pending}}, id),
@@ -621,76 +642,93 @@ defmodule Exnode.Archive.Query do
     n_out = Enum.reduce(rec.txs, 0, fn {_, _, _, no, _}, acc -> acc + no end)
     ins = Archive.read_records(a, :inputs, rec.base_in, n_in, &Codec.decode_input/1)
 
-    wits =
-      case rec do
-        %{wloc: loc} ->
-          Segments.read_run(a.readers.witness, loc, 0, n_in, &Codec.decode_witness/1)
+    wits_res =
+      if_not_pruned(
+        a,
+        rec,
+        fn ->
+          {:ok,
+           case rec do
+             %{wloc: loc} ->
+               Segments.read_run(a.readers.witness, loc, 0, n_in, &Codec.decode_witness/1)
 
-        _ ->
-          Archive.read_records(a, :witness, rec.base_in, n_in, &Codec.decode_witness/1)
-      end
+             _ ->
+               Archive.read_records(a, :witness, rec.base_in, n_in, &Codec.decode_witness/1)
+           end}
+        end,
+        {:error, :witness_pruned}
+      )
 
-    outs = Archive.read_records(a, :outputs, rec.base_out, n_out, &Codec.decode_output/1)
+    with {:ok, wits} <- wits_res do
+      outs = Archive.read_records(a, :outputs, rec.base_out, n_out, &Codec.decode_output/1)
 
-    {txs, {[], [], []}} =
-      Enum.map_reduce(rec.txs, {ins, wits, outs}, fn {ver, lt, ni, no, _hw}, {ins, wits, outs} ->
-        {tin, ins} = Enum.split(ins, ni)
-        {twit, wits} = Enum.split(wits, ni)
-        {tout, outs} = Enum.split(outs, no)
+      {txs, {[], [], []}} =
+        Enum.map_reduce(rec.txs, {ins, wits, outs}, fn {ver, lt, ni, no, _hw},
+                                                       {ins, wits, outs} ->
+          {tin, ins} = Enum.split(ins, ni)
+          {twit, wits} = Enum.split(wits, ni)
+          {tout, outs} = Enum.split(outs, no)
 
-        inputs =
-          for {{ph, pi, ss, seq}, w} <- Enum.zip(tin, twit),
-              do: %Tx.In{prev_hash: ph, prev_index: pi, script_sig: ss, sequence: seq, witness: w}
+          inputs =
+            for {{ph, pi, ss, seq}, w} <- Enum.zip(tin, twit),
+                do: %Tx.In{
+                  prev_hash: ph,
+                  prev_index: pi,
+                  script_sig: ss,
+                  sequence: seq,
+                  witness: w
+                }
 
-        outputs = for {v, spk} <- tout, do: %Tx.Out{value: v, script_pubkey: spk}
-        {%Tx{version: ver, inputs: inputs, outputs: outputs, locktime: lt}, {ins, wits, outs}}
-      end)
+          outputs = for {v, spk} <- tout, do: %Tx.Out{value: v, script_pubkey: spk}
+          {%Tx{version: ver, inputs: inputs, outputs: outputs, locktime: lt}, {ins, wits, outs}}
+        end)
 
-    raw = IO.iodata_to_binary(Block.encode(%Block{header: header, txs: txs}))
+      raw = IO.iodata_to_binary(Block.encode(%Block{header: header, txs: txs}))
 
-    block =
-      case Block.decode_exact(raw) do
-        {:ok, b} ->
-          b
+      block =
+        case Block.decode_exact(raw) do
+          {:ok, b} ->
+            b
+
+          other ->
+            StorageError.raise_and_latch!(
+              a.kv.guard,
+              :archive,
+              {:reconstruct_decode, rec.height, other},
+              "reconstructed block at height #{rec.height} failed decode: #{inspect(other)}"
+            )
+        end
+
+      case BlockRules.check_merkle_root(block) do
+        :ok ->
+          :ok
 
         other ->
           StorageError.raise_and_latch!(
             a.kv.guard,
             :archive,
-            {:reconstruct_decode, rec.height, other},
-            "reconstructed block at height #{rec.height} failed decode: #{inspect(other)}"
+            {:reconstruct_merkle, rec.height, other},
+            "reconstructed block at height #{rec.height} failed merkle check: #{inspect(other)}"
           )
       end
 
-    case BlockRules.check_merkle_root(block) do
-      :ok ->
-        :ok
+      # Core ContextualCheckBlock: a commitment is expected once segwit is
+      # active, whatever the coinbase looks like. A pre-segwit block may carry
+      # a commitment-shaped output without a coinbase witness.
+      case BlockRules.check_witness_malleation(block, rec.height >= a.segwit_height) do
+        :ok ->
+          :ok
 
-      other ->
-        StorageError.raise_and_latch!(
-          a.kv.guard,
-          :archive,
-          {:reconstruct_merkle, rec.height, other},
-          "reconstructed block at height #{rec.height} failed merkle check: #{inspect(other)}"
-        )
+        other ->
+          StorageError.raise_and_latch!(
+            a.kv.guard,
+            :archive,
+            {:reconstruct_witness, rec.height, other},
+            "reconstructed block at height #{rec.height} failed witness check: #{inspect(other)}"
+          )
+      end
+
+      {:ok, raw, block}
     end
-
-    # Core ContextualCheckBlock: a commitment is expected once segwit is
-    # active, whatever the coinbase looks like. A pre-segwit block may carry
-    # a commitment-shaped output without a coinbase witness.
-    case BlockRules.check_witness_malleation(block, rec.height >= a.segwit_height) do
-      :ok ->
-        :ok
-
-      other ->
-        StorageError.raise_and_latch!(
-          a.kv.guard,
-          :archive,
-          {:reconstruct_witness, rec.height, other},
-          "reconstructed block at height #{rec.height} failed witness check: #{inspect(other)}"
-        )
-    end
-
-    {:ok, raw, block}
   end
 end

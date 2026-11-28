@@ -17,18 +17,14 @@ defmodule Exnode.Index.BlockFilter do
   readers), not in this server, which only builds the index.
   """
   use GenServer
-  require Logger
 
-  alias Exnode.Chain.State, as: ChainState
-
-  alias Exnode.{Archive, BlockFilter}
-  alias Exnode.Index.Follower
+  alias Exnode.{Archive, BlockFilter, StorageError}
+  alias Exnode.Index.{Follower, Server}
   alias Exnode.Node.Runtime
-  alias Exnode.Store.{Guard, KV, Snapshot}
+  alias Exnode.Store.KV
 
   @cf :filters
   @tick_ms 200
-  @snapshot_interval_ms 60_000
   # Blocks backfilled per tick (see moduledoc).
   @backfill_batch 2_000
 
@@ -70,16 +66,7 @@ defmodule Exnode.Index.BlockFilter do
     end
   end
 
-  # The KV handle, published by init/1 under the registered name (stable
-  # across restarts) or, unnamed, the pid.
-  defp kv(server) when is_atom(server) do
-    case Runtime.get_handle({__MODULE__, server}, nil) do
-      nil -> GenServer.call(server, :kv)
-      kv -> kv
-    end
-  end
-
-  defp kv(server), do: GenServer.call(server, :kv)
+  defp kv(server), do: Server.kv(__MODULE__, server)
 
   @doc "Indexed tip `{height, hash}`."
   def tip(server), do: GenServer.call(server, :tip)
@@ -90,34 +77,9 @@ defmodule Exnode.Index.BlockFilter do
 
   @impl true
   def init(opts) do
-    kv =
-      case Keyword.fetch(opts, :kv) do
-        {:ok, kv} -> kv
-        :error -> Runtime.filters_kv(Keyword.fetch!(opts, :node_name))
-      end
-
-    store_dir = Keyword.get(opts, :store_dir)
-    snapshots? = Keyword.get(opts, :snapshots, true) and store_dir != nil
-
-    if store_dir != nil do
-      Process.flag(:trap_exit, true)
-      Guard.clear_clean_close!(kv.guard)
-    end
-
-    if name = opts[:name], do: Runtime.put_handle({__MODULE__, name}, kv)
-
+    st = Server.init_store(__MODULE__, opts, &Runtime.filters_kv/1)
     send(self(), :tick)
-
-    {:ok,
-     %{
-       kv: kv,
-       store_dir: store_dir,
-       snapshots: snapshots?,
-       chain_state: Keyword.fetch!(opts, :chain_state),
-       waiters: [],
-       dirty_since_snap: false,
-       last_snap_ms: System.monotonic_time(:millisecond)
-     }}
+    {:ok, st}
   end
 
   @impl true
@@ -135,29 +97,24 @@ defmodule Exnode.Index.BlockFilter do
     tip_before = Follower.tip(st.kv, @cf)
 
     result =
-      try do
+      Server.run_tick("filter index", st.chain_state, :done, fn ->
         Follower.sync(st.kv, @cf, st.chain_state, &connect(st.kv, &1, &2, &3), fn _, _, _ ->
           []
         end)
-      rescue
-        e in [Exnode.StorageError, Exnode.Store.KV.Error] ->
-          reraise e, __STACKTRACE__
-      catch
-        :exit, {:noproc, _} ->
-          :done
-
-        kind, reason ->
-          # The chain view may not exist yet at startup; anything else is logged.
-          if ChainState.view(st.chain_state) != nil,
-            do: Logger.warning("filter index: #{inspect(kind)} #{inspect(reason, limit: 5)}")
-
-          :done
-      end
+      end)
 
     for {{:filter_header, _} = k, _} <- Process.get(), do: Process.delete(k)
-    backfilled? = backfill(st.kv) == :wrote
+    bf_status = backfill(st.kv)
+    backfilled? = bf_status != :ok
     wrote? = backfilled? or Follower.tip(st.kv, @cf) != tip_before
-    st = maybe_snapshot(%{st | dirty_since_snap: st.dirty_since_snap or wrote?}, result)
+    caught_up? = result == :done and bf_status != :more
+
+    st =
+      Server.maybe_snapshot(
+        %{st | dirty_since_snap: st.dirty_since_snap or wrote?},
+        @cf,
+        caught_up?
+      )
 
     waiters =
       Enum.reject(st.waiters, fn {h, from} ->
@@ -168,55 +125,10 @@ defmodule Exnode.Index.BlockFilter do
     {:noreply, %{st | waiters: waiters}}
   end
 
-  def handle_info({:EXIT, _pid, reason}, st) do
-    if reason in [:normal, :shutdown], do: {:noreply, st}, else: {:stop, reason, st}
-  end
+  def handle_info({:EXIT, _pid, reason}, st), do: Server.handle_exit(reason, st)
 
   @impl true
-  def terminate(reason, %{store_dir: dir} = st) when dir != nil do
-    if reason in [:normal, :shutdown] and not Guard.faulted?(st.kv.guard) do
-      try do
-        :ok = KV.sync_wal!(st.kv)
-
-        if st.snapshots and
-             (st.dirty_since_snap or
-                match?(
-                  {:error, :no_valid_snapshot},
-                  Snapshot.latest_valid(Snapshot.snapshots_dir(dir))
-                )) do
-          :ok = Snapshot.take_derived!(st.kv, dir)
-        end
-
-        Guard.mark_clean_close!(st.kv.guard)
-      catch
-        kind, err ->
-          Logger.warning(
-            "filter index clean close failed (retaining flush.lock): #{inspect(kind)} #{inspect(err, limit: 5)}"
-          )
-      end
-    end
-
-    :ok
-  end
-
-  def terminate(_reason, _st), do: :ok
-
-  # Sole writer of `derived/filters/`: take a quiescent snapshot between batches
-  # once caught up or after `@snapshot_interval_ms`.
-  defp maybe_snapshot(%{snapshots: false} = st, _result), do: st
-  defp maybe_snapshot(%{dirty_since_snap: false} = st, _result), do: st
-
-  defp maybe_snapshot(%{store_dir: dir} = st, result) do
-    now = System.monotonic_time(:millisecond)
-
-    if result == :done or now - st.last_snap_ms >= @snapshot_interval_ms do
-      :ok = KV.sync_wal!(st.kv)
-      :ok = Snapshot.take_derived!(st.kv, dir)
-      %{st | dirty_since_snap: false, last_snap_ms: now}
-    else
-      st
-    end
-  end
+  def terminate(reason, st), do: Server.terminate_store("filter index", @cf, reason, st)
 
   defp lookup(kv, hash) do
     decode(KV.get(kv, @cf, "f" <> hash))
@@ -230,6 +142,7 @@ defmodule Exnode.Index.BlockFilter do
 
   # Writes the missing summary records of an index built before they existed,
   # @backfill_batch heights per tick, from the cursor up to the indexed tip.
+  # Returns `:ok` (already done), `:more` (wrote batch, more remains), or `:done_wrote`.
   defp backfill(kv) do
     case KV.get(kv, @cf, "sfill") do
       {:ok, "done"} ->
@@ -248,9 +161,10 @@ defmodule Exnode.Index.BlockFilter do
               {:ok, f, header} <- [lookup(kv, hash)],
               do: {:put, @cf, "s" <> hash, Exnode.BlockFilter.filter_hash(f) <> header}
 
-        next = if to >= tip, do: "done", else: <<to + 1::32>>
+        done? = to >= tip
+        next = if done?, do: "done", else: <<to + 1::32>>
         :ok = KV.write(kv, ops ++ [{:put, @cf, "sfill", next}], sync: false)
-        :wrote
+        if done?, do: :done_wrote, else: :more
     end
   end
 
@@ -271,7 +185,13 @@ defmodule Exnode.Index.BlockFilter do
             h
 
           :not_found ->
-            Process.get({:filter_header, prev_hash}) || raise("filter of the parent not indexed")
+            Process.get({:filter_header, prev_hash}) ||
+              StorageError.raise_and_latch!(
+                kv.guard,
+                :filters,
+                {:missing_parent_filter, height, prev_hash},
+                "filter of parent at height #{height - 1} not indexed"
+              )
         end
       end
 

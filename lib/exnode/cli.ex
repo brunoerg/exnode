@@ -382,6 +382,15 @@ defmodule Exnode.CLI do
     chain_dir = Path.join(datadir, name)
     path = Path.join(chain_dir, "index")
 
+    # Validate CLI hash arguments BEFORE touching flush.lock or opening RocksDB
+    # (fail/1 calls System.halt(1), which bypasses `after` blocks).
+    parsed_targets =
+      if opts[:all] do
+        []
+      else
+        Enum.map(args, &parse_hash_arg!/1)
+      end
+
     case Exnode.Store.Guard.inspect_lock(chain_dir) do
       :clean ->
         :ok
@@ -402,7 +411,7 @@ defmodule Exnode.CLI do
         fail("store lock at #{chain_dir} is corrupt (#{inspect(reason)}); restore first")
     end
 
-    {kv, mode} = open_existing_store_for_reconsider(path)
+    {kv, mode, guard} = open_existing_store_for_reconsider(chain_dir, path)
 
     try do
       clear_halt? = Keyword.get(opts, :clear_halt, false)
@@ -436,7 +445,7 @@ defmodule Exnode.CLI do
       targets =
         cond do
           opts[:all] -> Enum.map(marks, &elem(&1, 0))
-          args != [] -> Enum.map(args, &parse_hash_arg!/1)
+          parsed_targets != [] -> parsed_targets
           true -> []
         end
 
@@ -449,15 +458,22 @@ defmodule Exnode.CLI do
 
           mutated?
         else
-          remaining = max(0, length(marks) - length(targets))
+          existing = MapSet.new(marks, &elem(&1, 0))
+          present = targets |> Enum.uniq() |> Enum.filter(&MapSet.member?(existing, &1))
 
-          ops =
-            for(h <- targets, do: {:delete, :poisoned, h}) ++
-              [{:put, :meta, "poisoned_count", <<remaining::32>>}]
+          if present == [] do
+            mutated?
+          else
+            remaining = MapSet.size(existing) - length(present)
 
-          :ok = KV.write(kv, ops, sync: true)
-          for h <- targets, do: IO.puts("cleared #{Hash.to_hex(h)}")
-          true
+            ops =
+              for(h <- present, do: {:delete, :poisoned, h}) ++
+                [{:put, :meta, "poisoned_count", <<remaining::32>>}]
+
+            :ok = KV.write(kv, ops, sync: true)
+            for h <- present, do: IO.puts("cleared #{Hash.to_hex(h)}")
+            true
+          end
         end
 
       # Keep canonical snapshot aligned if reconsider mutated a snapshotted v2 store.
@@ -466,51 +482,48 @@ defmodule Exnode.CLI do
              {:ok, _, _, _},
              Exnode.Store.Snapshot.latest_valid(Exnode.Store.Snapshot.snapshots_dir(chain_dir))
            ) do
-        refresh_snapshot_after_reconsider!(kv, chain_dir)
+        {:ok, _} = Exnode.Store.Snapshot.take_canonical_from_kv!(kv, chain_dir)
       end
+
+      if guard != nil, do: Exnode.Store.Guard.mark_clean_close!(guard)
     after
-      KV.close(kv)
+      close_ok? = KV.close(kv) == :ok
+
+      if guard != nil do
+        if close_ok?,
+          do: _ = Exnode.Store.Guard.release_clean!(guard),
+          else: Exnode.Store.Guard.abandon(guard)
+      end
     end
   end
 
-  defp open_existing_store_for_reconsider(path) do
-    if not File.dir?(path) do
-      fail("cannot open store at #{path}: :enoent")
-    end
-
+  defp open_existing_store_for_reconsider(chain_dir, path) do
     mode =
-      case :rocksdb.list_column_families(String.to_charlist(path), []) do
-        {:ok, cfs} ->
-          if ~c"pending" in cfs, do: :legacy, else: :canonical
-
-        _ ->
-          :canonical
+      case KV.detect_mode(path) do
+        {:ok, m} -> m
+        {:error, reason} -> fail("cannot open store at #{path}: #{inspect(reason)}")
       end
 
-    case KV.open(path, create_if_missing: false, mode: mode) do
-      {:ok, kv} -> {kv, mode}
-      {:error, reason} -> fail("cannot open store at #{path}: #{inspect(reason)}")
-    end
-  end
+    guard =
+      if mode == :canonical do
+        try do
+          Exnode.Store.Guard.acquire!(chain_dir, name: "canonical", require_clean_mark: true)
+        rescue
+          e in Exnode.StorageError -> fail(Exception.message(e))
+        end
+      end
 
-  defp refresh_snapshot_after_reconsider!(kv, chain_dir) do
-    case KV.get(kv, :meta, "archive") do
-      {:ok, bin} ->
-        meta = :erlang.binary_to_term(bin)
-        {:ok, rec_bin} = KV.get(kv, :blocks, <<meta.tip::32>>)
-        rec = :erlang.binary_to_term(rec_bin)
+    case KV.open(path, create_if_missing: false, mode: mode, guard: guard) do
+      {:ok, kv} ->
+        {kv, mode, guard}
 
-        {:ok, _} =
-          Exnode.Store.Snapshot.take_canonical!(kv, chain_dir, %{
-            tip: %{id: meta.tip, height: rec.height, hash: rec.hash},
-            ends: meta.ends,
-            wpruned: Map.get(meta, :wpruned, -1)
-          })
+      {:error, reason} ->
+        if guard != nil do
+          Exnode.Store.Guard.mark_clean_close!(guard)
+          Exnode.Store.Guard.release_clean!(guard)
+        end
 
-        :ok
-
-      :not_found ->
-        :ok
+        fail("cannot open store at #{path}: #{inspect(reason)}")
     end
   end
 

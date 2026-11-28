@@ -473,8 +473,9 @@ defmodule Exnode.Chain.State do
 
     {extra_ops, new_headers_count} =
       if split_store?(st) do
-        # Commit canonical headers for newly archived blocks atomically in the
-        # same synced canonical WriteBatch as the archive records and meta.
+        # Commit canonical headers for newly archived blocks (plus any missing
+        # ancestors back to canonical :headers) atomically in the same synced
+        # canonical WriteBatch as the archive records and meta.
         idx = Headers.index(st.headers)
         new_hashes = Map.keys(st.a.batch.blockhash)
 
@@ -484,13 +485,7 @@ defmodule Exnode.Chain.State do
               e != nil,
               do: e
 
-        cnt = st.canonical_headers_count + length(new_entries)
-
-        ops =
-          Headers.canonical_ops(new_entries) ++
-            [{:put, :meta, Headers.headers_count_key(), <<cnt::32>>}]
-
-        {ops, cnt}
+        canonical_header_ops(st, idx, new_entries)
       else
         :ok = Headers.flush(st.headers)
         {for(h <- hashes, do: {:delete, :pending, h}), st.canonical_headers_count}
@@ -561,17 +556,8 @@ defmodule Exnode.Chain.State do
     |> hwm(:snap_max_us, us)
   end
 
-  defp take_canonical_snapshot!(a, chain_dir) do
-    {:ok, bin} = KV.get(a.kv, :meta, "archive")
-    meta = :erlang.binary_to_term(bin)
-    tip = Archive.committed_tip(a)
-
-    Snapshot.take_canonical!(a.kv, chain_dir, %{
-      tip: %{id: meta.tip, height: tip.height, hash: tip.hash},
-      ends: meta.ends,
-      wpruned: Map.get(meta, :wpruned, -1)
-    })
-  end
+  defp take_canonical_snapshot!(a, chain_dir),
+    do: Snapshot.take_canonical_from_kv!(a.kv, chain_dir)
 
   defp note_durable(a) do
     Process.put({__MODULE__, :durable_epoch}, Archive.epoch(a))
@@ -927,7 +913,11 @@ defmodule Exnode.Chain.State do
   @impl true
   def terminate(reason, st) do
     st = cancel_plan(st)
-    clean_reason? = reason in [:normal, :shutdown]
+
+    # An orderly node stop (including `{:shutdown, :storage_fault}` caused by
+    # an unrelated derived index store when canonical `st.guard` itself is
+    # healthy) flushes, snapshots, and marks canonical clean close.
+    clean_reason? = reason in [:normal, :shutdown, {:shutdown, :storage_fault}]
 
     if clean_reason? and durable_current?(st.a) and not Guard.faulted?(st.guard) do
       try do
@@ -1139,20 +1129,97 @@ defmodule Exnode.Chain.State do
     failed = Headers.invalidate_entries(st.headers, hash, Archive.tip(st.a).hash)
 
     if split_store?(st) and failed != [] do
-      new_count =
-        Enum.reduce(failed, st.canonical_headers_count, fn e, acc ->
-          if KV.get(st.kv, :headers, e.hash) == :not_found, do: acc + 1, else: acc
-        end)
-
-      ops =
-        Headers.canonical_ops(failed) ++
-          [{:put, :meta, Headers.headers_count_key(), <<new_count::32>>}]
-
+      idx = Headers.index(st.headers)
+      {ops, new_count} = canonical_header_ops(st, idx, failed)
       :ok = KV.write(st.kv, ops, sync: true)
       st = take_snapshot_and_prune(st, st.a)
       %{st | canonical_headers_count: new_count}
     else
       st
+    end
+  end
+
+  # Builds canonical `:headers` ops + exact `"headers_count"` update for
+  # `entries`, automatically closing over any ancestor headers above genesis
+  # that are not yet present in canonical `:headers` (preventing `:missing_parent`
+  # in `Headers.load_canonical/2` on restart when a side-fork header is
+  # invalidated before its ancestors were committed).
+  #
+  # IBD fast path: when canonical `:headers` holds only the active chain up to
+  # `committed_tip.height` (no side-fork headers) and `entries` form a chain
+  # strictly above `committed_tip`, every entry is guaranteed new and ancestor-
+  # closed back to `committed_tip` — avoiding bottommost-level SST miss probes
+  # on `:headers` (`optimize_filters_for_hits: true`).
+  defp canonical_header_ops(st, _idx, []), do: {[], st.canonical_headers_count}
+
+  defp canonical_header_ops(st, idx, entries) do
+    initial = Map.new(entries, &{&1.hash, &1})
+    committed_tip = Archive.committed_tip(st.a)
+
+    linear_new_chain? =
+      st.canonical_headers_count == committed_tip.height and
+        Enum.all?(entries, fn e ->
+          e.height > committed_tip.height and
+            (e.prev_hash == committed_tip.hash or Map.has_key?(initial, e.prev_hash))
+        end)
+
+    {all_entries, added} =
+      if linear_new_chain? do
+        {Map.values(initial), map_size(initial)}
+      else
+        {closed, added_ancestors} =
+          close_canonical_ancestors(st.kv, idx, initial, Map.values(initial), 0)
+
+        initial_hashes = Map.keys(initial)
+
+        existing_initial =
+          st.kv
+          |> KV.multi_get(:headers, initial_hashes)
+          |> Enum.count(&match?({:ok, _}, &1))
+
+        {Map.values(closed), map_size(initial) - existing_initial + added_ancestors}
+      end
+
+    new_count = st.canonical_headers_count + added
+
+    ops =
+      Headers.canonical_ops(all_entries) ++
+        [{:put, :meta, Headers.headers_count_key(), <<new_count::32>>}]
+
+    {ops, new_count}
+  end
+
+  defp close_canonical_ancestors(kv, idx, acc, frontier, added) do
+    parent_hashes =
+      frontier
+      |> Enum.filter(&(&1.height > 1))
+      |> Enum.map(& &1.prev_hash)
+      |> Enum.uniq()
+      |> Enum.reject(&Map.has_key?(acc, &1))
+
+    if parent_hashes == [] do
+      {acc, added}
+    else
+      missing_parents =
+        parent_hashes
+        |> Enum.zip(KV.multi_get(kv, :headers, parent_hashes))
+        |> Enum.flat_map(fn
+          {h, :not_found} ->
+            case HeaderIndex.lookup(idx, h) do
+              nil -> []
+              e -> [e]
+            end
+
+          _ ->
+            []
+        end)
+
+      if missing_parents == [] do
+        {acc, added}
+      else
+        acc = Enum.reduce(missing_parents, acc, &Map.put(&2, &1.hash, &1))
+        close_canonical_ancestors(kv, idx, acc, missing_parents, added + length(missing_parents))
+      end
     end
   end
 
@@ -2170,19 +2237,19 @@ defmodule Exnode.Chain.State do
         end
 
       old = Archive.tip(st.a).hash
-
       # Keep active_gen odd across disconnect_tip (including its KV write) because
       # disconnect_tip lowers committed_live/onchain before deleting spend records
       # from KV, so readers must stay out until the whole disconnect completes.
       a =
         View.with_active_mutation(st.view, fn ->
           {a, _id} = Archive.disconnect_tip(st.a)
-          note_durable(a)
+          a = note_durable(a)
           View.publish(st.view, a)
           a
         end)
 
       st = take_snapshot_and_prune(st, a)
+      if st.a != a, do: View.put_committed(st.view, st.a)
       notify(st, {:block_disconnected, old})
       disconnect_to(%{st | disconnected: MapSet.put(st.disconnected, old)}, fork)
     else

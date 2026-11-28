@@ -79,4 +79,60 @@ defmodule Exnode.Chain.HeaderDurabilityTest do
     refute State.have_block?(cs2, hash)
     assert KV.get(kv, :pending, hash) == :not_found
   end
+
+  test "split-mode side-fork header invalidation persists missing ancestors so restart does not latch missing_parent",
+       %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    {:ok, kv} = KV.open(Path.join(chain_dir, "index"), mode: :canonical)
+    {:ok, stg} = KV.open(Path.join(chain_dir, "staging"), mode: :staging)
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv, staging_kv: stg)
+
+    {:ok, cs} =
+      State.start_link(
+        params: @p,
+        headers: hs,
+        kv: kv,
+        staging_kv: stg,
+        hot: Path.join(chain_dir, "archive")
+      )
+
+    # Connect b1 on main chain (persisted to canonical :headers).
+    b1 = BB.build(@p.genesis.header, [BB.coinbase(1, 50 * @coin)])
+    assert {:ok, :connected} = State.submit_block(cs, b1)
+    :ok = State.commit_now(cs)
+
+    # Create a 2-block side fork whose parent f2 lives ONLY in staging :headers_cache,
+    # and whose child f3 fails contextual block validation (non-final tx).
+    f2 = BB.build(b1.header, [BB.coinbase(2, 50 * @coin, <<0x52>>)])
+    assert {:ok, _} = Headers.process_headers(hs, [f2.header])
+    assert KV.get(kv, :headers, f2.header.hash) == :not_found
+
+    # f3 fails contextual_check_block (non-final tx with locktime in future -> :consensus!).
+    nonfinal = BB.tx([{<<1::256>>, 0, sequence: 0}], [{1000, <<0x51>>}], locktime: 999_999)
+    f3 = BB.build(f2.header, [BB.coinbase(3, 50 * @coin, <<0x53>>), nonfinal])
+
+    assert {:error, {:consensus, "bad-txns-nonfinal"}} =
+             State.submit_block(cs, f3, requested: true)
+
+    # Both f3 AND its ancestor f2 must now be in canonical :headers with exact headers_count!
+    assert {:ok, _} = KV.get(kv, :headers, f3.header.hash)
+    assert {:ok, _} = KV.get(kv, :headers, f2.header.hash)
+
+    GenServer.stop(cs)
+    GenServer.stop(hs)
+
+    # Wipe staging/ (simulating restore or ephemeral loss) and restart Headers from canonical only:
+    # must NOT fail with :missing_parent!
+    KV.close(stg)
+    File.rm_rf!(Path.join(chain_dir, "staging"))
+    {:ok, stg2} = KV.open(Path.join(chain_dir, "staging"), mode: :staging)
+    assert {:ok, hs2} = Headers.start_link(params: @p, kv: kv, staging_kv: stg2)
+    idx2 = Headers.index(hs2)
+    assert HeaderIndex.lookup(idx2, f2.header.hash) != nil
+    assert HeaderIndex.lookup(idx2, f3.header.hash).status == :failed
+
+    GenServer.stop(hs2)
+    KV.close(stg2)
+    KV.close(kv)
+  end
 end

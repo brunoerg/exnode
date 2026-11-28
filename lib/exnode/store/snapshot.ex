@@ -62,6 +62,68 @@ defmodule Exnode.Store.Snapshot do
   end
 
   @doc """
+  Pure restore-mode decision table given:
+  * `canonical_lock` (`:clean | :dirty | :faulted | :corrupt_lock`)
+  * `any_derived_faulted?` (boolean)
+  * `any_derived_dirty?` (boolean)
+  * `force_fault?` (`--force-from-snapshot`)
+  * `force_clean?` (`--force`)
+
+  Returns `:refuse_faulted | :already_clean | :restore_derived_only | :restore_canonical`.
+  """
+  @spec restore_decision(
+          :clean | :dirty | :faulted | :corrupt_lock,
+          boolean(),
+          boolean(),
+          boolean(),
+          boolean()
+        ) :: :refuse_faulted | :already_clean | :restore_derived_only | :restore_canonical
+  def restore_decision(
+        canonical_lock,
+        any_derived_faulted?,
+        any_derived_dirty?,
+        force_fault?,
+        force_clean?
+      ) do
+    cond do
+      not force_fault? and (canonical_lock == :faulted or any_derived_faulted?) ->
+        :refuse_faulted
+
+      canonical_lock == :clean and not force_clean? and not any_derived_dirty? ->
+        :already_clean
+
+      canonical_lock == :clean and not force_clean? ->
+        :restore_derived_only
+
+      true ->
+        :restore_canonical
+    end
+  end
+
+  @doc """
+  Takes a quiescent canonical snapshot directly from an open canonical `%KV{}`
+  by reading its committed `:meta` `"archive"` and tip block record (shared by
+  `Chain.State` and offline `CLI.reconsider`).
+  """
+  def take_canonical_from_kv!(%KV{} = kv, chain_dir) do
+    case KV.get(kv, :meta, "archive") do
+      {:ok, bin} ->
+        meta = :erlang.binary_to_term(bin)
+        {:ok, rec_bin} = KV.get(kv, :blocks, <<meta.tip::32>>)
+        rec = :erlang.binary_to_term(rec_bin)
+
+        take_canonical!(kv, chain_dir, %{
+          tip: %{id: meta.tip, height: rec.height, hash: rec.hash},
+          ends: meta.ends,
+          wpruned: Map.get(meta, :wpruned, -1)
+        })
+
+      :not_found ->
+        {:ok, -1}
+    end
+  end
+
+  @doc """
   Takes a quiescent canonical snapshot of `kv` and rotates `primary` / `secondary`.
 
   `meta` must contain `%{tip: %{id, height, hash}, ends: %{outputs, inputs, witness}, wpruned: integer}`.
@@ -91,15 +153,22 @@ defmodule Exnode.Store.Snapshot do
   Takes a quiescent snapshot of a single-writer derived index DB (`store_dir/index`)
   and rotates `store_dir/snapshots/{primary,secondary}`. Must be called by that
   index's sole writer process between batches or on clean shutdown.
+
+  Optional `meta` (e.g. `%{cf: :scripthash, tip: {height, hash}}`) is stored in
+  the `SNAPSHOT_OK` sentinel so restore can verify consistency with canonical.
   """
-  def take_derived!(%KV{} = kv, store_dir) do
+  def take_derived!(%KV{} = kv, store_dir, meta \\ %{}) do
     snaps = snapshots_dir(store_dir)
 
-    sentinel_payload = %{
-      version: @version,
-      kind: :derived,
-      taken_at: System.os_time(:second)
-    }
+    sentinel_payload =
+      Map.merge(
+        %{
+          version: @version,
+          kind: :derived,
+          taken_at: System.os_time(:second)
+        },
+        Map.take(meta, [:cf, :tip])
+      )
 
     rotate_checkpoint!(kv, snaps, sentinel_payload)
     :ok
@@ -175,27 +244,41 @@ defmodule Exnode.Store.Snapshot do
         {name, dir, Guard.inspect_lock(dir)}
       end
 
-    if not force_fault? do
-      check_not_faulted!(chain_dir, "canonical", canonical_state)
+    any_derived_faulted? =
+      Enum.any?(derived_states, fn {_, _, st} -> match?({:faulted, _}, st) end)
 
-      for {name, dir, state} <- derived_states do
-        check_not_faulted!(dir, "derived:#{name}", state)
-      end
-    end
+    any_derived_dirty? = Enum.any?(derived_states, fn {_, _, st} -> st != :clean end)
 
-    dirty_derived? = Enum.any?(derived_states, fn {_, _, state} -> state != :clean end)
+    case restore_decision(
+           lock_tag(canonical_state),
+           any_derived_faulted?,
+           any_derived_dirty?,
+           force_fault?,
+           force_clean?
+         ) do
+      :refuse_faulted ->
+        check_not_faulted!(chain_dir, "canonical", canonical_state)
 
-    cond do
-      canonical_state == :clean and not force_clean? and not dirty_derived? ->
+        for {name, dir, state} <- derived_states do
+          check_not_faulted!(dir, "derived:#{name}", state)
+        end
+
+      :already_clean ->
         {:ok, :already_clean}
 
-      canonical_state == :clean and not force_clean? ->
-        {:ok, %{canonical: :already_clean, derived: restore_derived!(chain_dir)}}
+      :restore_derived_only ->
+        derived = restore_derived_against_canonical!(chain_dir)
+        {:ok, %{canonical: :already_clean, derived: derived}}
 
-      true ->
+      :restore_canonical ->
         do_restore!(chain_dir, hot, cold)
     end
   end
+
+  defp lock_tag(:clean), do: :clean
+  defp lock_tag({:dirty, _}), do: :dirty
+  defp lock_tag({:faulted, _}), do: :faulted
+  defp lock_tag({:corrupt_lock, _}), do: :corrupt_lock
 
   defp check_not_faulted!(dir, label, {:faulted, info}) do
     raise StorageError,
@@ -219,7 +302,7 @@ defmodule Exnode.Store.Snapshot do
   valid snapshot exists (so the index rebuilds cleanly from the canonical
   archive). Returns `:clean | {:restored, slot} | :wiped`.
   """
-  def restore_derived_store!(store_dir) do
+  def restore_derived_store!(store_dir, canonical_ctx \\ nil) do
     if not File.dir?(store_dir) do
       :clean
     else
@@ -228,32 +311,108 @@ defmodule Exnode.Store.Snapshot do
           :clean
 
         _dirty ->
-          snaps = snapshots_dir(store_dir)
-          index_dir = Path.join(store_dir, "index")
-
-          case latest_valid(snaps) do
-            {:ok, slot, snap_dir, _payload} ->
-              replace_db_from_snapshot!(store_dir, index_dir, snap_dir)
-              Guard.remove_lock_for_restore!(store_dir)
-              clean_staging!(snaps)
-              {:restored, slot}
-
-            {:error, :no_valid_snapshot} ->
-              File.rm_rf!(store_dir)
-              Guard.sync_dir!(Path.dirname(store_dir))
-              :wiped
-          end
+          restore_derived_from_snapshot_or_wipe!(store_dir, canonical_ctx)
       end
     end
+  end
+
+  defp restore_derived_from_snapshot_or_wipe!(store_dir, canonical_ctx) do
+    snaps = snapshots_dir(store_dir)
+    index_dir = Path.join(store_dir, "index")
+    cf = derived_cf_for_dir(store_dir)
+
+    case latest_valid_derived(snaps, cf, canonical_ctx) do
+      {:ok, slot, snap_dir, _payload} ->
+        replace_db_from_snapshot!(store_dir, index_dir, snap_dir)
+        Guard.remove_lock_for_restore!(store_dir)
+        clean_staging!(snaps)
+        {:restored, slot}
+
+      {:error, :no_valid_snapshot} ->
+        wipe_derived_store!(store_dir)
+    end
+  end
+
+  defp derived_cf_for_dir(store_dir) do
+    case Path.basename(store_dir) do
+      "filters" -> :filters
+      "scripthash" -> :scripthash
+      _ -> nil
+    end
+  end
+
+  defp latest_valid_derived(snaps_dir, cf, canonical_ctx) do
+    slots = [{:primary, "primary"}, {:secondary, "secondary"}]
+
+    Enum.find_value(slots, {:error, :no_valid_snapshot}, fn {slot_atom, slot_name} ->
+      with {:ok, ^slot_atom, dir, payload} <- check_slot(snaps_dir, slot_atom, slot_name),
+           :ok <- verify_derived_snapshot(dir, payload[:cf] || cf, payload[:tip], canonical_ctx) do
+        {:ok, slot_atom, dir, payload}
+      else
+        _ -> nil
+      end
+    end)
+  end
+
+  defp verify_derived_snapshot(_dir, nil, _expected_tip, _canonical_ctx), do: :ok
+
+  defp verify_derived_snapshot(dir, cf, expected_tip, canonical_ctx) do
+    case KV.open_readonly(dir, mode: :derived, column_families: [cf]) do
+      {:ok, ro} ->
+        try do
+          with {:ok, actual_tip} <- read_derived_tip(ro, cf),
+               :ok <- verify_expected_derived_tip(actual_tip, expected_tip),
+               :ok <- verify_derived_tip_against_canonical(actual_tip, canonical_ctx) do
+            :ok
+          end
+        after
+          KV.close(ro)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp read_derived_tip(ro_derived, cf) do
+    case KV.get(ro_derived, cf, "tip") do
+      :not_found -> {:ok, {-1, nil}}
+      {:ok, <<dh::32, dhash::binary-size(32)>>} -> {:ok, {dh, dhash}}
+      {:ok, _bad} -> {:error, :corrupt_derived_tip}
+    end
+  end
+
+  defp verify_expected_derived_tip(_actual, nil), do: :ok
+  defp verify_expected_derived_tip(tip, tip), do: :ok
+
+  defp verify_expected_derived_tip(actual, expected),
+    do: {:error, {:tip_mismatch, actual, expected}}
+
+  defp verify_derived_tip_against_canonical(_tip, nil), do: :ok
+  defp verify_derived_tip_against_canonical({-1, nil}, _canonical_ctx), do: :ok
+
+  defp verify_derived_tip_against_canonical({dh, dhash}, {ro_canonical, canonical_tip}) do
+    if dh <= canonical_tip.height and
+         block_in_canonical_at_height?(ro_canonical, dhash, dh, canonical_tip) do
+      :ok
+    else
+      {:error, :derived_ahead_of_canonical}
+    end
+  end
+
+  defp wipe_derived_store!(store_dir) do
+    File.rm_rf!(store_dir)
+    Guard.sync_dir!(Path.dirname(store_dir))
+    :wiped
   end
 
   @doc """
   Restores or wipes all dirty derived index stores under `chain_dir`.
   Returns a map of `%{name => :clean | {:restored, slot} | :wiped}`.
   """
-  def restore_derived!(chain_dir) do
+  def restore_derived!(chain_dir, canonical_ctx \\ nil) do
     for {name, dir} <- derived_store_dirs(chain_dir), into: %{} do
-      {name, restore_derived_store!(dir)}
+      {name, restore_derived_store!(dir, canonical_ctx)}
     end
   end
 
@@ -276,10 +435,11 @@ defmodule Exnode.Store.Snapshot do
     #    copies MANIFEST & CURRENT with fsync).
     :ok = KV.checkpoint(kv, staging)
 
-    # 2. Write checksummed SNAPSHOT_OK sentinel and fsync staging + parent.
+    # 2. Write checksummed SNAPSHOT_OK sentinel (fsyncs file + staging dir,
+    #    latching `guard` on any dir fsync failure), then fsync snaps_dir.
     sentinel_path = Path.join(staging, @sentinel)
 
-    case Guard.write_atomic_synced(sentinel_path, encode_sentinel(sentinel_payload)) do
+    case Guard.write_atomic_synced(sentinel_path, encode_sentinel(sentinel_payload), guard) do
       :ok ->
         :ok
 
@@ -292,7 +452,6 @@ defmodule Exnode.Store.Snapshot do
         )
     end
 
-    Guard.sync_dir!(staging, guard)
     Guard.sync_dir!(snaps_dir, guard)
 
     # 3. Rotate primary -> secondary -> staging -> primary (each step + dir fsync).
@@ -358,8 +517,11 @@ defmodule Exnode.Store.Snapshot do
       Guard.sync_dir!(chain_dir)
     end
 
-    # Handle derived/ if present and dirty.
-    derived = restore_derived!(chain_dir)
+    # Restore dirty derived stores (preferring a snapshot consistent with the
+    # restored canonical tip, including falling back to :secondary before wiping)
+    # and reconcile any clean derived store that ended up ahead of or diverged
+    # from the restored canonical archive.
+    derived = restore_and_reconcile_derived!(chain_dir, index_dir, sentinel.tip)
 
     # Clean any partial staging checkpoint left behind by a crash during rotation.
     clean_staging!(snaps)
@@ -376,6 +538,115 @@ defmodule Exnode.Store.Snapshot do
        taken_at: sentinel.taken_at,
        derived: derived
      }}
+  end
+
+  defp restore_derived_against_canonical!(chain_dir) do
+    index_dir = Path.join(chain_dir, "index")
+
+    if File.dir?(index_dir) and derived_store_dirs(chain_dir) != [] do
+      case KV.open_readonly(index_dir, mode: :canonical) do
+        {:ok, ro} ->
+          try do
+            case KV.get(ro, :meta, "archive") do
+              {:ok, bin} ->
+                meta = :erlang.binary_to_term(bin)
+                {:ok, rec_bin} = KV.get(ro, :blocks, <<meta.tip::32>>)
+                rec = :erlang.binary_to_term(rec_bin)
+                tip = %{id: meta.tip, height: rec.height, hash: rec.hash}
+                restore_and_reconcile_against_ro!(chain_dir, ro, tip)
+
+              :not_found ->
+                restore_derived!(chain_dir)
+            end
+          after
+            KV.close(ro)
+          end
+
+        {:error, _} ->
+          restore_derived!(chain_dir)
+      end
+    else
+      restore_derived!(chain_dir)
+    end
+  end
+
+  defp restore_and_reconcile_derived!(chain_dir, index_dir, canonical_tip) do
+    if derived_store_dirs(chain_dir) == [] do
+      %{}
+    else
+      {:ok, ro} = KV.open_readonly(index_dir, mode: :canonical)
+
+      try do
+        restore_and_reconcile_against_ro!(chain_dir, ro, canonical_tip)
+      after
+        KV.close(ro)
+      end
+    end
+  end
+
+  defp restore_and_reconcile_against_ro!(chain_dir, ro_canonical, canonical_tip) do
+    canonical_ctx = {ro_canonical, canonical_tip}
+    derived = restore_derived!(chain_dir, canonical_ctx)
+
+    Enum.reduce(derived_store_dirs(chain_dir), derived, fn {name, dir}, acc ->
+      cf = derived_cf_for_dir(dir)
+
+      if cf != nil and
+           not derived_consistent_with_canonical?(dir, cf, ro_canonical, canonical_tip) do
+        Logger.warning(
+          "reconciling derived:#{name} store at #{dir}: indexed tip is ahead of or absent from restored canonical archive (height #{canonical_tip.height})"
+        )
+
+        Map.put(acc, name, restore_derived_from_snapshot_or_wipe!(dir, canonical_ctx))
+      else
+        acc
+      end
+    end)
+  end
+
+  defp derived_consistent_with_canonical?(store_dir, cf, ro_canonical, canonical_tip) do
+    index_dir = Path.join(store_dir, "index")
+
+    case KV.open_readonly(index_dir, mode: :derived, column_families: [cf]) do
+      {:error, _} ->
+        false
+
+      {:ok, ro_derived} ->
+        try do
+          case KV.get(ro_derived, cf, "tip") do
+            :not_found ->
+              true
+
+            {:ok, <<dh::32, dhash::binary-size(32)>>} ->
+              dh <= canonical_tip.height and
+                block_in_canonical_at_height?(ro_canonical, dhash, dh, canonical_tip)
+
+            {:ok, _bad} ->
+              false
+          end
+        after
+          KV.close(ro_derived)
+        end
+    end
+  end
+
+  defp block_in_canonical_at_height?(ro_canonical, hash, height, canonical_tip) do
+    case KV.get(ro_canonical, :blockhash, hash) do
+      {:ok, <<bid::32>>} ->
+        case KV.get(ro_canonical, :blocks, <<bid::32>>) do
+          {:ok, bin} ->
+            rec = :erlang.binary_to_term(bin)
+            rec.height == height and (height < canonical_tip.height or hash == canonical_tip.hash)
+
+          :not_found ->
+            false
+        end
+
+      _ ->
+        false
+    end
+  rescue
+    ArgumentError -> false
   end
 
   defp verify_canonical_snapshot!(snap_dir, sentinel) do
@@ -482,12 +753,26 @@ defmodule Exnode.Store.Snapshot do
   defp copy_file_synced!(src, dst) do
     data = File.read!(src)
 
-    with {:ok, fd} <- :file.open(dst, [:write, :raw, :binary]),
-         :ok <- :file.write(fd, data),
-         :ok <- :file.sync(fd),
-         :ok <- :file.close(fd) do
-      :ok
-    else
+    res =
+      case :file.open(dst, [:write, :raw, :binary]) do
+        {:ok, fd} ->
+          try do
+            with :ok <- :file.write(fd, data),
+                 :ok <- :file.sync(fd) do
+              :ok
+            end
+          after
+            :file.close(fd)
+          end
+
+        err ->
+          err
+      end
+
+    case res do
+      :ok ->
+        :ok
+
       err ->
         raise StorageError,
           source: :snapshot,

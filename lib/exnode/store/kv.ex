@@ -85,6 +85,24 @@ defmodule Exnode.Store.KV do
   @doc "RocksDB's open table-file bound when `open/2` is given none."
   def default_max_open_files, do: @default_max_open_files
 
+  @doc """
+  Inspects an existing RocksDB directory at `path` to determine whether it uses
+  the legacy single-store layout (`:legacy`, containing a `"pending"` column
+  family) or the split `:canonical` layout. Returns `{:ok, :canonical | :legacy}`
+  or `{:error, reason}`.
+  """
+  @spec detect_mode(Path.t()) :: {:ok, :canonical | :legacy} | {:error, term()}
+  def detect_mode(path) do
+    if not File.dir?(path) do
+      {:error, :enoent}
+    else
+      case :rocksdb.list_column_families(String.to_charlist(path), []) do
+        {:ok, cfs} -> {:ok, if(~c"pending" in cfs, do: :legacy, else: :canonical)}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
   @doc "Opens (creating if needed) the store at `path` with the given column families
   (`:mode`: `:canonical | :staging | :derived | :legacy`, default `:legacy`;
   `:guard`: optional `Exnode.Store.Guard` for fault latching;

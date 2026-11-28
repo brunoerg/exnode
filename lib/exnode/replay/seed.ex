@@ -174,8 +174,12 @@ defmodule Exnode.Replay.Seed do
     case :os.type() do
       {:unix, :darwin} ->
         case System.cmd("cp", ["-a", "-c", src, dst], stderr_to_stdout: true) do
-          {_, 0} -> :ok
-          _ -> {_, 0} = System.cmd("cp", ["-a", src, dst])
+          {_, 0} ->
+            :ok
+
+          _ ->
+            File.rm_rf!(dst)
+            {_, 0} = System.cmd("cp", ["-a", src, dst])
         end
 
       _ ->

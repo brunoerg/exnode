@@ -178,14 +178,14 @@ defmodule Exnode.Index.ScripthashReuseTest do
     assert new.pread_bytes < old.pread_bytes
     assert new.output_groups >= 1
 
-    # An undo list that does not match the inputs raises (both directions).
+    # An undo list that does not match the inputs raises StorageError (both directions).
     rec = Archive.block_record!(r, b4_id)
 
     for bad <- [Enum.drop(rec.undo, 1), rec.undo ++ [base]] do
       :ok =
         KV.write(kv, [{:put, :blocks, <<b4_id::32>>, :erlang.term_to_binary(%{rec | undo: bad})}])
 
-      assert_raise ArgumentError, fn ->
+      assert_raise Exnode.StorageError, fn ->
         Scripthash.block_ops(4, b4_id, Archive.reader(a), :put)
       end
     end
