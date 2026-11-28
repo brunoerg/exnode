@@ -5,12 +5,20 @@ KERNEL_LIB := $(CORE_DIR)/build-kernel/lib
 ERTS_INCLUDE_DIR ?= $(shell erl -noshell -eval 'io:format("~ts/erts-~ts/include", [code:root_dir(), erlang:system_info(version)]), halt().')
 PRIV := $(CURDIR)/priv/native
 
+UNAME_S := $(shell uname -s)
 CFLAGS ?= -O2 -Wall -Wextra -Werror
 # Hardening whatever the toolchain's defaults (some enable none of it),
 # kept when CFLAGS is overridden. -U first: some compilers predefine the
 # fortify level and a plain -D would be a redefinition (an error with -Werror).
+ifeq ($(UNAME_S),Darwin)
+HARDEN_CFLAGS := -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+HARDEN_LDFLAGS :=
+NIF_SHARED_LDFLAGS := -shared -undefined dynamic_lookup
+else
 HARDEN_CFLAGS := -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
 HARDEN_LDFLAGS := -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
+NIF_SHARED_LDFLAGS := -shared
+endif
 # BUNDLE_KERNEL=1 (release builds): copy libbitcoinkernel into priv/native and
 # find it there ($ORIGIN) instead of in the Core checkout, whose absolute path
 # would otherwise be written into the binaries.
@@ -25,7 +33,7 @@ KERNEL_BUNDLED :=
 endif
 
 NIF_CFLAGS := $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -I$(ERTS_INCLUDE_DIR) -I$(KERNEL_INC)
-NIF_LDFLAGS := -shared $(HARDEN_LDFLAGS) -L$(KERNEL_LIB) -lbitcoinkernel -Wl,-rpath,'$(KERNEL_RPATH)'
+NIF_LDFLAGS := $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS) -L$(KERNEL_LIB) -lbitcoinkernel -Wl,-rpath,'$(KERNEL_RPATH)'
 
 SECP_INC := $(CORE_DIR)/src/secp256k1/include
 SECP_LIB := $(CORE_DIR)/build-kernel/src/secp256k1/lib/libsecp256k1.a
@@ -43,17 +51,17 @@ endif
 # ElligatorSwift for BIP324: the libsecp256k1 built with the pinned Core.
 $(PRIV)/secp_nif.so: native/secp_nif/secp_nif.c $(SECP_LIB)
 	@mkdir -p $(PRIV)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -D_DEFAULT_SOURCE -I$(ERTS_INCLUDE_DIR) -I$(SECP_INC) $< -o $@ -shared $(HARDEN_LDFLAGS) $(SECP_LIB)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -D_DEFAULT_SOURCE -I$(ERTS_INCLUDE_DIR) -I$(SECP_INC) $< -o $@ $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS) $(SECP_LIB)
 
 # Key-ordered packed KV records (Exnode.Store.PackedSort): no libraries.
 $(PRIV)/sort_nif.so: native/sort_nif/sort_nif.c
 	@mkdir -p $(PRIV)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -I$(ERTS_INCLUDE_DIR) $< -o $@ -shared $(HARDEN_LDFLAGS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -I$(ERTS_INCLUDE_DIR) $< -o $@ $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS)
 
 # The archive overlay's coin tables (Exnode.Archive.Overlay): no libraries.
 $(PRIV)/overlay_nif.so: native/overlay_nif/overlay_nif.c
 	@mkdir -p $(PRIV)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -D_DEFAULT_SOURCE -I$(ERTS_INCLUDE_DIR) $< -o $@ -shared $(HARDEN_LDFLAGS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -D_DEFAULT_SOURCE -I$(ERTS_INCLUDE_DIR) $< -o $@ $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS)
 
 $(PRIV)/kernel_nif.so: native/kernel_nif/kernel_nif.c $(KERNEL_INC)/bitcoinkernel.h
 	@mkdir -p $(PRIV)

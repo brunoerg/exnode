@@ -26,11 +26,30 @@
  * Every record is bounds-checked before anything is changed: a malformed
  * binary is badarg and leaves the tables as they were.
  */
+#include <errno.h>
 #include <erl_nif.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+
+static int fill_random(void *buf, size_t len) {
+#if defined(__APPLE__)
+    return getentropy(buf, len) == 0;
+#else
+    unsigned char *p = buf;
+    while (len > 0) {
+        ssize_t r = getrandom(p, len, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        p += (size_t)r;
+        len -= (size_t)r;
+    }
+    return 1;
+#endif
+}
 
 typedef struct {
     uint64_t output_id;
@@ -179,8 +198,15 @@ static int table_resize(table_t *t, size_t cap) {
  * tombstones are most of it. */
 static int table_reserve(table_t *t) {
     if (t->cap == 0) return table_resize(t, MIN_CAP);
+    if (t->cap > SIZE_MAX / 10) return 0;
     if ((t->size + t->tombs + 1) * 10 <= t->cap * 7) return 1;
-    size_t cap = (t->size + 1) * 10 > t->cap * 5 ? t->cap * 2 : t->cap;
+    size_t cap;
+    if ((t->size + 1) * 10 > t->cap * 5) {
+        if (t->cap > SIZE_MAX / 2 / sizeof(slot_t)) return 0;
+        cap = t->cap * 2;
+    } else {
+        cap = t->cap;
+    }
     return table_resize(t, cap);
 }
 
@@ -344,12 +370,13 @@ static int get_ov(ErlNifEnv *env, ERL_NIF_TERM t, overlay_t **ov) {
 static ERL_NIF_TERM nif_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;
     overlay_t *ov = enif_alloc_resource(overlay_type, sizeof(overlay_t));
+    if (!ov) return enomem(env);
     memset(ov, 0, sizeof(*ov));
     uint64_t k[2];
     ov->lock = enif_rwlock_create("exnode_overlay");
     table_init(&ov->coins);
     table_init(&ov->spent);
-    if (!ov->lock || getrandom(k, sizeof(k), 0) != sizeof(k)) {
+    if (!ov->lock || !fill_random(k, sizeof(k))) {
         enif_release_resource(ov);
         return enomem(env);
     }

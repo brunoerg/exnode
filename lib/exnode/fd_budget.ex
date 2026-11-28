@@ -36,15 +36,23 @@ defmodule Exnode.FdBudget do
   @max_table_files 4096
 
   @doc """
-  The soft `RLIMIT_NOFILE` of this OS process (`/proc/self/limits`), or
-  `:unknown` where that file does not exist.
+  The soft `RLIMIT_NOFILE` of this OS process (`/proc/self/limits`, falling
+  back to `:erlang.system_info(:check_io)`'s `:max_fds` on non-Linux hosts),
+  or `:unknown` if neither is available.
   """
   def soft_limit do
     with {:ok, text} <- File.read("/proc/self/limits"),
          [_, soft] <- Regex.run(~r/^Max open files\s+(\d+|unlimited)/m, text) do
       if soft == "unlimited", do: :infinity, else: String.to_integer(soft)
     else
-      _ -> :unknown
+      _ ->
+        :erlang.system_info(:check_io)
+        |> List.wrap()
+        |> List.flatten()
+        |> Enum.find_value(:unknown, fn
+          {:max_fds, n} when is_integer(n) and n > 0 -> n
+          _ -> nil
+        end)
     end
   end
 

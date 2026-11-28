@@ -86,6 +86,11 @@ static ERL_NIF_TERM verify_tx(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[
     size_t built = 0;
 
     if (nin > 0) {
+        if (nin > SIZE_MAX / sizeof(*spks) || nin > SIZE_MAX / sizeof(*outs) ||
+            nin > SIZE_MAX / sizeof(*amounts) || nin > SIZE_MAX / sizeof(ERL_NIF_TERM)) {
+            result = enif_raise_exception(env, enif_make_atom(env, "enomem"));
+            goto cleanup;
+        }
         spks = enif_alloc(sizeof(*spks) * nin);
         outs = enif_alloc(sizeof(*outs) * nin);
         amounts = enif_alloc(sizeof(*amounts) * nin);
