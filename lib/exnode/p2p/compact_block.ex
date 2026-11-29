@@ -27,7 +27,9 @@ defmodule Exnode.P2P.CompactBlock do
   @doc "Decodes a `cmpctblock` payload. `prefilled` holds absolute indexes."
   def decode(payload) do
     with <<hdr::binary-size(80), nonce::little-64, rest::binary>> <- payload,
-         {header, ""} <- Header.decode(hdr),
+         # Copy the 80-byte header (> 64 B BEAM heap threshold) so partials
+         # retained for up to 60s never pin the full ~600 KB-4 MB cmpctblock.
+         {header, ""} <- Header.decode(:binary.copy(hdr)),
          {n, rest} <- CompactSize.decode(rest),
          true <- n <= @max_txs || :too_many,
          <<ids::binary-size(n * 6), rest::binary>> <- rest,
@@ -55,9 +57,23 @@ defmodule Exnode.P2P.CompactBlock do
       {:error, :index}
     else
       {tx, rest} = Tx.decode(rest)
+      tx = detach_tx(tx)
       decode_prefilled(n - 1, rest, idx, [{idx, tx} | acc])
     end
   end
+
+  # Avoid letting a small prefilled tx held in a partial reconstruction pin
+  # a large ~600 KB cmpctblock receive binary for up to 60 seconds.
+  defp detach_tx(%Tx{raw: raw} = tx) when is_binary(raw) do
+    if :binary.referenced_byte_size(raw) - byte_size(raw) >= 4_096 do
+      {:ok, owned} = Tx.decode_exact(:binary.copy(raw))
+      owned
+    else
+      tx
+    end
+  end
+
+  defp detach_tx(tx), do: tx
 
   @doc "Core `CBlockHeaderAndShortTxIDs(block, nonce)`: the coinbase prefilled, all other txs as short ids."
   def from_block(%Block{txs: [cb | rest]} = b, nonce) do

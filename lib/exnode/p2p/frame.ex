@@ -59,11 +59,15 @@ defmodule Exnode.P2P.Frame do
       true ->
         <<payload::binary-size(len), rest::binary>> = rest
         <<expected::binary-size(4), _::binary>> = Hash.hash256(payload)
-        command = cmd |> :binary.split(<<0>>) |> hd()
 
-        if expected != checksum or not valid_command?(cmd),
-          do: {:reject, command, rest},
-          else: {:ok, command, payload, rest}
+        case parse_command(cmd) do
+          {:ok, command} when expected == checksum ->
+            {:ok, command, payload, rest}
+
+          _ ->
+            command = cmd |> :binary.split(<<0>>) |> hd()
+            {:reject, command, rest}
+        end
     end
   end
 
@@ -90,16 +94,24 @@ defmodule Exnode.P2P.Frame do
 
   def header_size, do: @header_size
 
-  # Core: CMessageHeader::IsMessageTypeValid. Printable ASCII, then only NULs
-  # after the first NUL.
-  defp valid_command?(cmd) do
+  @doc """
+  Core `CMessageHeader::IsMessageTypeValid` (shared by v1 `Frame` and BIP324 v2
+  `V2.Transport`): parses a 12-byte NUL-padded ASCII command name into
+  `{:ok, name}` or `:error` if non-printable or containing non-NUL bytes after
+  the first NUL.
+  """
+  def parse_command(<<cmd::binary-size(12)>>) do
     {name, padding} =
       case :binary.match(cmd, <<0>>) do
         {pos, _} -> {binary_part(cmd, 0, pos), binary_part(cmd, pos, 12 - pos)}
         :nomatch -> {cmd, <<>>}
       end
 
-    for(<<c <- name>>, reduce: true, do: (ok -> ok and c >= 0x20 and c <= 0x7E)) and
-      for(<<c <- padding>>, reduce: true, do: (ok -> ok and c == 0))
+    printable? = for(<<c <- name>>, reduce: true, do: (ok -> ok and c >= 0x20 and c <= 0x7E))
+    zeros? = for(<<c <- padding>>, reduce: true, do: (ok -> ok and c == 0))
+
+    if printable? and zeros?, do: {:ok, name}, else: :error
   end
+
+  def parse_command(_), do: :error
 end

@@ -80,10 +80,18 @@ defmodule Exnode.P2P.Peer.Conn do
     end
   end
 
+  @doc "Attaches an accepted inbound socket, returning `{:ok, conn}` or `{:error, reason}`."
+  def try_attach(%__MODULE__{} = conn, sock, now) do
+    case :inet.setopts(sock, [active: :once] ++ send_opts(conn)) do
+      :ok -> {:ok, start_session(%{conn | socket: sock}, now)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   @doc "Attaches an accepted inbound socket, sets options, starts writer and v2 detection."
   def attach(%__MODULE__{} = conn, sock, now) do
-    :ok = :inet.setopts(sock, [active: :once] ++ send_opts(conn))
-    start_session(%{conn | socket: sock}, now)
+    {:ok, conn} = try_attach(conn, sock, now)
+    conn
   end
 
   @doc "Encodes `{cmd, payload}` for v1 or v2 and queues the bytes on the writer."

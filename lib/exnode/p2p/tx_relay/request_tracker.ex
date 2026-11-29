@@ -133,6 +133,7 @@ defmodule Exnode.P2P.TxRelay.RequestTracker do
         rt
 
       %{^peer => %{^h => a}} ->
+        rt = delete_tree_entries(rt, a)
         rt = if a.state == :requested, do: release(rt, peer, h), else: rt
         rt = %{rt | ann: ann_put(rt.ann, peer, h, %{a | state: :completed})}
         if only_uncompleted?(rt, peer, h), do: delete_hashes(rt, [h]), else: rt
@@ -145,8 +146,21 @@ defmodule Exnode.P2P.TxRelay.RequestTracker do
   @doc "Removes one announcement of `h` for `peer`, whatever its state."
   def erase(%__MODULE__{} = rt, peer, h) do
     case rt.ann do
-      %{^peer => %{^h => _} = m} ->
+      %{^peer => %{^h => a} = m} ->
+        rt = delete_tree_entries(rt, a)
         peers = MapSet.delete(Map.get(rt.ann_peers, h, MapSet.new()), peer)
+
+        waiting =
+          case rt.waiting do
+            %{^h => list} ->
+              case Enum.reject(list, &(elem(&1, 2) == peer)) do
+                [] -> Map.delete(rt.waiting, h)
+                kept -> Map.put(rt.waiting, h, kept)
+              end
+
+            _ ->
+              rt.waiting
+          end
 
         %{
           rt
@@ -155,7 +169,8 @@ defmodule Exnode.P2P.TxRelay.RequestTracker do
               if(MapSet.size(peers) == 0,
                 do: Map.delete(rt.ann_peers, h),
                 else: Map.put(rt.ann_peers, h, peers)
-              )
+              ),
+            waiting: waiting
         }
 
       _ ->
@@ -163,14 +178,51 @@ defmodule Exnode.P2P.TxRelay.RequestTracker do
     end
   end
 
-  @doc "Deletes all announcements of `hashes` across every peer."
+  @doc "Deletes all announcements of `hashes` across every peer in O(affected peers × hashes)."
   def delete_hashes(%__MODULE__{} = rt, hashes) do
     hs = Enum.uniq(hashes)
 
-    {ann, in_flight} =
-      Enum.reduce(rt.ann, {rt.ann, rt.in_flight}, fn {peer, m}, {acc, inf} ->
-        n = Enum.count(hs, &match?(%{state: :requested}, Map.get(m, &1)))
-        {put_peer(acc, peer, Map.drop(m, hs)), dec_in_flight(inf, peer, n)}
+    # Collect only peers that actually hold at least one hash in `hs` via `ann_peers`.
+    by_peer =
+      Enum.reduce(hs, %{}, fn h, acc ->
+        case rt.ann_peers do
+          %{^h => peers} ->
+            Enum.reduce(peers, acc, fn peer, m -> Map.update(m, peer, [h], &[h | &1]) end)
+
+          _ ->
+            acc
+        end
+      end)
+
+    {ann, in_flight, ready, expiry} =
+      Enum.reduce(by_peer, {rt.ann, rt.in_flight, rt.ready, rt.expiry}, fn
+        {peer, peer_hs}, {ann_acc, inf_acc, ready_acc, exp_acc} ->
+          case ann_acc do
+            %{^peer => m} ->
+              {req_count, ready_acc, exp_acc} =
+                Enum.reduce(peer_hs, {0, ready_acc, exp_acc}, fn h, {n, r, e} ->
+                  case m do
+                    %{^h => a} ->
+                      r = :gb_trees.delete_any({a.ready_at, a.seq}, r)
+
+                      e =
+                        if a.expiry != nil,
+                          do: :gb_trees.delete_any({a.expiry, a.seq}, e),
+                          else: e
+
+                      {if(a.state == :requested, do: n + 1, else: n), r, e}
+
+                    _ ->
+                      {n, r, e}
+                  end
+                end)
+
+              {put_peer(ann_acc, peer, Map.drop(m, peer_hs)),
+               dec_in_flight(inf_acc, peer, req_count), ready_acc, exp_acc}
+
+            _ ->
+              {ann_acc, inf_acc, ready_acc, exp_acc}
+          end
       end)
 
     %{
@@ -178,9 +230,20 @@ defmodule Exnode.P2P.TxRelay.RequestTracker do
       | ann: ann,
         ann_peers: Map.drop(rt.ann_peers, hs),
         in_flight: in_flight,
+        ready: ready,
+        expiry: expiry,
         requested: Map.drop(rt.requested, hs),
         waiting: Map.drop(rt.waiting, hs)
     }
+  end
+
+  defp delete_tree_entries(%__MODULE__{} = rt, a) do
+    ready = :gb_trees.delete_any({a.ready_at, a.seq}, rt.ready)
+
+    expiry =
+      if a.expiry != nil, do: :gb_trees.delete_any({a.expiry, a.seq}, rt.expiry), else: rt.expiry
+
+    %{rt | ready: ready, expiry: expiry}
   end
 
   @doc "Core `DisconnectedPeer`: completes and removes all announcements of `peer`."
@@ -292,7 +355,9 @@ defmodule Exnode.P2P.TxRelay.RequestTracker do
   defp release(%__MODULE__{} = rt, peer, h) do
     ready =
       Enum.reduce(Map.get(rt.waiting, h, []), rt.ready, fn {ready_at, seq, p}, t ->
-        :gb_trees.enter({ready_at, seq}, {p, h}, t)
+        if match?(%{^p => %{^h => %{state: :candidate, seq: ^seq}}}, rt.ann),
+          do: :gb_trees.enter({ready_at, seq}, {p, h}, t),
+          else: t
       end)
 
     %{

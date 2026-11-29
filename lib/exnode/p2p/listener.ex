@@ -112,7 +112,7 @@ defmodule Exnode.P2P.Listener do
            v2: Exnode.P2P.Connman.local_v2?(node)
          }}
 
-      case DynamicSupervisor.start_child(Keyword.fetch!(opts, :peer_sup), spec) do
+      case start_peer_child(Keyword.fetch!(opts, :peer_sup), spec) do
         {:ok, pid} ->
           case :gen_tcp.controlling_process(sock, pid) do
             :ok ->
@@ -148,6 +148,12 @@ defmodule Exnode.P2P.Listener do
 
     :exit, _ ->
       false
+  end
+
+  defp start_peer_child(peer_sup, spec) do
+    DynamicSupervisor.start_child(peer_sup, spec)
+  catch
+    :exit, _ -> :error
   end
 
   defp registered?(connman, pid, target, timeout) do

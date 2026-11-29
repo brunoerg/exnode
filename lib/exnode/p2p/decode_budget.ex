@@ -38,7 +38,8 @@ defmodule Exnode.P2P.DecodeBudget do
   @doc """
   Runs `fun` holding `n` bytes of the budget (no budget is taken when
   `server` is nil or `n` is below `min_bytes/0`). Blocks until granted.
-  The caller holds at most one grant at a time. Returns fun's result, or
+  Each grant is tracked by its unique monitor ref (safe across nested calls
+  and crashes). Returns fun's result, or
   `:unavailable` (fun not run) if the budget server is not running: it sits
   before the connections in the P2P subtree, so the peers are being
   restarted with it anyway.
@@ -54,7 +55,7 @@ defmodule Exnode.P2P.DecodeBudget do
 
   def with_budget(server, n, fun, opts) do
     case acquire(server, n) do
-      :ok ->
+      {:ok, ref} ->
         try do
           fun.()
         after
@@ -64,7 +65,7 @@ defmodule Exnode.P2P.DecodeBudget do
             :erlang.garbage_collect()
           end
 
-          GenServer.cast(server, {:release, self()})
+          GenServer.cast(server, {:release, ref})
         end
 
       :unavailable ->
@@ -158,26 +159,24 @@ defmodule Exnode.P2P.DecodeBudget do
   end
 
   @impl true
-  def handle_cast({:release, pid}, st), do: {:noreply, release(st, pid)}
+  def handle_cast({:release, ref}, st), do: {:noreply, release(st, ref)}
 
   @impl true
-  def handle_info({:DOWN, ref, :process, pid, _}, st) do
-    case st.holders do
-      %{^pid => {_, ^ref}} ->
-        {:noreply, release(st, pid)}
-
-      _ ->
-        waiting = :queue.filter(fn {_, _, _, r} -> r != ref end, st.waiting)
-        {:noreply, grant(%{st | waiting: waiting})}
+  def handle_info({:DOWN, ref, :process, _pid, _}, st) do
+    if Map.has_key?(st.holders, ref) do
+      {:noreply, release(st, ref)}
+    else
+      waiting = :queue.filter(fn {_, _, _, r} -> r != ref end, st.waiting)
+      {:noreply, grant(%{st | waiting: waiting})}
     end
   end
 
-  defp release(st, pid) do
-    case Map.pop(st.holders, pid) do
+  defp release(st, ref) do
+    case Map.pop(st.holders, ref) do
       {nil, _} ->
         st
 
-      {{n, ref}, holders} ->
+      {n, holders} ->
         Process.demonitor(ref, [:flush])
         grant(%{st | holders: holders, available: st.available + n})
     end
@@ -186,14 +185,14 @@ defmodule Exnode.P2P.DecodeBudget do
   # FIFO: the head waits until it fits, so a large request is not starved.
   defp grant(st) do
     case :queue.peek(st.waiting) do
-      {:value, {from, pid, n, ref}} when n <= st.available ->
-        GenServer.reply(from, :ok)
+      {:value, {from, _pid, n, ref}} when n <= st.available ->
+        GenServer.reply(from, {:ok, ref})
 
         grant(%{
           st
           | waiting: :queue.drop(st.waiting),
             available: st.available - n,
-            holders: Map.put(st.holders, pid, {n, ref})
+            holders: Map.put(st.holders, ref, n)
         })
 
       _ ->
