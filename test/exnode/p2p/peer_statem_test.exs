@@ -235,7 +235,7 @@ defmodule Exnode.P2P.PeerStatemTest do
         wait_until(fn -> elem(:sys.get_state(pid), 0) == {:ready, :active} end)
       after
         :erlang.trace_pattern({Exnode.P2P.Peer, :handle_event, 4}, false, [:local])
-        :erlang.trace(pid, false, [:call])
+        safe_untrace(pid, [:call])
       end
 
       assert_receive {:trace, ^pid, :call,
@@ -334,7 +334,7 @@ defmodule Exnode.P2P.PeerStatemTest do
         :erlang.trace_pattern({Exnode.P2P.DecodeBudget, :with_budget, 4}, false, [:local])
         :erlang.trace_pattern({Exnode.Codec.Block, :decode_exact, 1}, false, [:local])
         :erlang.trace(:new_processes, false, [:call])
-        :erlang.trace(pid, false, [:call])
+        safe_untrace(pid, [:call])
       end
 
       budget_name = n.decode_budget
@@ -384,7 +384,7 @@ defmodule Exnode.P2P.PeerStatemTest do
         assert_receive {:done, :inline_ok}, 1_000
       after
         :erlang.trace_pattern({:erlang, :garbage_collect, 0}, false, [:local])
-        if Process.alive?(runner), do: :erlang.trace(runner, false, [:call])
+        safe_untrace(runner, [:call])
         send(runner, :stop)
       end
 
@@ -447,5 +447,11 @@ defmodule Exnode.P2P.PeerStatemTest do
       assert {:error, :closed} = :gen_tcp.recv(c, 0, 1_500)
       assert Process.alive?(l)
     end
+  end
+
+  defp safe_untrace(pid, flags) do
+    :erlang.trace(pid, false, flags)
+  rescue
+    ArgumentError -> :ok
   end
 end
