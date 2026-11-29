@@ -1011,17 +1011,10 @@ defmodule Exnode.P2P.Peer do
   end
 
   defp run_tick(state, %Data{} = data) when state in [:awaiting_version, :awaiting_verack] do
-    t = now(data)
-
-    cond do
-      t - data.handshake.connected_at > @handshake_timeout_s ->
-        closing(data, :handshake_timeout)
-
-      reason = inactivity(data, t) ->
-        {:stop, {:shutdown, reason}, data}
-
-      true ->
-        {:ok, state, data}
+    if now(data) - data.handshake.connected_at > @handshake_timeout_s do
+      closing(data, :handshake_timeout)
+    else
+      {:ok, state, data}
     end
   end
 
