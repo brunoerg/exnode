@@ -292,16 +292,14 @@ defmodule Exnode.Mempool.ActiveViewRaceTest do
       )
 
     # Put one tx in Mempool at tip 101 so the pool is non-empty.
+    # Mempool initialized tip_hash from Chain.View on start (no manual poke needed).
+    assert :sys.get_state(mp).tip_hash == hdr.hash
     p2wpkh = <<0, 20, 1::160>>
     cb1 = hd(hd(blocks).txs)
     tx_in_pool = BB.tx([{cb1.txid, 0}], [{49 * 100_000_000, p2wpkh}])
     assert {:ok, _} = Mempool.accept(mp, tx_in_pool)
 
-    # Sync Mempool's tip_hash to block 101, then connect block 102 on Chain.State
-    # without delivering the update to Mempool.
-    b101_hash = hdr.hash
-    :sys.replace_state(mp, fn st -> %{st | tip_hash: b101_hash} end)
-
+    # Connect block 102 on Chain.State without delivering the update to Mempool.
     {[b102], _} = build_chain(hdr, 102..102)
     {:ok, :connected} = State.submit_block(cs_name, b102)
 
@@ -326,6 +324,76 @@ defmodule Exnode.Mempool.ActiveViewRaceTest do
 
     assert [{:error, ^parent, %{result: :reconsiderable, reason: "tip-changed"}}] =
              Mempool.test_accept(mp, [parent])
+
+    # RPC testmempoolaccept surfaces package-error on tip-changed for multi-tx packages.
+    ctx = %{chain_state: cs_name, headers: hs, mempool: mp, params: @p}
+
+    raws =
+      Enum.map([parent, child], fn tx ->
+        tx |> Exnode.Codec.Tx.encode() |> IO.iodata_to_binary() |> Base.encode16(case: :lower)
+      end)
+
+    {:ok, json} = Exnode.RPC.Methods.call("testmempoolaccept", [raws], ctx)
+    decoded = json |> Jason.encode!() |> Jason.decode!()
+    assert Enum.all?(decoded, &(&1["package-error"] == "tip-changed"))
+  end
+
+  test "finish_accept rejects with tip-changed when Chain.View advances before :mempool_update arrives",
+       %{tmp_dir: dir} do
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    cs_name = :"cs_finish_skew_#{System.unique_integer([:positive])}"
+    mp_name = :"mp_finish_skew_#{System.unique_integer([:positive])}"
+
+    {:ok, _cs} =
+      State.start_link(
+        name: cs_name,
+        params: @p,
+        headers: hs,
+        kv: kv,
+        hot: Path.join(dir, "hot")
+      )
+
+    # No mempool configured on Chain.State: block 102 will advance Chain.View
+    # without sending {:mempool_update, ...} to Mempool.
+    {blocks, hdr} = build_chain(@p.genesis.header, 1..101)
+    for b <- blocks, do: {:ok, :connected} = State.submit_block(cs_name, b)
+
+    test_pid = self()
+
+    verify = fn _raw, _spent, _flags ->
+      send(test_pid, {:verifying, self()})
+      receive do: (:go -> :ok)
+    end
+
+    {:ok, mp} =
+      Mempool.start_link(
+        name: mp_name,
+        chain_state: cs_name,
+        headers: hs,
+        params: @p,
+        verify: verify
+      )
+
+    p2wpkh = <<0, 20, 1::160>>
+    cb1 = hd(hd(blocks).txs)
+    tx = BB.tx([{cb1.txid, 0}], [{49 * 100_000_000, p2wpkh}])
+
+    task = Task.async(fn -> Mempool.accept(mp, tx) end)
+    assert_receive {:verifying, worker}, 2_000
+
+    # Mine block 102 spending/advancing the chain while scripts are still running,
+    # before Mempool receives {:mempool_update, ...}.
+    {[b102], _} = build_chain(hdr, 102..102)
+    {:ok, :connected} = State.submit_block(cs_name, b102)
+
+    send(worker, :go)
+
+    assert {:error, %{result: :reconsiderable, reason: "tip-changed"}} =
+             Task.await(task, 5_000)
+
+    refute Mempool.has?(mp, tx.txid)
+    assert Mempool.size(mp) == 0
   end
 
   test "commit keeps active_gen even during disk fsync (Segments.sync + KV.write)", %{

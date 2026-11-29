@@ -209,8 +209,10 @@ defmodule Exnode.Mempool do
 
   @impl true
   def init(opts) do
+    chain_state = Keyword.fetch!(opts, :chain_state)
+
     st = %{
-      chain_state: Keyword.fetch!(opts, :chain_state),
+      chain_state: chain_state,
       headers: Keyword.fetch!(opts, :headers),
       params: Keyword.fetch!(opts, :params),
       clock: Keyword.get(opts, :clock, fn -> System.os_time(:second) end),
@@ -219,7 +221,7 @@ defmodule Exnode.Mempool do
         fees: Accept.new_fee_state(),
         opts: Map.merge(Accept.default_opts(), Map.new(Keyword.get(opts, :policy, [])))
       },
-      tip_hash: nil,
+      tip_hash: initial_tip_hash(chain_state),
       unbroadcast: MapSet.new(),
       listeners: Keyword.get(opts, :listeners, []),
       verify: Keyword.get(opts, :verify, &Exnode.Kernel.verify_tx_all/3),
@@ -364,7 +366,9 @@ defmodule Exnode.Mempool do
         end
 
       {:reply, reply,
-       %{st | state: s, unbroadcast: unbroadcast} |> prune_unbroadcast() |> refresh_soon()}
+       %{st | state: s, unbroadcast: unbroadcast, tip_hash: chain.tip.hash}
+       |> prune_unbroadcast()
+       |> refresh_soon()}
     end
   end
 
@@ -686,7 +690,7 @@ defmodule Exnode.Mempool do
       for {:ok, tx, res} <- Package.accepted(reply, txs),
           do: notify(st, {:mempool_accepted, tx, res, origin})
 
-      {reply, %{st | state: s} |> prune_unbroadcast() |> refresh_soon()}
+      {reply, %{st | state: s, tip_hash: chain.tip.hash} |> prune_unbroadcast() |> refresh_soon()}
     end
   end
 
@@ -728,14 +732,16 @@ defmodule Exnode.Mempool do
                 chain: chain,
                 spent: spent,
                 flags: flags,
-                tip_hash: st.tip_hash,
+                tip_hash: chain.tip.hash,
                 # The state prepare/4 judged against (shared, not copied).
                 state: st.state
               })
 
             %{
               st
-              | jobs: Map.put(st.jobs, task.ref, job),
+              | tip_hash:
+                  if(map_size(st.state.pool.entries) == 0, do: chain.tip.hash, else: st.tip_hash),
+                jobs: Map.put(st.jobs, task.ref, job),
                 pending_spends:
                   Enum.reduce(inputs(job.tx), st.pending_spends, &Map.put(&2, &1, task.ref)),
                 pending_txids: MapSet.put(st.pending_txids, job.tx.txid)
@@ -745,6 +751,35 @@ defmodule Exnode.Mempool do
     end
   end
 
+  defp initial_tip_hash(chain_state) do
+    case ChainState.view(chain_state) do
+      nil ->
+        nil
+
+      view ->
+        try do
+          ChainState.view_tip(view).hash
+        rescue
+          ArgumentError -> nil
+        end
+    end
+  end
+
+  defp live_tip_hash(chain_state) do
+    with view when view != nil <- ChainState.view(chain_state),
+         {:ok, {tip, _}} <- Exnode.Chain.View.resolve_active(view, []) do
+      tip.hash
+    else
+      _ ->
+        {tip, _} = ChainState.mempool_view(chain_state, [])
+        tip.hash
+    end
+  end
+
+  # When the pool is empty, evaluating against a newer chain tip cannot clash
+  # with stale in-pool txs (and allows boot / restart / IBD transitions cleanly).
+  # Once the pool is non-empty, refuse any accept/package/test_accept while
+  # st.tip_hash lags the active chain tip so pool and UTXO view never skew.
   defp tip_behind_chain?(%{tip_hash: nil}, _chain), do: false
 
   defp tip_behind_chain?(%{tip_hash: h, state: %{pool: %{entries: entries}}}, %{
@@ -783,8 +818,11 @@ defmodule Exnode.Mempool do
   # the state of now, as Core would have, reusing the script verdict when
   # the kernel would get the same inputs.
   defp finish_accept(st, job, kernel_result) do
+    live_hash = live_tip_hash(st.chain_state)
+    same_tip? = st.tip_hash == job.tip_hash and live_hash == job.tip_hash
+
     chain =
-      if st.tip_hash == job.tip_hash,
+      if same_tip?,
         do: cached_chain_context(st, job),
         else: lazy_chain_context(st)
 
@@ -795,8 +833,11 @@ defmodule Exnode.Mempool do
         match?({:crash, _}, kernel_result) ->
           {:error, Accept.err(:reconsiderable, "script-check-crashed")}
 
-        # The tip moved again: the chain state is ahead of the updates here.
-        (st.tip_hash != job.tip_hash and chain.tip.hash != st.tip_hash) or
+        # The chain state moved ahead of the updates applied here (either a new
+        # block arrived while scripts ran before {:mempool_update, ...} landed,
+        # or another block arrived after one update).
+        live_hash != st.tip_hash or
+          (st.tip_hash != job.tip_hash and chain.tip.hash != st.tip_hash) or
             tip_behind_chain?(st, chain) ->
           {:error, Accept.err(:reconsiderable, "tip-changed")}
 
@@ -806,7 +847,7 @@ defmodule Exnode.Mempool do
           # same, so its workspace stands. An attempt that fails its scripts
           # then costs one prepare, not two.
           prepared =
-            if st.tip_hash == job.tip_hash and st.state === job.state,
+            if same_tip? and st.state === job.state,
               do: {:ok, job.ws},
               else: Accept.prepare(st.state, job.tx, chain, args)
 
@@ -834,7 +875,7 @@ defmodule Exnode.Mempool do
         unbroadcast =
           if job.unbroadcast, do: MapSet.put(st.unbroadcast, job.tx.txid), else: st.unbroadcast
 
-        %{st | state: s, unbroadcast: unbroadcast}
+        %{st | state: s, unbroadcast: unbroadcast, tip_hash: chain.tip.hash}
 
       {:error, e, s} ->
         reply_job(job, {:error, e})

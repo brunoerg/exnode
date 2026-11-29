@@ -151,6 +151,7 @@ defmodule Exnode.RPC.MempoolRPC do
     pkg_err =
       case pkg_state do
         {:policy, reason, _} -> [{"package-error", reason}]
+        {:reconsiderable, reason, _} -> [{"package-error", reason}]
         _ -> []
       end
 
