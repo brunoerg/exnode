@@ -527,4 +527,229 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
 
     wait_until(fn -> TxRelay.orphans(relay) == [] end)
   end
+
+  test "2-parent async orphan is reconsidered and accepted when 2nd parent arrives while in flight" do
+    defmodule TwoParentOrphanMempool do
+      use GenServer
+
+      def start_link(test_pid),
+        do: GenServer.start_link(__MODULE__, %{tp: test_pid, accepted: MapSet.new(), held: nil})
+
+      def init(st), do: {:ok, st}
+
+      def release_held(pid, result), do: GenServer.call(pid, {:release_held, result})
+
+      def handle_call({:release_held, result}, _from, %{held: {reply_to, tag}} = st) do
+        send(reply_to, {tag, result})
+        {:reply, :ok, %{st | held: nil}}
+      end
+
+      def handle_call({:has, h, _}, _from, st),
+        do: {:reply, MapSet.member?(st.accepted, h), st}
+
+      def handle_call({:has_many, hs, _}, _from, st),
+        do: {:reply, hs |> Enum.filter(&MapSet.member?(st.accepted, &1)) |> MapSet.new(), st}
+
+      def handle_call({:extract_best, _, _}, _from, st), do: {:reply, {[], []}, st}
+
+      def handle_call({:accept_async, tx, reply_to, tag, _args}, _from, st) do
+        missing? = Enum.any?(tx.inputs, &(not MapSet.member?(st.accepted, &1.prev_hash)))
+
+        cond do
+          # Hold the first attempt on the 2-parent orphan while P2 is still missing.
+          length(tx.inputs) == 2 and missing? and st.held == nil ->
+            send(st.tp, {:orphan_in_flight, tx.wtxid})
+            {:reply, :ok, %{st | held: {reply_to, tag}}}
+
+          missing? ->
+            send(
+              reply_to,
+              {tag,
+               {:error, %{result: :missing_inputs, reason: "bad-txns-inputs-missingorspent"}}}
+            )
+
+            {:reply, :ok, st}
+
+          true ->
+            send(st.tp, {:tx_accepted, tx.txid})
+            send(reply_to, {tag, {:ok, %{txid: tx.txid}}})
+            {:reply, :ok, %{st | accepted: MapSet.put(st.accepted, tx.txid)}}
+        end
+      end
+    end
+
+    {:ok, mp} = TwoParentOrphanMempool.start_link(self())
+    {:ok, relay} = TxRelay.start_link(mempool: mp, async_mempool: true, tick_ms: nil)
+    peer = spawn_link(fn -> Process.sleep(:infinity) end)
+    info = %{wtxid_relay: true, preferred: false, relay_txs: true, inbound: true}
+    TxRelay.connected(relay, peer, info)
+    wait_until(fn -> Map.has_key?(:sys.get_state(relay).peers, peer) end)
+
+    p1_txid = <<11::256>>
+    p2_txid = <<12::256>>
+
+    orphan =
+      BB.finalize(%Tx{
+        version: 2,
+        inputs: [
+          %Tx.In{
+            prev_hash: p1_txid,
+            prev_index: 0,
+            script_sig: <<>>,
+            sequence: 0xFFFFFFFD,
+            witness: [<<0x51>>]
+          },
+          %Tx.In{
+            prev_hash: p2_txid,
+            prev_index: 0,
+            script_sig: <<>>,
+            sequence: 0xFFFFFFFD,
+            witness: [<<0x51>>]
+          }
+        ],
+        outputs: [%Tx.Out{value: 49_000, script_pubkey: @spk}],
+        locktime: 0
+      })
+
+    :sys.replace_state(relay, fn st ->
+      orph =
+        Exnode.P2P.TxRelay.Orphanage.store(
+          Exnode.P2P.TxRelay.Orphanage.from_state(st),
+          orphan,
+          peer
+        )
+
+      Exnode.P2P.TxRelay.Orphanage.into_state(orph, st)
+    end)
+
+    # Parent 1 confirms -> triggers async reconsideration of orphan (held in flight).
+    :sys.replace_state(mp, fn st -> %{st | accepted: MapSet.put(st.accepted, p1_txid)} end)
+
+    send(
+      relay,
+      {:mempool_block, :connected, [%{txid: p1_txid, wtxid: p1_txid, prevouts: []}], <<21::256>>}
+    )
+
+    orphan_w = orphan.wtxid
+    assert_receive {:orphan_in_flight, ^orphan_w}, 1_000
+
+    # While orphan is still in flight, Parent 2 confirms.
+    :sys.replace_state(mp, fn st -> %{st | accepted: MapSet.put(st.accepted, p2_txid)} end)
+
+    send(
+      relay,
+      {:mempool_block, :connected, [%{txid: p2_txid, wtxid: p2_txid, prevouts: []}], <<22::256>>}
+    )
+
+    _ = :sys.get_state(relay)
+
+    # Release the stale :missing_inputs verdict from the first in-flight check.
+    TwoParentOrphanMempool.release_held(
+      mp,
+      {:error, %{result: :missing_inputs, reason: "bad-txns-inputs-missingorspent"}}
+    )
+
+    # Orphan must NOT be stranded: it is reconsidered again and accepted.
+    orphan_txid = orphan.txid
+    assert_receive {:tx_accepted, ^orphan_txid}, 1_000
+    wait_until(fn -> TxRelay.orphans(relay) == [] end)
+  end
+
+  test "block conflict while async orphan is in flight erases orphan without resurrection" do
+    defmodule ConflictOrphanMempool do
+      use GenServer
+
+      def start_link(test_pid), do: GenServer.start_link(__MODULE__, %{tp: test_pid, held: nil})
+      def init(st), do: {:ok, st}
+
+      def release_held(pid, result), do: GenServer.call(pid, {:release_held, result})
+
+      def handle_call({:release_held, result}, _from, %{held: {reply_to, tag}} = st) do
+        send(reply_to, {tag, result})
+        {:reply, :ok, %{st | held: nil}}
+      end
+
+      def handle_call({:has, _, _}, _from, st), do: {:reply, false, st}
+      def handle_call({:has_many, _, _}, _from, st), do: {:reply, MapSet.new(), st}
+      def handle_call({:extract_best, _, _}, _from, st), do: {:reply, {[], []}, st}
+
+      def handle_call({:accept_async, tx, reply_to, tag, _args}, _from, st) do
+        send(st.tp, {:orphan_in_flight, tx.wtxid})
+        {:reply, :ok, %{st | held: {reply_to, tag}}}
+      end
+    end
+
+    {:ok, mp} = ConflictOrphanMempool.start_link(self())
+    {:ok, relay} = TxRelay.start_link(mempool: mp, async_mempool: true, tick_ms: nil)
+    peer = spawn_link(fn -> Process.sleep(:infinity) end)
+    info = %{wtxid_relay: true, preferred: false, relay_txs: true, inbound: true}
+    TxRelay.connected(relay, peer, info)
+    wait_until(fn -> Map.has_key?(:sys.get_state(relay).peers, peer) end)
+
+    parent_txid = <<31::256>>
+    conflict_prevout = {<<32::256>>, 0}
+
+    orphan =
+      BB.finalize(%Tx{
+        version: 2,
+        inputs: [
+          %Tx.In{
+            prev_hash: parent_txid,
+            prev_index: 0,
+            script_sig: <<>>,
+            sequence: 0xFFFFFFFD,
+            witness: [<<0x51>>]
+          },
+          %Tx.In{
+            prev_hash: elem(conflict_prevout, 0),
+            prev_index: 0,
+            script_sig: <<>>,
+            sequence: 0xFFFFFFFD,
+            witness: [<<0x51>>]
+          }
+        ],
+        outputs: [%Tx.Out{value: 49_000, script_pubkey: @spk}],
+        locktime: 0
+      })
+
+    :sys.replace_state(relay, fn st ->
+      orph =
+        Exnode.P2P.TxRelay.Orphanage.store(
+          Exnode.P2P.TxRelay.Orphanage.from_state(st),
+          orphan,
+          peer
+        )
+
+      Exnode.P2P.TxRelay.Orphanage.into_state(orph, st)
+    end)
+
+    # Trigger async check of orphan.
+    send(
+      relay,
+      {:mempool_block, :connected, [%{txid: parent_txid, wtxid: parent_txid, prevouts: []}],
+       <<41::256>>}
+    )
+
+    orphan_w = orphan.wtxid
+    assert_receive {:orphan_in_flight, ^orphan_w}, 1_000
+
+    # A block connects spending `conflict_prevout` (conflicting with orphan without
+    # confirming orphan itself) while orphan is in flight.
+    send(
+      relay,
+      {:mempool_block, :connected,
+       [%{txid: <<99::256>>, wtxid: <<99::256>>, prevouts: [conflict_prevout]}], <<42::256>>}
+    )
+
+    wait_until(fn -> TxRelay.orphans(relay) == [] end)
+
+    # Stale :missing_inputs verdict arrives: must NOT resurrect the conflicted orphan.
+    ConflictOrphanMempool.release_held(
+      mp,
+      {:error, %{result: :missing_inputs, reason: "bad-txns-inputs-missingorspent"}}
+    )
+
+    _ = :sys.get_state(relay)
+    assert TxRelay.orphans(relay) == []
+  end
 end

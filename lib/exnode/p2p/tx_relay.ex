@@ -154,6 +154,8 @@ defmodule Exnode.P2P.TxRelay do
       # ref => pending async mempool acceptance/package/orphan job
       pending_jobs: %{},
       orphan_in_flight: 0,
+      orphan_in_flight_set: MapSet.new(),
+      orphan_recheck: MapSet.new(),
       ann: %{},
       ann_peers: %{},
       ann_seq: 0,
@@ -492,8 +494,14 @@ defmodule Exnode.P2P.TxRelay do
       {nil, _} ->
         {:noreply, st}
 
-      {job, jobs} ->
-        st = %{st | pending_jobs: jobs, orphan_in_flight: max(st.orphan_in_flight - 1, 0)}
+      {%{w: w} = job, jobs} ->
+        st = %{
+          st
+          | pending_jobs: jobs,
+            orphan_in_flight: max(st.orphan_in_flight - 1, 0),
+            orphan_in_flight_set: MapSet.delete(st.orphan_in_flight_set, w)
+        }
+
         {:noreply, handle_orphan_verdict(st, job, result)}
     end
   end
@@ -780,23 +788,33 @@ defmodule Exnode.P2P.TxRelay do
   defp reconsider_orphan(%{async_mempool: true} = st, w, peer) do
     case st.orphans do
       %{^w => o} ->
-        st = update_orphanage(st, &Orphanage.drop(&1, [w]))
-        ref = make_ref()
+        if MapSet.member?(st.orphan_in_flight_set, w) do
+          # Another parent arrived while this orphan was already being verified;
+          # mark for re-check once the in-flight verdict lands instead of
+          # dispatching a duplicate check.
+          {:continue, %{st | orphan_recheck: MapSet.put(st.orphan_recheck, w)}}
+        else
+          # Keep `w` in the orphanage while in flight so `erase_for_block`,
+          # `erase_for_peer`, `limit`, and `add_children_to_work_set` (e.g. a
+          # second parent arriving) continue to see it.
+          ref = make_ref()
 
-        case Mempool.accept_async(st.mempool, o.tx, self(), {:orphan_verdict, ref}) do
-          :ok ->
-            job = %{peer: peer, w: w, orphan: o}
+          case Mempool.accept_async(st.mempool, o.tx, self(), {:orphan_verdict, ref}) do
+            :ok ->
+              job = %{peer: peer, w: w, orphan: o}
 
-            st = %{
-              st
-              | pending_jobs: Map.put(st.pending_jobs, ref, job),
-                orphan_in_flight: st.orphan_in_flight + 1
-            }
+              st = %{
+                st
+                | pending_jobs: Map.put(st.pending_jobs, ref, job),
+                  orphan_in_flight: st.orphan_in_flight + 1,
+                  orphan_in_flight_set: MapSet.put(st.orphan_in_flight_set, w)
+              }
 
-            {:decisive, st}
+              {:decisive, st}
 
-          {:error, e} ->
-            handle_orphan_result(st, w, o, peer, {:error, e})
+            {:error, e} ->
+              handle_orphan_result(st, w, o, peer, {:error, e})
+          end
         end
 
       _ ->
@@ -807,7 +825,6 @@ defmodule Exnode.P2P.TxRelay do
   defp reconsider_orphan(st, w, peer) do
     case st.orphans do
       %{^w => o} ->
-        st = update_orphanage(st, &Orphanage.drop(&1, [w]))
         handle_orphan_result(st, w, o, peer, Mempool.accept(st.mempool, o.tx))
 
       _ ->
@@ -816,6 +833,9 @@ defmodule Exnode.P2P.TxRelay do
   end
 
   defp handle_orphan_verdict(st, %{peer: peer, w: w, orphan: o}, result) do
+    recheck? = MapSet.member?(st.orphan_recheck, w)
+    st = %{st | orphan_recheck: MapSet.delete(st.orphan_recheck, w)}
+
     case handle_orphan_result(st, w, o, peer, result) do
       {:busy, st} ->
         st
@@ -827,6 +847,18 @@ defmodule Exnode.P2P.TxRelay do
         end
 
       {:continue, st} ->
+        st =
+          if recheck? and Map.has_key?(st.orphans, w) do
+            work_peer =
+              if Map.has_key?(st.peers, peer),
+                do: peer,
+                else: st.orphans[w].announcers |> MapSet.to_list() |> Enum.random()
+
+            update_orphanage(st, &Orphanage.requeue_peer_work(&1, w, work_peer))
+          else
+            st
+          end
+
         case process_peer_orphan_work(st, peer) do
           {:busy, st} ->
             update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
@@ -848,36 +880,27 @@ defmodule Exnode.P2P.TxRelay do
         {:decisive, accepted(st, o.tx, peer)}
 
       {:error, %{result: :missing_inputs}} ->
-        {:continue, maybe_reinsert_orphan(st, w, o)}
+        # Orphan stayed in the orphanage if still valid (or was erased by a
+        # concurrent block conflict / peer disconnect while in flight).
+        {:continue, st}
 
       {:error, e} when e.result == :reconsiderable and e.reason in @transient ->
         st =
-          st
-          |> maybe_reinsert_orphan(w, o)
-          |> update_orphanage(&Orphanage.requeue_peer_work(&1, w, peer))
+          if Map.has_key?(st.orphans, w) do
+            work_peer =
+              if Map.has_key?(st.peers, peer),
+                do: peer,
+                else: st.orphans[w].announcers |> MapSet.to_list() |> Enum.random()
+
+            update_orphanage(st, &Orphanage.requeue_peer_work(&1, w, work_peer))
+          else
+            st
+          end
 
         {:busy, st}
 
       {:error, e} ->
         {:decisive, rejected(st, o.tx, e, peer, false, :none)}
-    end
-  end
-
-  # Re-insert an orphan popped for async reconsideration only if it was not
-  # confirmed or rejected while in flight and still has at least one connected
-  # announcer.
-  defp maybe_reinsert_orphan(st, w, o) do
-    announcers = MapSet.filter(o.announcers, &Map.has_key?(st.peers, &1))
-
-    cond do
-      MapSet.size(announcers) == 0 ->
-        st
-
-      f_has?(st.confirmed, o.tx.txid) or f_has?(st.confirmed, w) or f_has?(st.rejects, w) ->
-        st
-
-      true ->
-        update_orphanage(st, &Orphanage.put(&1, w, %{o | announcers: announcers}))
     end
   end
 
