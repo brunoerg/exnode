@@ -153,8 +153,7 @@ defmodule Exnode.P2P.TxRelay do
       monitors: %{},
       # ref => pending async mempool acceptance/package/orphan job
       pending_jobs: %{},
-      orphan_in_flight: 0,
-      orphan_in_flight_set: MapSet.new(),
+      orphan_in_flight: MapSet.new(),
       orphan_recheck: MapSet.new(),
       ann: %{},
       ann_peers: %{},
@@ -458,11 +457,7 @@ defmodule Exnode.P2P.TxRelay do
 
   def handle_info(:orphan_work, st) do
     st = update_orphanage(st, &Orphanage.clear_scheduled/1)
-
-    case orphan_work_step(st) do
-      {:busy, st} -> {:noreply, st}
-      {:ok, st} -> {:noreply, schedule_orphan_work(st)}
-    end
+    {:noreply, advance_orphan_work(st)}
   end
 
   def handle_info({{:tx_verdict, ref}, result}, st) do
@@ -498,8 +493,7 @@ defmodule Exnode.P2P.TxRelay do
         st = %{
           st
           | pending_jobs: jobs,
-            orphan_in_flight: max(st.orphan_in_flight - 1, 0),
-            orphan_in_flight_set: MapSet.delete(st.orphan_in_flight_set, w)
+            orphan_in_flight: MapSet.delete(st.orphan_in_flight, w)
         }
 
         {:noreply, handle_orphan_verdict(st, job, result)}
@@ -737,17 +731,28 @@ defmodule Exnode.P2P.TxRelay do
     put_orphanage(st, orph)
   end
 
-  defp orphan_work_step(%{async_mempool: true, orphan_in_flight: n} = st)
-       when n >= @max_orphan_in_flight,
-       do: {:ok, st}
+  defp advance_orphan_work(st) do
+    case orphan_work_step(st) do
+      {:busy, st} -> st
+      {:ok, st} -> schedule_orphan_work(st)
+    end
+  end
 
-  defp orphan_work_step(st) do
+  defp orphan_work_step(%{async_mempool: true, orphan_in_flight: in_flight} = st) do
+    if MapSet.size(in_flight) >= @max_orphan_in_flight,
+      do: {:ok, st},
+      else: do_orphan_work_step(st)
+  end
+
+  defp orphan_work_step(st), do: do_orphan_work_step(st)
+
+  defp do_orphan_work_step(st) do
     case Orphanage.pop_next_work_peer(Orphanage.from_state(st)) do
       {:empty, orph} ->
         {:ok, put_orphanage(st, orph)}
 
       {:ok, peer, orph} ->
-        before_in_flight = st.orphan_in_flight
+        before_in_flight = MapSet.size(st.orphan_in_flight)
 
         case process_peer_orphan_work(put_orphanage(st, orph), peer) do
           {:busy, st} ->
@@ -757,9 +762,10 @@ defmodule Exnode.P2P.TxRelay do
 
           {:ok, st} ->
             st = update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
+            in_flight = MapSet.size(st.orphan_in_flight)
 
-            if st.async_mempool and st.orphan_in_flight > before_in_flight and
-                 st.orphan_in_flight < @max_orphan_in_flight and
+            if st.async_mempool and in_flight > before_in_flight and
+                 in_flight < @max_orphan_in_flight and
                  not :queue.is_empty(st.orphan_work_peers) do
               orphan_work_step(st)
             else
@@ -788,7 +794,7 @@ defmodule Exnode.P2P.TxRelay do
   defp reconsider_orphan(%{async_mempool: true} = st, w, peer) do
     case st.orphans do
       %{^w => o} ->
-        if MapSet.member?(st.orphan_in_flight_set, w) do
+        if MapSet.member?(st.orphan_in_flight, w) do
           # Another parent arrived while this orphan was already being verified;
           # mark for re-check once the in-flight verdict lands instead of
           # dispatching a duplicate check.
@@ -806,8 +812,7 @@ defmodule Exnode.P2P.TxRelay do
               st = %{
                 st
                 | pending_jobs: Map.put(st.pending_jobs, ref, job),
-                  orphan_in_flight: st.orphan_in_flight + 1,
-                  orphan_in_flight_set: MapSet.put(st.orphan_in_flight_set, w)
+                  orphan_in_flight: MapSet.put(st.orphan_in_flight, w)
               }
 
               {:decisive, st}
@@ -841,35 +846,19 @@ defmodule Exnode.P2P.TxRelay do
         st
 
       {:decisive, st} ->
-        case orphan_work_step(st) do
-          {:busy, st} -> st
-          {:ok, st} -> schedule_orphan_work(st)
-        end
+        advance_orphan_work(st)
 
       {:continue, st} ->
-        st =
-          if recheck? and Map.has_key?(st.orphans, w) do
-            work_peer =
-              if Map.has_key?(st.peers, peer),
-                do: peer,
-                else: st.orphans[w].announcers |> MapSet.to_list() |> Enum.random()
-
-            update_orphanage(st, &Orphanage.requeue_peer_work(&1, w, work_peer))
-          else
-            st
-          end
+        st = if recheck?, do: requeue_orphan(st, w, peer), else: st
 
         case process_peer_orphan_work(st, peer) do
           {:busy, st} ->
             update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
 
           {:ok, st} ->
-            st = update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
-
-            case orphan_work_step(st) do
-              {:busy, st} -> st
-              {:ok, st} -> schedule_orphan_work(st)
-            end
+            st
+            |> update_orphanage(&Orphanage.requeue_work_peer(&1, peer))
+            |> advance_orphan_work()
         end
     end
   end
@@ -885,22 +874,25 @@ defmodule Exnode.P2P.TxRelay do
         {:continue, st}
 
       {:error, e} when e.result == :reconsiderable and e.reason in @transient ->
-        st =
-          if Map.has_key?(st.orphans, w) do
-            work_peer =
-              if Map.has_key?(st.peers, peer),
-                do: peer,
-                else: st.orphans[w].announcers |> MapSet.to_list() |> Enum.random()
-
-            update_orphanage(st, &Orphanage.requeue_peer_work(&1, w, work_peer))
-          else
-            st
-          end
-
-        {:busy, st}
+        {:busy, requeue_orphan(st, w, peer)}
 
       {:error, e} ->
         {:decisive, rejected(st, o.tx, e, peer, false, :none)}
+    end
+  end
+
+  defp requeue_orphan(st, w, peer) do
+    case st.orphans do
+      %{^w => entry} ->
+        work_peer =
+          if Map.has_key?(st.peers, peer),
+            do: peer,
+            else: entry.announcers |> MapSet.to_list() |> Enum.random()
+
+        update_orphanage(st, &Orphanage.requeue_peer_work(&1, w, work_peer))
+
+      _ ->
+        st
     end
   end
 
