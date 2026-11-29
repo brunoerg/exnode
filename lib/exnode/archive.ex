@@ -1117,11 +1117,18 @@ defmodule Exnode.Archive do
   Commits the batch: fsync segments, then one atomic KV batch with every
   block's entries, `extra_ops` (e.g. deleting their `pending` copies) and the
   persisted tip. A no-op when the batch is empty and `extra_ops` is `[]`.
-  """
-  def flush(a, extra_ops \\ [])
-  def flush(%__MODULE__{batch: %{n: 0}} = a, []), do: a
 
-  def flush(%__MODULE__{} = a, extra_ops) do
+  Options:
+    * `:on_swap` — `fn swap -> ... end` wrapper executed around the fast
+      in-memory visibility/overlay swap (after `Segments.sync/1` and
+      `KV.write/3` complete, before witness file pruning). Used by
+      `Chain.State` to keep `Chain.View`'s seqlock (`active_gen`) even across
+      disk fsyncs so lock-free `View.resolve_active/2` reads do not stall.
+  """
+  def flush(a, extra_ops \\ [], opts \\ [])
+  def flush(%__MODULE__{batch: %{n: 0}} = a, [], _opts), do: a
+
+  def flush(%__MODULE__{} = a, extra_ops, opts) do
     t0 = System.monotonic_time(:microsecond)
     Enum.each(a.segs, fn {_, s} -> :ok = Segments.sync(s) end)
     t1 = System.monotonic_time(:microsecond)
@@ -1139,8 +1146,6 @@ defmodule Exnode.Archive do
     # Key-ordered `spends` and `txindex` runs: an IBD commit's millions of
     # rows insert into the memtable several times faster (Store.PackedSort).
     :ok = KV.write(a.kv, ops, sync: true, stats: true, sort_packed: true)
-    :atomics.put(a.committed_live, 1, a.tip.height)
-    if deferred_segs != [], do: :atomics.put(a.wpruned_live, 1, a.wpruned)
     t2 = System.monotonic_time(:microsecond)
     count(:commit_blocks, a.batch.n)
     count(:commit_materialize_us, tm - t1)
@@ -1159,15 +1164,25 @@ defmodule Exnode.Archive do
 
     count(:commit_last_us, System.monotonic_time(:microsecond) - t_lc)
 
-    a = %{
-      a
-      | batch: empty_batch(),
-        overlay: Overlay.committed(a.overlay, a.next.block - 1),
-        committed: a.tip,
-        committed_next: a.next,
-        epoch: a.epoch + 1,
-        last_commit: last_commit
-    }
+    # Disk fsyncs are done; committed_live, overlay, and Chain.View still show
+    # the consistent pre-swap state until this fast in-memory swap runs.
+    on_swap = Keyword.get(opts, :on_swap, fn f -> f.() end)
+
+    a =
+      on_swap.(fn ->
+        :atomics.put(a.committed_live, 1, a.tip.height)
+        if deferred_segs != [], do: :atomics.put(a.wpruned_live, 1, a.wpruned)
+
+        %{
+          a
+          | batch: empty_batch(),
+            overlay: Overlay.committed(a.overlay, a.next.block - 1),
+            committed: a.tip,
+            committed_next: a.next,
+            epoch: a.epoch + 1,
+            last_commit: last_commit
+        }
+      end)
 
     t3 = System.monotonic_time(:microsecond)
     a = if a.defer_prune, do: a, else: prune_witness(a)

@@ -494,12 +494,17 @@ defmodule Exnode.Chain.State do
       end
 
     a =
-      View.with_active_mutation(st.view, fn ->
-        a = Archive.flush(st.a, extra_ops) |> note_durable()
-        View.unhold_many(st.view, hashes)
-        View.put_committed(st.view, a)
-        a
-      end)
+      Archive.flush(st.a, extra_ops,
+        on_swap: fn swap ->
+          View.with_active_mutation(st.view, fn ->
+            a = swap.()
+            View.unhold_many(st.view, hashes)
+            View.put_committed(st.view, a)
+            a
+          end)
+        end
+      )
+      |> note_durable()
 
     st = maybe_snapshot_after_commit(st, a)
 

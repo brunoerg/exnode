@@ -327,4 +327,90 @@ defmodule Exnode.Mempool.ActiveViewRaceTest do
     assert [{:error, ^parent, %{result: :reconsiderable, reason: "tip-changed"}}] =
              Mempool.test_accept(mp, [parent])
   end
+
+  test "commit keeps active_gen even during disk fsync (Segments.sync + KV.write)", %{
+    tmp_dir: dir
+  } do
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    cs_name = :"cs_fsync_seqlock_#{System.unique_integer([:positive])}"
+
+    {:ok, cs} =
+      State.start_link(
+        name: cs_name,
+        params: @p,
+        headers: hs,
+        kv: kv,
+        hot: Path.join(dir, "hot"),
+        batch_blocks: 10,
+        commit_at_tip: false
+      )
+
+    {blocks, _} = build_chain(@p.genesis.header, 1..2)
+    {:ok, _} = Headers.process_headers(hs, Enum.map(blocks, & &1.header))
+    for b <- blocks, do: {:ok, :stored} = State.submit_block(cs_name, b, defer: true)
+    assert :ok = wait_for_tip(cs_name, 2, 100)
+    assert length(:sys.get_state(cs_name).uncommitted) == 2
+
+    view = View.view(cs_name)
+    op1 = {hd(hd(blocks).txs).txid, 0}
+
+    # Trace KV.write/3 on Chain.State and sample active_gen + resolve_active
+    # at the exact moment KV.write/3 enters (before the in-memory swap).
+    :erlang.trace(cs, true, [:call])
+    :erlang.trace_pattern({Exnode.Store.KV, :write, 3}, true, [:local])
+    :erlang.trace_pattern({Exnode.Chain.View, :bump_active_gen, 1}, true, [:local])
+
+    gen_before = View.view_active_gen(view)
+    assert rem(gen_before, 2) == 0
+
+    try do
+      :ok = State.commit_now(cs_name)
+    after
+      :erlang.trace_pattern({Exnode.Store.KV, :write, 3}, false, [:local])
+      :erlang.trace_pattern({Exnode.Chain.View, :bump_active_gen, 1}, false, [:local])
+
+      try do
+        :erlang.trace(cs, false, [:call])
+      rescue
+        ArgumentError -> :ok
+      end
+    end
+
+    # Collect ordered call trace from Chain.State during commit_now:
+    # KV.write/3 must occur BEFORE the first bump_active_gen/1 (so active_gen
+    # remained even throughout Segments.sync and KV.write fsync).
+    events =
+      Stream.unfold(:ok, fn :ok ->
+        receive do
+          {:trace, ^cs, :call, {mod, fun, _args}} -> {{mod, fun}, :ok}
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.to_list()
+
+    kv_write_idx = Enum.find_index(events, &(&1 == {Exnode.Store.KV, :write}))
+    first_bump_idx = Enum.find_index(events, &(&1 == {Exnode.Chain.View, :bump_active_gen}))
+
+    assert kv_write_idx != nil
+    assert first_bump_idx != nil
+    assert kv_write_idx < first_bump_idx
+
+    assert View.view_active_gen(view) == gen_before + 2
+
+    assert {:ok, {%{height: 2}, %{^op1 => {:ok, %{height: 1}}}}} =
+             View.resolve_active(view, [op1])
+  end
+
+  defp wait_for_tip(_cs, _height, 0), do: :timeout
+
+  defp wait_for_tip(cs, height, n) do
+    if State.tip(cs).height == height do
+      :ok
+    else
+      Process.sleep(20)
+      wait_for_tip(cs, height, n - 1)
+    end
+  end
 end
