@@ -9,6 +9,7 @@ defmodule Exnode.P2P.Peer.Conn do
   backpressure checks (`paused?/1`) during `getdata` serving.
   """
 
+  alias Exnode.Clock
   alias Exnode.P2P.{Frame, FrameBuffer}
   alias Exnode.P2P.Peer.Writer
   alias Exnode.P2P.V2.Transport
@@ -53,8 +54,11 @@ defmodule Exnode.P2P.Peer.Conn do
     }
   end
 
-  @doc "Dials `{host, port}` (outbound), starts the writer and BIP324 session if enabled."
-  def connect(%__MODULE__{} = conn, {host, port}, now) do
+  @doc """
+  Dials `{host, port}` (outbound), stamps `Clock.now(clock)` once connected,
+  and starts the writer and BIP324 session if enabled.
+  """
+  def connect(%__MODULE__{} = conn, {host, port}, clock) do
     # IP literals are parsed to tuples. IPv6 needs the :inet6 option, otherwise
     # gen_tcp treats the literal as a hostname (nxdomain).
     {addr, family} =
@@ -67,8 +71,12 @@ defmodule Exnode.P2P.Peer.Conn do
     opts = family ++ [:binary, active: :once, packet: :raw, nodelay: true] ++ send_opts(conn)
 
     case dial(addr, port, opts) do
-      {:ok, sock} -> {:ok, start_session(%{conn | socket: sock}, now)}
-      {:error, reason} -> {:error, reason}
+      {:ok, sock} ->
+        t = Clock.now(clock)
+        {:ok, start_session(%{conn | socket: sock}, t), t}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

@@ -175,10 +175,8 @@ defmodule Exnode.P2P.Peer do
 
   @impl :gen_statem
   def handle_event(:internal, :connect, :connecting, %Data{target: target} = data) do
-    t = now(data)
-
-    case Conn.connect(data.conn, target, t) do
-      {:ok, conn} ->
+    case Conn.connect(data.conn, target, data.node[:clock]) do
+      {:ok, conn, t} ->
         data =
           %{data | conn: conn}
           |> Data.update_handshake(&%{&1 | connected_at: t})
