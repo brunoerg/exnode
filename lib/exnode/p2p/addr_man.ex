@@ -71,10 +71,17 @@ defmodule Exnode.P2P.AddrMan do
   @doc "The cached `getaddr` answer for a requester on `network` (Core `GetAddresses`)."
   def addr_response(server, network), do: GenServer.call(server, {:addr_response, network}, 5_000)
 
-  def size(server), do: GenServer.call(server, :size, 5_000)
+  def size(server), do: size(server, :all, 5_000)
 
   @doc "Entries (new and tried) on one network, e.g. `:ipv4` (Core `AddrMan::Size(net)`)."
-  def size(server, net), do: GenServer.call(server, {:size, net}, 5_000)
+  def size(server, net) when is_atom(net), do: size(server, net, 5_000)
+
+  @doc false
+  def size(server, :all, timeout), do: GenServer.call(server, :size, timeout)
+
+  def size(server, net, timeout) when is_atom(net),
+    do: GenServer.call(server, {:size, net}, timeout)
+
   def find_entry(server, key), do: GenServer.call(server, {:find_entry, key}, 5_000)
 
   @doc "Writes peers.dat now."

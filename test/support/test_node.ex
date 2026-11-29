@@ -69,4 +69,18 @@ defmodule Exnode.Test.Node do
 
   @doc "The node's chain tip hash, display hex."
   def tip_hex(%{n: n}), do: Exnode.Crypto.Hash.to_hex(Exnode.Chain.State.tip(n.chain_state).hash)
+
+  @doc """
+  Loads `blocks` onto `node` (or its names map `n`) by registering all headers
+  first so `Chain.State` connects the fixture in one batch and commits once at
+  the final tip instead of taking one quiescent RocksDB snapshot per block.
+  """
+  def load_chain(%{n: n}, blocks), do: load_chain(n, blocks)
+  def load_chain(%{headers: hs, chain_state: cs}, blocks), do: load_chain(hs, cs, blocks)
+
+  def load_chain(hs, cs, blocks) do
+    {:ok, _} = Exnode.Chain.Headers.process_headers(hs, Enum.map(blocks, & &1.header))
+    for b <- blocks, do: {:ok, :connected} = Exnode.Chain.State.submit_block(cs, b)
+    :ok
+  end
 end

@@ -17,10 +17,12 @@ env:
   # Pinned Bitcoin Core (see README "Building").
   CORE_TAG: v32.1
   CORE_COMMIT: f0de87f040621468b956f01f526a43a010310501
+  TLA_VERSION: v1.7.4
+  TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 
 jobs:
   format:
-    name: Format
+    name: Format & architecture ratchets
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -29,9 +31,46 @@ jobs:
           version-file: .tool-versions
           version-type: strict
       - run: mix format --check-formatted
+      - run: elixir scripts/check_architecture.exs
+
+  formal:
+    name: Formal verification (TLA+ & Lean 4)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache TLA+ tools
+        id: tla-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/tla2tools.jar
+          key: tla2tools-${{ env.TLA_VERSION }}-${{ env.TLA_SHA256 }}
+
+      - name: Download pinned tla2tools.jar
+        if: steps.tla-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache
+          curl -fsSL -o .cache/tla2tools.jar \
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+
+      - name: Verify tla2tools.jar checksum and run TLC specs
+        run: |
+          echo "${TLA_SHA256}  .cache/tla2tools.jar" | sha256sum -c -
+          bash scripts/run_tla.sh .cache/tla2tools.jar
+
+      - name: Build Lean 4 proofs
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: formal/lean
+          build: true
 
   test:
-    name: Build and test
+    name: Build, ratchets, sanitizers, and test
     runs-on: ubuntu-24.04
     env:
       MIX_ENV: test
@@ -55,7 +94,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor/bitcoin
-          key: core-${{ runner.os }}-ubuntu-24.04-${{ env.CORE_COMMIT }}-v1
+          key: core-${{ runner.os }}-ubuntu-24.04-${{ env.CORE_COMMIT }}-v2
 
       - name: Build Bitcoin Core
         if: steps.core-cache.outputs.cache-hit != 'true'
@@ -64,10 +103,12 @@ jobs:
           test "$(git -C vendor/bitcoin rev-parse HEAD)" = "$CORE_COMMIT"
           cd vendor/bitcoin
           cmake -B build-kernel -DBUILD_KERNEL_LIB=ON -DBUILD_SHARED_LIBS=ON \
-                -DBUILD_DAEMON=OFF -DBUILD_CLI=OFF -DBUILD_TESTS=OFF -DENABLE_WALLET=OFF -DENABLE_IPC=OFF
+                -DBUILD_DAEMON=OFF -DBUILD_CLI=OFF -DBUILD_BITCOIN_BIN=OFF \
+                -DBUILD_TESTS=OFF -DENABLE_WALLET=OFF -DENABLE_IPC=OFF
           cmake --build build-kernel -j"$(nproc)"
-          cmake -B build -DBUILD_KERNEL_LIB=ON -DBUILD_TESTS=OFF -DENABLE_WALLET=OFF -DENABLE_IPC=OFF
-          cmake --build build -j"$(nproc)"
+          cmake -B build -DBUILD_KERNEL_LIB=OFF -DBUILD_BITCOIN_BIN=OFF \
+                -DBUILD_TESTS=OFF -DENABLE_WALLET=OFF -DENABLE_IPC=OFF
+          cmake --build build --target bitcoind bitcoin-cli -j"$(nproc)"
 
       - name: Cache Mix deps and build
         uses: actions/cache@v4
@@ -81,4 +122,36 @@ jobs:
 
       - run: mix deps.get
       - run: mix compile --warnings-as-errors
+
+      - name: Architecture and formal model sync ratchets
+        run: |
+          elixir scripts/check_architecture.exs
+          elixir scripts/check_model_sync.exs
+
+      - name: C native sanitizer build check (ASan/UBSan)
+        run: |
+          mkdir -p /tmp/exnode-asan
+          ERTS_INC="$(erl -noshell -eval 'io:format("~ts/erts-~ts/include", [code:root_dir(), erlang:system_info(version)]), halt().')"
+          SAN_FLAGS="-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -std=c11"
+          cc $SAN_FLAGS -D_POSIX_C_SOURCE=200809L \
+            -Ivendor/bitcoin/src/kernel \
+            native/shadow_validator/shadow_validator.c \
+            -o /tmp/exnode-asan/shadow_validator \
+            -Lvendor/bitcoin/build-kernel/lib -lbitcoinkernel \
+            -Wl,-rpath,"$(pwd)/vendor/bitcoin/build-kernel/lib"
+          cc $SAN_FLAGS -fPIC -I"$ERTS_INC" -Ivendor/bitcoin/src/kernel \
+            -c native/kernel_nif/kernel_nif.c -o /tmp/exnode-asan/kernel_nif.o
+          cc $SAN_FLAGS -fPIC -D_DEFAULT_SOURCE -I"$ERTS_INC" -Ivendor/bitcoin/src/secp256k1/include \
+            -c native/secp_nif/secp_nif.c -o /tmp/exnode-asan/secp_nif.o
+          cc $SAN_FLAGS -fPIC -I"$ERTS_INC" \
+            -c native/sort_nif/sort_nif.c -o /tmp/exnode-asan/sort_nif.o
+          cc $SAN_FLAGS -fPIC -D_DEFAULT_SOURCE -I"$ERTS_INC" \
+            -c native/overlay_nif/overlay_nif.c -o /tmp/exnode-asan/overlay_nif.o
+          rm -rf /tmp/exnode-asan
+
+      - name: Verify bitcoind is present for :interop tests
+        run: |
+          test -x vendor/bitcoin/build/bin/bitcoind
+          test -x vendor/bitcoin/build/bin/bitcoin-cli
+
       - run: mix test --warnings-as-errors

@@ -39,7 +39,7 @@ defmodule Exnode.REST.RequestBoundsTest do
     )
 
     {bs, _} = SpendChain.build(@p.genesis.header, 130)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(cs, b)
+    Exnode.Test.Node.load_chain(hs, cs, bs)
     State.commit_now(cs)
 
     start_supervised!(

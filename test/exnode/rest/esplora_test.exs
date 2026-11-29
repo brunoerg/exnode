@@ -52,7 +52,7 @@ defmodule Exnode.REST.EsploraTest do
     )
 
     {bs, cbs} = SpendChain.build(@p.genesis.header, 130)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(cs_name, b)
+    Exnode.Test.Node.load_chain(hs, cs_name, bs)
     State.commit_now(cs_name)
 
     start_supervised!(

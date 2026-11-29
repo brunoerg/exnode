@@ -15,7 +15,7 @@ defmodule Exnode.P2P.FilterBatchTest do
   } do
     %{n: n} = TestNode.start(dir, block_filter_index: true, peer_block_filters: true)
     bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, bs)
     State.commit_now(n.chain_state)
     stop = List.last(bs).header.hash
     :ok = Index.sync_to(n.filter_index, stop)
@@ -84,7 +84,7 @@ defmodule Exnode.P2P.FilterBatchTest do
   test "cfheaders and cfcheckpt need no filter reads; summaries are backfilled", %{tmp_dir: dir} do
     %{n: n} = TestNode.start(dir, block_filter_index: true, peer_block_filters: true)
     bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, bs)
     State.commit_now(n.chain_state)
     stop = List.last(bs).header.hash
     :ok = Index.sync_to(n.filter_index, stop)
@@ -131,7 +131,7 @@ defmodule Exnode.P2P.FilterBatchTest do
   test "an index without summary records is backfilled", %{tmp_dir: dir} do
     %{n: n} = TestNode.start(dir, block_filter_index: true)
     bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, bs)
     State.commit_now(n.chain_state)
     stop = List.last(bs).header.hash
     :ok = Index.sync_to(n.filter_index, stop)

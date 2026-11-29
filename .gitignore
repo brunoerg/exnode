@@ -31,3 +31,5 @@ exnode-*.tar
 /compile_flags.txt
 /docs/
 /dist/
+/.cache/
+/formal/lean/.lake/

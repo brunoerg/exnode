@@ -26,7 +26,7 @@ defmodule Exnode.P2P.RebroadcastTest do
     Clock.set(clock, List.last(bs).header.time + 10)
 
     %{n: n} = TestNode.start(dir, clock: clock)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, bs)
     State.commit_now(n.chain_state)
     :ok = Mempool.sync_to(n.mempool, List.last(bs).header.hash)
 
@@ -66,7 +66,7 @@ defmodule Exnode.P2P.RebroadcastTest do
     Clock.set(clock, List.last(bs).header.time + 10)
 
     %{n: n} = TestNode.start(dir, clock: clock)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, bs)
     State.commit_now(n.chain_state)
     :ok = Mempool.sync_to(n.mempool, List.last(bs).header.hash)
 

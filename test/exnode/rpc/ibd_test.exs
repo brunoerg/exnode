@@ -29,7 +29,7 @@ defmodule Exnode.RPC.IBDTest do
       State.start_link(name: name, params: @p, headers: hs, kv: kv, hot: Path.join(dir, "hot"))
 
     bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(name, b)
+    Exnode.Test.Node.load_chain(hs, name, bs)
     t = List.last(bs).header.time
 
     clock = Clock.new()

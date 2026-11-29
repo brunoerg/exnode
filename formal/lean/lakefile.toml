@@ -1,0 +1,6 @@
+name = "exnode_formal"
+version = "0.1.0"
+defaultTargets = ["ExnodeFormal"]
+
+[[lean_lib]]
+name = "ExnodeFormal"

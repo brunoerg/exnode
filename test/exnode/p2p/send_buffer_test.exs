@@ -39,7 +39,7 @@ defmodule Exnode.P2P.SendBufferTest do
         {b, b.header}
       end)
 
-    for b <- blocks, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, blocks)
     State.commit_now(n.chain_state)
 
     gate = :ets.new(:gate, [:public])

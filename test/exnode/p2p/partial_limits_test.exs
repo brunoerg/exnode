@@ -12,7 +12,7 @@ defmodule Exnode.P2P.PartialLimitsTest do
        %{tmp_dir: dir} do
     %{n: n} = TestNode.start(dir)
     bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, bs)
     clock = Exnode.Clock.new()
     Exnode.Clock.set(clock, List.last(bs).header.time + 10)
     {pid, sock} = FakePeer.connect_from(n, node: %{clock: clock})

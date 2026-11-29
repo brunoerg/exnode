@@ -182,6 +182,7 @@ defmodule Exnode.P2P.Connman do
       dns_last: nil,
       add_fixed_seeds: true,
       seed_fun: Keyword.get(opts, :seed_fun, &AddrMan.seed_from_dns/4),
+      addr_call_timeout_ms: Keyword.get(opts, :addr_call_timeout_ms, 5_000),
       # Core nKeyedNetGroup: netgroups hashed with a secret, so which groups
       # eviction protects cannot be predicted.
       netgroup_key: :crypto.strong_rand_bytes(32)
@@ -636,8 +637,12 @@ defmodule Exnode.P2P.Connman do
     :exit, _ -> default
   end
 
-  defp book_size(st), do: book(fn -> AddrMan.size(st.node.addrman) end, nil)
-  defp book_size(st, net), do: book(fn -> AddrMan.size(st.node.addrman, net) end, nil)
+  defp book_size(st),
+    do: book(fn -> AddrMan.size(st.node.addrman, :all, st.addr_call_timeout_ms) end, nil)
+
+  defp book_size(st, net),
+    do: book(fn -> AddrMan.size(st.node.addrman, net, st.addr_call_timeout_ms) end, nil)
+
   defp book_select(st, opts \\ []), do: book(fn -> AddrMan.select(st.node.addrman, opts) end, nil)
 
   # Core fCountFailure: only while at least 2 outbound groups are connected.

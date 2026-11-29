@@ -367,15 +367,22 @@ defmodule Exnode.NodeSupervisionTest do
       )
 
       assert AddrMan.size(am) == 1
-      cm = lone_connman(book, max_outbound_full_relay: 0, max_block_relay: 0)
+
+      cm =
+        lone_connman(book,
+          max_outbound_full_relay: 0,
+          max_block_relay: 0,
+          addr_call_timeout_ms: 100
+        )
+
       _ = Connman.peers(cm)
       refute_received :dns_seeding
       :sys.suspend(am)
       ref = Process.monitor(cm)
 
-      # This tick's size call times out after 5 s; no seeding meanwhile.
+      # This tick's size call times out after 100 ms; no seeding meanwhile.
       send(cm, :tick)
-      Process.sleep(5_500)
+      Process.sleep(200)
       :sys.resume(am)
       # Any late reply is discarded (call aliases); Connman still serves calls.
       _ = Connman.peers(cm)
