@@ -206,6 +206,7 @@ defmodule Exnode.P2P.TxRelay do
     |> process_inv_backlog(now)
     |> trickle(now)
     |> maybe_update_feefilter(now, force_check?)
+    |> schedule_orphan_work()
   end
 
   defp schedule_tick(%{tick_ms: nil}), do: :ok
@@ -455,7 +456,11 @@ defmodule Exnode.P2P.TxRelay do
 
   def handle_info(:orphan_work, st) do
     st = update_orphanage(st, &Orphanage.clear_scheduled/1)
-    {:noreply, st |> orphan_work_step() |> schedule_orphan_work()}
+
+    case orphan_work_step(st) do
+      {:busy, st} -> {:noreply, st}
+      {:ok, st} -> {:noreply, schedule_orphan_work(st)}
+    end
   end
 
   def handle_info({{:tx_verdict, ref}, result}, st) do
@@ -465,7 +470,8 @@ defmodule Exnode.P2P.TxRelay do
 
       {job, jobs} ->
         st = %{st | pending_jobs: jobs}
-        {:noreply, handle_verdict(st, job, result)}
+        st = handle_verdict(st, job, result)
+        {:noreply, schedule_orphan_work(st)}
     end
   end
 
@@ -476,7 +482,8 @@ defmodule Exnode.P2P.TxRelay do
 
       {job, jobs} ->
         st = %{st | pending_jobs: jobs}
-        {:noreply, handle_package_verdict(st, job, result)}
+        st = handle_package_verdict(st, job, result)
+        {:noreply, schedule_orphan_work(st)}
     end
   end
 
@@ -724,22 +731,32 @@ defmodule Exnode.P2P.TxRelay do
 
   defp orphan_work_step(%{async_mempool: true, orphan_in_flight: n} = st)
        when n >= @max_orphan_in_flight,
-       do: st
+       do: {:ok, st}
 
   defp orphan_work_step(st) do
     case Orphanage.pop_next_work_peer(Orphanage.from_state(st)) do
       {:empty, orph} ->
-        put_orphanage(st, orph)
+        {:ok, put_orphanage(st, orph)}
 
       {:ok, peer, orph} ->
-        st = process_peer_orphan_work(put_orphanage(st, orph), peer)
-        st = update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
+        before_in_flight = st.orphan_in_flight
 
-        if st.async_mempool and st.orphan_in_flight < @max_orphan_in_flight and
-             not :queue.is_empty(st.orphan_work_peers) do
-          orphan_work_step(st)
-        else
-          st
+        case process_peer_orphan_work(put_orphanage(st, orph), peer) do
+          {:busy, st} ->
+            # Yield immediately when Mempool is saturated or tip-skewed rather
+            # than synchronously hammering it with every remaining queued peer.
+            {:busy, update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))}
+
+          {:ok, st} ->
+            st = update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
+
+            if st.async_mempool and st.orphan_in_flight > before_in_flight and
+                 st.orphan_in_flight < @max_orphan_in_flight and
+                 not :queue.is_empty(st.orphan_work_peers) do
+              orphan_work_step(st)
+            else
+              {:ok, st}
+            end
         end
     end
   end
@@ -747,13 +764,14 @@ defmodule Exnode.P2P.TxRelay do
   defp process_peer_orphan_work(st, peer) do
     case Orphanage.pop_peer_work(Orphanage.from_state(st), peer) do
       {:empty, orph} ->
-        put_orphanage(st, orph)
+        {:ok, put_orphanage(st, orph)}
 
       {:ok, w, orph} ->
         st = put_orphanage(st, orph)
 
         case reconsider_orphan(st, w, peer) do
-          {:decisive, st} -> st
+          {:busy, st} -> {:busy, st}
+          {:decisive, st} -> {:ok, st}
           {:continue, st} -> process_peer_orphan_work(st, peer)
         end
     end
@@ -799,11 +817,28 @@ defmodule Exnode.P2P.TxRelay do
 
   defp handle_orphan_verdict(st, %{peer: peer, w: w, orphan: o}, result) do
     case handle_orphan_result(st, w, o, peer, result) do
+      {:busy, st} ->
+        st
+
       {:decisive, st} ->
-        st |> orphan_work_step() |> schedule_orphan_work()
+        case orphan_work_step(st) do
+          {:busy, st} -> st
+          {:ok, st} -> schedule_orphan_work(st)
+        end
 
       {:continue, st} ->
-        st |> process_peer_orphan_work(peer) |> orphan_work_step() |> schedule_orphan_work()
+        case process_peer_orphan_work(st, peer) do
+          {:busy, st} ->
+            update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
+
+          {:ok, st} ->
+            st = update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
+
+            case orphan_work_step(st) do
+              {:busy, st} -> st
+              {:ok, st} -> schedule_orphan_work(st)
+            end
+        end
     end
   end
 
@@ -816,7 +851,12 @@ defmodule Exnode.P2P.TxRelay do
         {:continue, maybe_reinsert_orphan(st, w, o)}
 
       {:error, e} when e.result == :reconsiderable and e.reason in @transient ->
-        {:decisive, maybe_reinsert_orphan(st, w, o)}
+        st =
+          st
+          |> maybe_reinsert_orphan(w, o)
+          |> update_orphanage(&Orphanage.requeue_peer_work(&1, w, peer))
+
+        {:busy, st}
 
       {:error, e} ->
         {:decisive, rejected(st, o.tx, e, peer, false, :none)}

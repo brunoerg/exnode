@@ -438,4 +438,93 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
     TxRelay.submit_tx(relay, peer, make_ref(), parent)
     assert_receive :pkg_submitted, 1_000
   end
+
+  test "orphan_work_step stops and yields on transient Mempool busy without looping the work queue" do
+    defmodule BusyOrphanMempool do
+      use GenServer
+
+      def start_link(test_pid),
+        do: GenServer.start_link(__MODULE__, %{tp: test_pid, busy: true, calls: 0})
+
+      def init(st), do: {:ok, st}
+
+      def set_busy(pid, busy), do: GenServer.call(pid, {:set_busy, busy})
+      def calls(pid), do: GenServer.call(pid, :calls)
+
+      def handle_call({:set_busy, busy}, _from, st), do: {:reply, :ok, %{st | busy: busy}}
+      def handle_call(:calls, _from, st), do: {:reply, st.calls, st}
+      def handle_call({:has, _, _}, _from, st), do: {:reply, false, st}
+      def handle_call({:has_many, _, _}, _from, st), do: {:reply, MapSet.new(), st}
+      def handle_call({:extract_best, _, _}, _from, st), do: {:reply, {[], []}, st}
+
+      def handle_call({:accept_async, tx, reply_to, tag, _args}, _from, st) do
+        st = %{st | calls: st.calls + 1}
+
+        if st.busy do
+          {:reply, {:error, %{result: :reconsiderable, reason: "mempool busy"}}, st}
+        else
+          send(st.tp, {:accepted_orphan, tx.txid})
+          send(reply_to, {tag, {:ok, %{txid: tx.txid}}})
+          {:reply, :ok, st}
+        end
+      end
+    end
+
+    {:ok, mp} = BusyOrphanMempool.start_link(self())
+    {:ok, relay} = TxRelay.start_link(mempool: mp, async_mempool: true, tick_ms: nil)
+
+    peers = for _ <- 1..4, do: spawn_link(fn -> Process.sleep(:infinity) end)
+    info = %{wtxid_relay: true, preferred: false, relay_txs: true, inbound: true}
+
+    for p <- peers, do: TxRelay.connected(relay, p, info)
+    wait_until(fn -> map_size(:sys.get_state(relay).peers) == 4 end)
+
+    parent_txid = <<9::256>>
+
+    orphans =
+      for {p, i} <- Enum.with_index(peers) do
+        o = spend({parent_txid, i, 50_000})
+
+        :sys.replace_state(relay, fn st ->
+          orph =
+            Exnode.P2P.TxRelay.Orphanage.store(
+              Exnode.P2P.TxRelay.Orphanage.from_state(st),
+              o,
+              p
+            )
+
+          Exnode.P2P.TxRelay.Orphanage.into_state(orph, st)
+        end)
+
+        o
+      end
+
+    # Enqueue all 4 orphans (across 4 peers) by announcing their parent confirmed.
+    send(
+      relay,
+      {:mempool_block, :connected, [%{txid: parent_txid, wtxid: parent_txid, prevouts: []}],
+       <<1::256>>}
+    )
+
+    _ = :sys.get_state(relay)
+
+    # Mempool is busy: TxRelay must stop after the first busy rejection rather
+    # than tight-looping all 4 peers, and must keep all 4 orphans queued.
+    assert BusyOrphanMempool.calls(mp) == 1
+    assert length(TxRelay.orphans(relay)) == 4
+    st = :sys.get_state(relay)
+    assert MapSet.size(st.orphan_work_set) == 4
+
+    # Once Mempool is no longer busy, triggering a verdict/tick resumes and
+    # drains all 4 orphans.
+    BusyOrphanMempool.set_busy(mp, false)
+    send(relay, :orphan_work)
+
+    for o <- orphans do
+      txid = o.txid
+      assert_receive {:accepted_orphan, ^txid}, 1_000
+    end
+
+    wait_until(fn -> TxRelay.orphans(relay) == [] end)
+  end
 end
