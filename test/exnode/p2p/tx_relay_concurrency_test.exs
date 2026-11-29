@@ -277,7 +277,31 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
     :ok = FakePeer.send_msgs(sock, [{:ping, 999}])
     assert [{"pong", <<999::little-64>>}] = FakePeer.recv(sock, ["pong"], 1)
 
+    # Submit a second tx so tx_in_flight == 1, then release the stale w1 from
+    # before :tx_relay_resync: its stale {:tx_done, old_ref} must be ignored.
+    tx2 = spend(Enum.at(env.coins, 1))
+    :ok = FakePeer.send_msgs(sock, [{:tx, tx2.raw}])
+    assert_receive {:verifying, w2}, 2_000
+
+    wait_until(fn ->
+      {st, d} = :sys.get_state(peer_pid)
+      st == {:ready, :paused} and d.proto.tx_in_flight == 1
+    end)
+
     send(w1, :go)
+    wait_until(fn -> Mempool.has?(mp, tx1.txid) end)
+
+    # Peer must still be paused with tx_in_flight == 1 for tx2 until w2 finishes.
+    {st_after_stale, d_after_stale} = :sys.get_state(peer_pid)
+    assert st_after_stale == {:ready, :paused}
+    assert d_after_stale.proto.tx_in_flight == 1
+
+    send(w2, :go)
+
+    wait_until(fn ->
+      {st, d} = :sys.get_state(peer_pid)
+      st == {:ready, :active} and d.proto.tx_in_flight == 0
+    end)
   end
 
   test "async orphan reconsideration does not re-insert an orphan after announcer disconnects", %{

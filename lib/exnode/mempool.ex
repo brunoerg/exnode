@@ -608,6 +608,8 @@ defmodule Exnode.Mempool do
     {:noreply, st}
   end
 
+  # Preserves the legacy 30s timeout returning :ok so callers/tests do not hang
+  # indefinitely if the target tip is never reached (e.g. superseded by a reorg).
   def handle_info({:sync_to_timeout, from}, st) do
     case Enum.split_with(st.tip_waiters, fn {_, f, _} -> f == from end) do
       {[], _} ->

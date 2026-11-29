@@ -416,7 +416,7 @@ defmodule Exnode.P2P.Peer do
         %Data{proto: %Proto{} = proto} = data
       ) do
     was_paused = paused?(data)
-    data = %{data | proto: %{proto | tx_in_flight: 0}}
+    data = %{data | proto: %{proto | tx_in_flight: 0, tx_in_flight_refs: MapSet.new()}}
     tx_relay_connected(data)
 
     if was_paused and not paused?(data) do
@@ -430,20 +430,27 @@ defmodule Exnode.P2P.Peer do
   end
 
   # TxRelay notifies Peer when an in-flight tx finishes validation.
+  # Match against tracked refs so stale {:tx_done, old_ref} messages from a
+  # pre-restart TxRelay cannot decrement newer in-flight submissions.
   def handle_event(
         :info,
-        {:tx_done, _ref},
+        {:tx_done, ref},
         {:ready, _} = state,
-        %Data{proto: %Proto{} = proto} = data
+        %Data{proto: %Proto{tx_in_flight_refs: refs} = proto} = data
       ) do
-    was_paused = paused?(data)
-    data = %{data | proto: %{proto | tx_in_flight: max(proto.tx_in_flight - 1, 0)}}
+    if MapSet.member?(refs, ref) do
+      was_paused = paused?(data)
+      refs = MapSet.delete(refs, ref)
+      data = %{data | proto: %{proto | tx_in_flight: MapSet.size(refs), tx_in_flight_refs: refs}}
 
-    if was_paused and not paused?(data) do
-      send(self(), :continue_getdata)
-      transition(state, {:ready, :draining}, data, [])
+      if was_paused and not paused?(data) do
+        send(self(), :continue_getdata)
+        transition(state, {:ready, :draining}, data, [])
+      else
+        transition(state, non_rearm_state(state, data), data, [])
+      end
     else
-      transition(state, non_rearm_state(state, data), data, [])
+      :keep_state_and_data
     end
   end
 
@@ -802,7 +809,13 @@ defmodule Exnode.P2P.Peer do
         case Tx.decode_exact(payload) do
           {:ok, tx} ->
             ref = make_ref()
-            data = %{data | proto: %{proto | tx_in_flight: proto.tx_in_flight + 1}}
+            refs = MapSet.put(proto.tx_in_flight_refs, ref)
+
+            data = %{
+              data
+              | proto: %{proto | tx_in_flight: MapSet.size(refs), tx_in_flight_refs: refs}
+            }
+
             TxRelay.submit_tx(data.node.tx_relay, self(), ref, tx)
             {:ok, flow_state(state, data), data}
 

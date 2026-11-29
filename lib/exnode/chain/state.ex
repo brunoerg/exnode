@@ -2168,6 +2168,9 @@ defmodule Exnode.Chain.State do
 
       old = Archive.tip(st.a).hash
 
+      # Keep active_gen odd across disconnect_tip (including its KV write) because
+      # disconnect_tip lowers committed_live/onchain before deleting spend records
+      # from KV, so readers must stay out until the whole disconnect completes.
       a =
         View.with_active_mutation(st.view, fn ->
           {a, _id} = Archive.disconnect_tip(st.a)

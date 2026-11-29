@@ -227,16 +227,10 @@ defmodule Exnode.Chain.View do
   @doc false
   def publish(view, %Archive{} = a) do
     batch_txs = :ets.lookup_element(view, :batch_txs, 2)
+    :ets.delete_all_objects(batch_txs)
 
-    cond do
-      map_size(a.batch.txindex) == 0 ->
-        :ets.delete_all_objects(batch_txs)
-
-      :ets.info(batch_txs, :size) == 0 ->
-        :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
-
-      true ->
-        :ok
+    if map_size(a.batch.txindex) > 0 do
+      :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
     end
 
     :ets.insert(view, [

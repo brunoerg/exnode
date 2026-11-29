@@ -423,8 +423,8 @@ defmodule Exnode.Mempool.ActiveViewRaceTest do
     view = View.view(cs_name)
     op1 = {hd(hd(blocks).txs).txid, 0}
 
-    # Trace KV.write/3 on Chain.State and sample active_gen + resolve_active
-    # at the exact moment KV.write/3 enters (before the in-memory swap).
+    # Trace KV.write/3 and View.bump_active_gen/1 on Chain.State during commit
+    # to confirm KV.write/3 executes before the seqlock enters its odd window.
     :erlang.trace(cs, true, [:call])
     :erlang.trace_pattern({Exnode.Store.KV, :write, 3}, true, [:local])
     :erlang.trace_pattern({Exnode.Chain.View, :bump_active_gen, 1}, true, [:local])
