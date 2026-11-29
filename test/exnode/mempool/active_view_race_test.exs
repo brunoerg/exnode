@@ -260,4 +260,71 @@ defmodule Exnode.Mempool.ActiveViewRaceTest do
     # a half-mutated native table.
     assert View.resolve_active(view, []) == :retry
   end
+
+  test "submit_package, submit_package_async, and test_accept reject with tip-changed when pool tip lags Chain.View",
+       %{tmp_dir: dir} do
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    cs_name = :"cs_pkg_skew_#{System.unique_integer([:positive])}"
+    mp_name = :"mp_pkg_skew_#{System.unique_integer([:positive])}"
+
+    {:ok, _cs} =
+      State.start_link(
+        name: cs_name,
+        params: @p,
+        headers: hs,
+        kv: kv,
+        hot: Path.join(dir, "hot")
+      )
+
+    # Note: Chain.State has no mempool configured so submitting a block updates
+    # Chain.View without delivering {:mempool_update, ...} to Mempool.
+    {blocks, hdr} = build_chain(@p.genesis.header, 1..101)
+    for b <- blocks, do: {:ok, :connected} = State.submit_block(cs_name, b)
+
+    {:ok, mp} =
+      Mempool.start_link(
+        name: mp_name,
+        chain_state: cs_name,
+        headers: hs,
+        params: @p,
+        verify: fn _, _, _ -> :ok end
+      )
+
+    # Put one tx in Mempool at tip 101 so the pool is non-empty.
+    p2wpkh = <<0, 20, 1::160>>
+    cb1 = hd(hd(blocks).txs)
+    tx_in_pool = BB.tx([{cb1.txid, 0}], [{49 * 100_000_000, p2wpkh}])
+    assert {:ok, _} = Mempool.accept(mp, tx_in_pool)
+
+    # Sync Mempool's tip_hash to block 101, then connect block 102 on Chain.State
+    # without delivering the update to Mempool.
+    b101_hash = hdr.hash
+    :sys.replace_state(mp, fn st -> %{st | tip_hash: b101_hash} end)
+
+    {[b102], _} = build_chain(hdr, 102..102)
+    {:ok, :connected} = State.submit_block(cs_name, b102)
+
+    cb2 = hd(Enum.at(blocks, 1).txs)
+    parent = BB.tx([{cb2.txid, 0}], [{49 * 100_000_000, p2wpkh}])
+    child = BB.tx([{parent.txid, 0}], [{48 * 100_000_000, p2wpkh}])
+
+    assert %{state: {:reconsiderable, "tip-changed", ""}, txs: %{}} =
+             Mempool.submit_package(mp, [parent, child])
+
+    assert %{state: {:reconsiderable, "tip-changed", ""}, txs: %{}} =
+             Mempool.submit_package(mp, [parent, child], unbroadcast: true)
+
+    ref = make_ref()
+    :ok = Mempool.submit_package_async(mp, [parent, child], self(), {:pkg, ref})
+
+    assert_receive {{:pkg, ^ref}, %{state: {:reconsiderable, "tip-changed", ""}, txs: %{}}},
+                   1_000
+
+    assert %{state: {:reconsiderable, "tip-changed", ""}, txs: %{}} =
+             Mempool.test_accept(mp, [parent, child])
+
+    assert [{:error, ^parent, %{result: :reconsiderable, reason: "tip-changed"}}] =
+             Mempool.test_accept(mp, [parent])
+  end
 end

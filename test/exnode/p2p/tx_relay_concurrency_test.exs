@@ -379,4 +379,63 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
     assert Enum.count(monitors, &(&1 == relay)) == 1
     assert Enum.count(monitors, &(&1 == hb)) == 1
   end
+
+  test "TxRelay does not cache transient tip-changed 1p1c package failures as reconsiderable" do
+    defmodule TipChangedPkgMempool do
+      use GenServer
+
+      def start_link(test_pid), do: GenServer.start_link(__MODULE__, test_pid)
+      def init(test_pid), do: {:ok, test_pid}
+
+      def handle_call({:has, _, _}, _from, tp), do: {:reply, false, tp}
+      def handle_call({:has_many, _, _}, _from, tp), do: {:reply, MapSet.new(), tp}
+
+      def handle_call({:accept_async, _tx, reply_to, tag, _args}, _from, tp) do
+        send(
+          reply_to,
+          {tag, {:error, %{result: :reconsiderable, reason: "min relay fee not met"}}}
+        )
+
+        {:reply, :ok, tp}
+      end
+
+      def handle_cast({:submit_package_async, _txs, reply_to, tag}, tp) do
+        send(tp, :pkg_submitted)
+        send(reply_to, {tag, %{state: {:reconsiderable, "tip-changed", ""}, txs: %{}}})
+        {:noreply, tp}
+      end
+    end
+
+    {:ok, mp} = TipChangedPkgMempool.start_link(self())
+    {:ok, relay} = TxRelay.start_link(mempool: mp, async_mempool: true, tick_ms: nil)
+    peer = spawn_link(fn -> Process.sleep(:infinity) end)
+    info = %{wtxid_relay: true, preferred: false, relay_txs: true, inbound: true}
+    TxRelay.connected(relay, peer, info)
+    wait_until(fn -> Map.has_key?(:sys.get_state(relay).peers, peer) end)
+
+    parent = spend({<<1::256>>, 0, 50_000})
+    child = spend({parent.txid, 0, 48_000})
+
+    # Seed child as an orphan announced by `peer`.
+    :sys.replace_state(relay, fn st ->
+      orph =
+        Exnode.P2P.TxRelay.Orphanage.store(
+          Exnode.P2P.TxRelay.Orphanage.from_state(st),
+          child,
+          peer
+        )
+
+      Exnode.P2P.TxRelay.Orphanage.into_state(orph, st)
+    end)
+
+    # First submission of parent triggers 1p1c package -> transient "tip-changed".
+    TxRelay.submit_tx(relay, peer, make_ref(), parent)
+    assert_receive :pkg_submitted, 1_000
+    _ = :sys.get_state(relay)
+
+    # Because "tip-changed" is transient, the package hash must NOT be cached
+    # in `reconsiderable`, so a retry still submits the 1p1c package.
+    TxRelay.submit_tx(relay, peer, make_ref(), parent)
+    assert_receive :pkg_submitted, 1_000
+  end
 end

@@ -319,9 +319,19 @@ defmodule Exnode.Mempool do
     chain = chain_context(st, txs)
 
     reply =
-      case txs do
-        [tx] -> [single_result(tx, Accept.accept(st.state, tx, chain, test_accept: true))]
-        _ -> Package.test_accept(st.state, txs, chain)
+      cond do
+        tip_behind_chain?(st, chain) ->
+          case txs do
+            [tx] -> [{:error, tx, Accept.err(:reconsiderable, "tip-changed")}]
+            _ -> tip_changed_package_result()
+          end
+
+        match?([_], txs) ->
+          [tx] = txs
+          [single_result(tx, Accept.accept(st.state, tx, chain, test_accept: true))]
+
+        true ->
+          Package.test_accept(st.state, txs, chain)
       end
 
     {:reply, reply, st}
@@ -335,23 +345,27 @@ defmodule Exnode.Mempool do
   def handle_call({:submit_package, txs, opts}, {origin, _}, st) do
     chain = chain_context(st, txs)
 
-    {reply, s} =
-      submit_package_rpc(st.state, txs, chain, st.verify, Keyword.get(opts, :max_feerate))
+    if tip_behind_chain?(st, chain) do
+      {:reply, tip_changed_package_result(), st}
+    else
+      {reply, s} =
+        submit_package_rpc(st.state, txs, chain, st.verify, Keyword.get(opts, :max_feerate))
 
-    for {:ok, tx, res} <- Package.accepted(reply, txs),
-        do: notify(st, {:mempool_accepted, tx, res, origin})
+      for {:ok, tx, res} <- Package.accepted(reply, txs),
+          do: notify(st, {:mempool_accepted, tx, res, origin})
 
-    unbroadcast =
-      if Keyword.get(opts, :unbroadcast, false) do
-        Enum.reduce(txs, st.unbroadcast, fn tx, acc ->
-          if Pool.exists?(s.pool, tx.txid), do: MapSet.put(acc, tx.txid), else: acc
-        end)
-      else
-        st.unbroadcast
-      end
+      unbroadcast =
+        if Keyword.get(opts, :unbroadcast, false) do
+          Enum.reduce(txs, st.unbroadcast, fn tx, acc ->
+            if Pool.exists?(s.pool, tx.txid), do: MapSet.put(acc, tx.txid), else: acc
+          end)
+        else
+          st.unbroadcast
+        end
 
-    {:reply, reply,
-     %{st | state: s, unbroadcast: unbroadcast} |> prune_unbroadcast() |> refresh_soon()}
+      {:reply, reply,
+       %{st | state: s, unbroadcast: unbroadcast} |> prune_unbroadcast() |> refresh_soon()}
+    end
   end
 
   def handle_call(:txids, _from, st), do: {:reply, Map.keys(st.state.pool.entries), st}
@@ -663,13 +677,20 @@ defmodule Exnode.Mempool do
 
   defp run_submit_package(st, txs, origin) do
     chain = chain_context(st, txs)
-    {reply, s} = Package.accept(st.state, txs, chain)
 
-    for {:ok, tx, res} <- Package.accepted(reply, txs),
-        do: notify(st, {:mempool_accepted, tx, res, origin})
+    if tip_behind_chain?(st, chain) do
+      {tip_changed_package_result(), st}
+    else
+      {reply, s} = Package.accept(st.state, txs, chain)
 
-    {reply, %{st | state: s} |> prune_unbroadcast() |> refresh_soon()}
+      for {:ok, tx, res} <- Package.accepted(reply, txs),
+          do: notify(st, {:mempool_accepted, tx, res, origin})
+
+      {reply, %{st | state: s} |> prune_unbroadcast() |> refresh_soon()}
+    end
   end
+
+  defp tip_changed_package_result, do: %{state: {:reconsiderable, "tip-changed", ""}, txs: %{}}
 
   defp reply_job(%{reply: {:call, from}}, value), do: GenServer.reply(from, value)
   defp reply_job(%{reply: {:send, pid, tag}}, value), do: send(pid, {tag, value})

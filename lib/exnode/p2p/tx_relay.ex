@@ -965,16 +965,21 @@ defmodule Exnode.P2P.TxRelay do
        ) do
     finish_tx_caller(caller)
 
-    if res.state == :ok do
-      st = update_orphanage(st, &Orphanage.drop(&1, [child.wtxid]))
-      st = accepted(st, parent, peer)
-      accepted(st, child, peer)
-    else
-      st = %{st | reconsiderable: f_insert(st.reconsiderable, package_hash([parent, child]))}
+    case res.state do
+      :ok ->
+        st = update_orphanage(st, &Orphanage.drop(&1, [child.wtxid]))
+        st = accepted(st, parent, peer)
+        accepted(st, child, peer)
 
-      st
-      |> package_tx_result(child, res.txs[child.wtxid], peer)
-      |> package_tx_result(parent, res.txs[parent.wtxid], peer)
+      {:reconsiderable, reason, _} when reason in @transient ->
+        st
+
+      _ ->
+        st = %{st | reconsiderable: f_insert(st.reconsiderable, package_hash([parent, child]))}
+
+        st
+        |> package_tx_result(child, res.txs[child.wtxid], peer)
+        |> package_tx_result(parent, res.txs[parent.wtxid], peer)
     end
   end
 
