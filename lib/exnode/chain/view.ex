@@ -93,41 +93,30 @@ defmodule Exnode.Chain.View do
   defp do_resolve_active(_view, _ops, 0), do: :retry
 
   defp do_resolve_active(view, ops, retries) do
-    try do
-      atomics = view_atomics(view)
-      g1 = :atomics.get(atomics, @active_gen_slot)
+    atomics = view_atomics(view)
+    g1 = :atomics.get(atomics, @active_gen_slot)
 
-      if rem(g1, 2) == 1 do
+    with {:gen, 0} <- {:gen, rem(g1, 2)},
+         {:ok, tip, reader, overlay, batch_txs} <- lookup_active_snapshot(view),
+         {:ok, resolved} <- resolve_with_overlay(reader, overlay, batch_txs, ops),
+         ^g1 <- :atomics.get(atomics, @active_gen_slot) do
+      {:ok, {tip, resolved}}
+    else
+      :unavailable ->
+        :retry
+
+      busy when busy in [{:gen, 1}, :busy] ->
         :erlang.yield()
         do_resolve_active(view, ops, retries - 1)
-      else
-        case lookup_active_snapshot(view) do
-          {:ok, tip, reader, overlay, batch_txs} ->
-            case resolve_with_overlay(reader, overlay, batch_txs, ops) do
-              :busy ->
-                :erlang.yield()
-                do_resolve_active(view, ops, retries - 1)
 
-              {:ok, resolved} ->
-                g2 = :atomics.get(atomics, @active_gen_slot)
-
-                if g1 == g2 do
-                  {:ok, {tip, resolved}}
-                else
-                  do_resolve_active(view, ops, retries - 1)
-                end
-            end
-
-          :unavailable ->
-            :retry
-        end
-      end
-    rescue
-      # View or reader ETS tables (:chain_view / :chain_view_batch_txs /
-      # :archive_chain / :archive_onchain) can vanish mid-read if Chain.State
-      # restarts; fall back cleanly.
-      ArgumentError -> :retry
+      _changed_gen ->
+        do_resolve_active(view, ops, retries - 1)
     end
+  rescue
+    # View or reader ETS tables (:chain_view / :chain_view_batch_txs /
+    # :archive_chain / :archive_onchain) can vanish mid-read if Chain.State
+    # restarts; fall back cleanly.
+    ArgumentError -> :retry
   end
 
   defp lookup_active_snapshot(view) do
@@ -139,8 +128,6 @@ defmodule Exnode.Chain.View do
     else
       _ -> :unavailable
     end
-  rescue
-    ArgumentError -> :unavailable
   end
 
   defp resolve_with_overlay(_reader, _overlay, _batch_txs, []), do: {:ok, %{}}
