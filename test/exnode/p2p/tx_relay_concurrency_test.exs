@@ -193,7 +193,7 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
 
     {state, data} = :sys.get_state(peer_pid)
     assert state == {:ready, :paused}
-    assert data.proto.tx_in_flight == 2
+    assert MapSet.size(data.proto.tx_in_flight_refs) == 2
 
     # Releasing w1 sends {:tx_done, ref} -> peer resumes and submits tx3.
     send(w1, :go)
@@ -205,7 +205,7 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
 
     wait_until(fn ->
       {st, d} = :sys.get_state(peer_pid)
-      st == {:ready, :active} and d.proto.tx_in_flight == 0
+      st == {:ready, :active} and MapSet.size(d.proto.tx_in_flight_refs) == 0
     end)
 
     assert Mempool.has?(mp, tx1.txid)
@@ -262,7 +262,7 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
 
     wait_until(fn ->
       {st, d} = :sys.get_state(peer_pid)
-      st == {:ready, :paused} and d.proto.tx_in_flight == 1
+      st == {:ready, :paused} and MapSet.size(d.proto.tx_in_flight_refs) == 1
     end)
 
     # Simulate TxRelay restarting and sending :tx_relay_resync while Peer is paused.
@@ -270,14 +270,14 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
 
     wait_until(fn ->
       {st, d} = :sys.get_state(peer_pid)
-      st == {:ready, :active} and d.proto.tx_in_flight == 0
+      st == {:ready, :active} and MapSet.size(d.proto.tx_in_flight_refs) == 0
     end)
 
     # Socket must be rearmed (active: :once) and answer a ping immediately.
     :ok = FakePeer.send_msgs(sock, [{:ping, 999}])
     assert [{"pong", <<999::little-64>>}] = FakePeer.recv(sock, ["pong"], 1)
 
-    # Submit a second tx so tx_in_flight == 1, then release the stale w1 from
+    # Submit a second tx so 1 tx is in flight, then release the stale w1 from
     # before :tx_relay_resync: its stale {:tx_done, old_ref} must be ignored.
     tx2 = spend(Enum.at(env.coins, 1))
     :ok = FakePeer.send_msgs(sock, [{:tx, tx2.raw}])
@@ -285,22 +285,22 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
 
     wait_until(fn ->
       {st, d} = :sys.get_state(peer_pid)
-      st == {:ready, :paused} and d.proto.tx_in_flight == 1
+      st == {:ready, :paused} and MapSet.size(d.proto.tx_in_flight_refs) == 1
     end)
 
     send(w1, :go)
     wait_until(fn -> Mempool.has?(mp, tx1.txid) end)
 
-    # Peer must still be paused with tx_in_flight == 1 for tx2 until w2 finishes.
+    # Peer must still be paused with 1 tx in flight for tx2 until w2 finishes.
     {st_after_stale, d_after_stale} = :sys.get_state(peer_pid)
     assert st_after_stale == {:ready, :paused}
-    assert d_after_stale.proto.tx_in_flight == 1
+    assert MapSet.size(d_after_stale.proto.tx_in_flight_refs) == 1
 
     send(w2, :go)
 
     wait_until(fn ->
       {st, d} = :sys.get_state(peer_pid)
-      st == {:ready, :active} and d.proto.tx_in_flight == 0
+      st == {:ready, :active} and MapSet.size(d.proto.tx_in_flight_refs) == 0
     end)
   end
 

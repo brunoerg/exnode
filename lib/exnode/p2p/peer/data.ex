@@ -68,8 +68,7 @@ defmodule Exnode.P2P.Peer.Data do
       hb_selected: false,
       # Last tip announced to this peer (block announcements).
       announced: nil,
-      # Bounded in-flight tx submissions to TxRelay (refs + cached count).
-      tx_in_flight: 0,
+      # Bounded in-flight tx submissions to TxRelay (keyed by ref).
       tx_in_flight_refs: MapSet.new(),
       max_tx_in_flight: :infinity
     ]

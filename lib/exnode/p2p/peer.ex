@@ -260,17 +260,7 @@ defmodule Exnode.P2P.Peer do
   def handle_event(:info, {:sent, n}, state, %Data{} = data) do
     was_paused = paused?(data)
     {_conn_resumed?, conn} = Conn.on_sent(data.conn, n, now(data))
-    data = %{data | conn: conn}
-
-    if was_paused and not paused?(data) do
-      # Stay out of {:ready, :active} until :continue_getdata drains buffered
-      # frames and rearms active: :once.
-      send(self(), :continue_getdata)
-      next = if match?({:ready, _}, state), do: {:ready, :draining}, else: state
-      transition(state, next, data, [])
-    else
-      transition(state, non_rearm_state(state, data), data, [])
-    end
+    maybe_resume_reads(state, %{data | conn: conn}, was_paused)
   end
 
   # --- TCP incoming bytes (connected states) ---------------------------------
@@ -416,17 +406,9 @@ defmodule Exnode.P2P.Peer do
         %Data{proto: %Proto{} = proto} = data
       ) do
     was_paused = paused?(data)
-    data = %{data | proto: %{proto | tx_in_flight: 0, tx_in_flight_refs: MapSet.new()}}
+    data = %{data | proto: %{proto | tx_in_flight_refs: MapSet.new()}}
     tx_relay_connected(data)
-
-    if was_paused and not paused?(data) do
-      # Stay out of {:ready, :active} until :continue_getdata drains buffered
-      # frames and rearms active: :once.
-      send(self(), :continue_getdata)
-      transition(state, {:ready, :draining}, data, [])
-    else
-      transition(state, non_rearm_state(state, data), data, [])
-    end
+    maybe_resume_reads(state, data, was_paused)
   end
 
   # TxRelay notifies Peer when an in-flight tx finishes validation.
@@ -440,15 +422,8 @@ defmodule Exnode.P2P.Peer do
       ) do
     if MapSet.member?(refs, ref) do
       was_paused = paused?(data)
-      refs = MapSet.delete(refs, ref)
-      data = %{data | proto: %{proto | tx_in_flight: MapSet.size(refs), tx_in_flight_refs: refs}}
-
-      if was_paused and not paused?(data) do
-        send(self(), :continue_getdata)
-        transition(state, {:ready, :draining}, data, [])
-      else
-        transition(state, non_rearm_state(state, data), data, [])
-      end
+      data = %{data | proto: %{proto | tx_in_flight_refs: MapSet.delete(refs, ref)}}
+      maybe_resume_reads(state, data, was_paused)
     else
       :keep_state_and_data
     end
@@ -539,6 +514,22 @@ defmodule Exnode.P2P.Peer do
 
   defp non_rearm_state(state, _data), do: state
 
+  defp maybe_resume_reads(state, data, true) do
+    if not paused?(data) do
+      # Stay out of {:ready, :active} until :continue_getdata drains buffered
+      # frames and rearms active: :once.
+      send(self(), :continue_getdata)
+      next = if match?({:ready, _}, state), do: {:ready, :draining}, else: state
+      transition(state, next, data, [])
+    else
+      transition(state, non_rearm_state(state, data), data, [])
+    end
+  end
+
+  defp maybe_resume_reads(state, data, false) do
+    transition(state, non_rearm_state(state, data), data, [])
+  end
+
   @doc false
   def getdata_pending?(%Data{proto: nil}), do: false
   def getdata_pending?(%Data{proto: %Proto{getdata_queue: q}}), do: not :queue.is_empty(q)
@@ -546,8 +537,8 @@ defmodule Exnode.P2P.Peer do
   @doc false
   def paused?(%Data{conn: conn, proto: nil}), do: Conn.paused?(conn)
 
-  def paused?(%Data{conn: conn, proto: %Proto{tx_in_flight: n, max_tx_in_flight: max}}),
-    do: Conn.paused?(conn) or (is_integer(max) and n >= max)
+  def paused?(%Data{conn: conn, proto: %Proto{tx_in_flight_refs: refs, max_tx_in_flight: max}}),
+    do: Conn.paused?(conn) or (is_integer(max) and MapSet.size(refs) >= max)
 
   defp blocked?(data), do: getdata_pending?(data) or paused?(data)
 
@@ -809,11 +800,10 @@ defmodule Exnode.P2P.Peer do
         case Tx.decode_exact(payload) do
           {:ok, tx} ->
             ref = make_ref()
-            refs = MapSet.put(proto.tx_in_flight_refs, ref)
 
             data = %{
               data
-              | proto: %{proto | tx_in_flight: MapSet.size(refs), tx_in_flight_refs: refs}
+              | proto: %{proto | tx_in_flight_refs: MapSet.put(proto.tx_in_flight_refs, ref)}
             }
 
             TxRelay.submit_tx(data.node.tx_relay, self(), ref, tx)
