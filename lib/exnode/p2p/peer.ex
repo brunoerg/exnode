@@ -279,7 +279,8 @@ defmodule Exnode.P2P.Peer do
         state,
         %Data{conn: %Conn{socket: sock}} = data
       )
-      when state in [:awaiting_version, :awaiting_verack] or elem(state, 0) == :ready do
+      when state in [:awaiting_version, :awaiting_verack] or
+             (is_tuple(state) and elem(state, 0) == :ready) do
     case Conn.on_tcp(data.conn, bytes, now(data)) do
       {:v1, conn} ->
         drain(state, %{data | conn: conn}) |> rearm_and_reply(state)
