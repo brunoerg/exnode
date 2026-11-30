@@ -17,7 +17,7 @@ defmodule Exnode.Crypto.SipHash do
 
     len = byte_size(msg)
     full = div(len, 8) * 8
-    <<blocks::binary-size(full), tail::binary>> = msg
+    <<blocks::binary-size(^full), tail::binary>> = msg
     v = for <<m::little-64 <- blocks>>, reduce: v, do: (vv -> compress(vv, m))
 
     last = (len &&& 0xFF) <<< 56 ||| :binary.decode_unsigned(tail, :little)

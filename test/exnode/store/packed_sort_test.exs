@@ -7,12 +7,12 @@ defmodule Exnode.Store.PackedSortTest do
   # Reference: split the records, stable sort by key, join.
   defp records(bin, ks, :var),
     do:
-      for(<<k::binary-size(ks), len::32, v::binary-size(len) <- bin>>,
+      for(<<k::binary-size(^ks), len::32, v::binary-size(len) <- bin>>,
         do: {k, <<len::32, v::binary>>}
       )
 
   defp records(bin, ks, vs),
-    do: for(<<k::binary-size(ks), v::binary-size(vs) <- bin>>, do: {k, v})
+    do: for(<<k::binary-size(^ks), v::binary-size(^vs) <- bin>>, do: {k, v})
 
   defp reference(bin, ks, vs),
     do:

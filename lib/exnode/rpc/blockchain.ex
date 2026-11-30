@@ -96,7 +96,6 @@ defmodule Exnode.RPC.Blockchain do
     t =
       case Pow.derive_target(bits, p.pow_limit) do
         {:ok, t} -> t
-        t when is_integer(t) -> t
         _ -> 0
       end
 

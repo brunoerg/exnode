@@ -30,7 +30,7 @@ defmodule Exnode.P2P.CompactBlock do
          {header, ""} <- Header.decode(hdr),
          {n, rest} <- CompactSize.decode(rest),
          true <- n <= @max_txs || :too_many,
-         <<ids::binary-size(n * 6), rest::binary>> <- rest,
+         <<ids::binary-size(^n * 6), rest::binary>> <- rest,
          {m, rest} <- CompactSize.decode(rest),
          true <- m <= @max_txs || :too_many,
          {:ok, prefilled} <- decode_prefilled(m, rest, -1, []) do

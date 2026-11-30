@@ -709,7 +709,12 @@ defmodule Exnode.P2P.TxRelayTest do
     times =
       for _ <- 1..5 do
         # A small call waits for the tick (`:sys.get_state` would copy 625k entries).
-        {us, _} = :timer.tc(fn -> send(r, :tick) && TxRelay.orphans(r) end)
+        {us, _} =
+          :timer.tc(fn ->
+            send(r, :tick)
+            TxRelay.orphans(r)
+          end)
+
         us
       end
 
@@ -753,8 +758,12 @@ defmodule Exnode.P2P.TxRelayTest do
         assert n <= 1, "#{n} messages waiting in TxRelay"
 
         receive do
-          {:mempool_busy, from} -> send(from, :go) && :call
-          :flood_done -> :done
+          {:mempool_busy, from} ->
+            send(from, :go)
+            :call
+
+          :flood_done ->
+            :done
         end
       end)
       |> Enum.take_while(&(&1 == :call))

@@ -114,7 +114,7 @@ defmodule Exnode.P2P.V2.CipherTest do
       # Wrong side, a flipped bit in the tag or the length, a changed aad: rejected.
       assert elem(decrypt_packet(dec.(not v.init), ct, v.aad), 1) != {:ok, v.ignore, contents}
       flip = byte_size(ct) - 1
-      <<pre::binary-size(flip), last>> = ct
+      <<pre::binary-size(^flip), last>> = ct
       assert {_, :error} = decrypt_packet(dec.(v.init), pre <> <<Bitwise.bxor(last, 1)>>, v.aad)
       <<l0, post::binary>> = ct
 

@@ -40,12 +40,21 @@ defmodule Exnode.DoS.BlockServingSerializationTest do
   end
 
   # The `k` builders now held in `gated/1`.
-  defp building(k), do: for(_ <- 1..k//1, do: assert_receive({:building, pid}, 5_000) && pid)
+  defp building(k) do
+    for _ <- 1..k//1 do
+      assert_receive {:building, pid}, 5_000
+      pid
+    end
+  end
 
   # Releases the next `k` builds as each starts (queued ones start as
   # builders free up).
-  defp release_next(k),
-    do: for(_ <- 1..k//1, do: assert_receive({:building, pid}, 5_000) && send(pid, :release))
+  defp release_next(k) do
+    for _ <- 1..k//1 do
+      assert_receive {:building, pid}, 5_000
+      send(pid, :release)
+    end
+  end
 
   defp queued(serving), do: :queue.len(:sys.get_state(serving).queue)
 

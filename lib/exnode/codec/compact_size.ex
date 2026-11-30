@@ -69,7 +69,7 @@ defmodule Exnode.Codec.CompactSize do
 
       {len, rest} ->
         case rest do
-          <<bytes::binary-size(len), rest2::binary>> -> {bytes, rest2}
+          <<bytes::binary-size(^len), rest2::binary>> -> {bytes, rest2}
           _ -> throw({:codec_error, :truncated})
         end
     end

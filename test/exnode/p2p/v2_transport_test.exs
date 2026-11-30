@@ -17,7 +17,7 @@ defmodule Exnode.P2P.V2.TransportTest do
     {parts, rest} =
       Enum.reduce(chunks, {[], bytes}, fn n, {acc, b} ->
         n = min(n, byte_size(b))
-        <<p::binary-size(n), r::binary>> = b
+        <<p::binary-size(^n), r::binary>> = b
         {[p | acc], r}
       end)
 
@@ -108,7 +108,7 @@ defmodule Exnode.P2P.V2.TransportTest do
     # A's reply is terminator + version packet; slip a decoy (AAD = garbage, as the first packet) before it.
     {:ok, _a2, a_out2, []} = Transport.received(a, b_out)
     tl = Cipher.garbage_terminator_len()
-    <<term::binary-size(tl), _version::binary>> = a_out2
+    <<term::binary-size(^tl), _version::binary>> = a_out2
 
     # Rebuild A's first packets by hand from a fresh cipher state: decoy with AAD, then version without.
     c = Cipher.init(a.sk, a.ours, binary_part(b_out, 0, 64), true, @magic)
@@ -160,7 +160,7 @@ defmodule Exnode.P2P.V2.TransportTest do
   test "a corrupted packet and an oversized length disconnect" do
     {a, b} = pair()
     {_a, p} = Transport.send_message(a, "ping", <<1::64>>)
-    <<pre::binary-size(byte_size(p) - 1), last>> = p
+    <<pre::binary-size(byte_size(^p) - 1), last>> = p
     assert {:error, :decryption_failure} = Transport.received(b, pre <> <<Bitwise.bxor(last, 1)>>)
 
     {a, b} = pair()

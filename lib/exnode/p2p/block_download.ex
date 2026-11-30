@@ -361,7 +361,7 @@ defmodule Exnode.P2P.BlockDownload do
               bytes: st.bytes - r.bytes + actual,
               estimate: if(bytes, do: div(st.estimate * 7 + bytes, 8), else: st.estimate)
           }
-          |> count(%{received: 1, received_bytes: actual || 0})
+          |> count(%{received: 1, received_bytes: actual})
           |> count(if bytes && bytes > r.bytes, do: %{over_estimate: 1}, else: %{})
 
         # A slot freed: the peer itself asks again after this block; others may be waiting.

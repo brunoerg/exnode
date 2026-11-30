@@ -150,7 +150,7 @@ defmodule Exnode.P2P.V2.Cipher do
 
   defp aead_decrypt(st, input, aad) do
     ct_len = byte_size(input) - @tag_len
-    <<ct::binary-size(ct_len), tag::binary-size(@tag_len)>> = input
+    <<ct::binary-size(^ct_len), tag::binary-size(@tag_len)>> = input
 
     result =
       case :crypto.crypto_one_time_aead(

@@ -108,7 +108,7 @@ defmodule Exnode.Address do
       bin = :binary.copy(<<0>>, leading) <> if(n == 0, do: <<>>, else: :binary.encode_unsigned(n))
 
       case bin do
-        <<payload::binary-size(byte_size(bin) - 4), ck::binary-size(4)>>
+        <<payload::binary-size(byte_size(^bin) - 4), ck::binary-size(4)>>
         when byte_size(bin) >= 4 and byte_size(bin) <= max_len + 4 ->
           if binary_part(Exnode.Crypto.Hash.hash256(payload), 0, 4) == ck,
             do: {:ok, payload},

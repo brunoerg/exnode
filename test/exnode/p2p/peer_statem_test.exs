@@ -18,7 +18,11 @@ defmodule Exnode.P2P.PeerStatemTest do
   describe "Peer.Conn unit" do
     test "v1 framing, send-buffer pause/resume, and inactivity checks" do
       test = self()
-      send_fun = fn _sock, data -> send(test, {:wire, IO.iodata_to_binary(data)}) && :ok end
+
+      send_fun = fn _sock, data ->
+        send(test, {:wire, IO.iodata_to_binary(data)})
+        :ok
+      end
 
       {:ok, lsock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
       {:ok, port} = :inet.port(lsock)
