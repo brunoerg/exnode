@@ -86,6 +86,8 @@ defmodule Exnode.P2P.Peer do
   @wtxid_relay_version 70016
   # Core: node::MAX_PEER_TX_ANNOUNCEMENTS + MAX_BLOCKS_IN_TRANSIT_PER_PEER.
   @max_notfound_items 5_000 + 16
+  # Max concurrent unvalidated txs per peer before Peer pauses socket reads.
+  @default_max_tx_in_flight 4
 
   # --- Supervision & API -----------------------------------------------------
 
@@ -258,17 +260,7 @@ defmodule Exnode.P2P.Peer do
   def handle_event(:info, {:sent, n}, state, %Data{} = data) do
     was_paused = paused?(data)
     {_conn_resumed?, conn} = Conn.on_sent(data.conn, n, now(data))
-    data = %{data | conn: conn}
-
-    if was_paused and not paused?(data) do
-      # Stay out of {:ready, :active} until :continue_getdata drains buffered
-      # frames and rearms active: :once.
-      send(self(), :continue_getdata)
-      next = if match?({:ready, _}, state), do: {:ready, :draining}, else: state
-      transition(state, next, data, [])
-    else
-      transition(state, non_rearm_state(state, data), data, [])
-    end
+    maybe_resume_reads(state, %{data | conn: conn}, was_paused)
   end
 
   # --- TCP incoming bytes (connected states) ---------------------------------
@@ -407,26 +399,33 @@ defmodule Exnode.P2P.Peer do
     transition(state, non_rearm_state(state, data), data, [])
   end
 
-  def handle_event(:info, :tx_relay_resync, {:ready, _}, %Data{} = data) do
-    tx_relay_connected(data)
-    :keep_state_and_data
-  end
-
-  # TxRelay notifies Peer when an in-flight tx finishes validation.
   def handle_event(
         :info,
-        {:tx_done, _ref},
+        :tx_relay_resync,
         {:ready, _} = state,
         %Data{proto: %Proto{} = proto} = data
       ) do
     was_paused = paused?(data)
-    data = %{data | proto: %{proto | tx_in_flight: max(proto.tx_in_flight - 1, 0)}}
+    data = %{data | proto: %{proto | tx_in_flight_refs: MapSet.new()}}
+    tx_relay_connected(data)
+    maybe_resume_reads(state, data, was_paused)
+  end
 
-    if was_paused and not paused?(data) do
-      send(self(), :continue_getdata)
-      transition(state, {:ready, :draining}, data, [])
+  # TxRelay notifies Peer when an in-flight tx finishes validation.
+  # Match against tracked refs so stale {:tx_done, old_ref} messages from a
+  # pre-restart TxRelay cannot decrement newer in-flight submissions.
+  def handle_event(
+        :info,
+        {:tx_done, ref},
+        {:ready, _} = state,
+        %Data{proto: %Proto{tx_in_flight_refs: refs} = proto} = data
+      ) do
+    if MapSet.member?(refs, ref) do
+      was_paused = paused?(data)
+      data = %{data | proto: %{proto | tx_in_flight_refs: MapSet.delete(refs, ref)}}
+      maybe_resume_reads(state, data, was_paused)
     else
-      transition(state, non_rearm_state(state, data), data, [])
+      :keep_state_and_data
     end
   end
 
@@ -515,6 +514,22 @@ defmodule Exnode.P2P.Peer do
 
   defp non_rearm_state(state, _data), do: state
 
+  defp maybe_resume_reads(state, data, true) do
+    if not paused?(data) do
+      # Stay out of {:ready, :active} until :continue_getdata drains buffered
+      # frames and rearms active: :once.
+      send(self(), :continue_getdata)
+      next = if match?({:ready, _}, state), do: {:ready, :draining}, else: state
+      transition(state, next, data, [])
+    else
+      transition(state, non_rearm_state(state, data), data, [])
+    end
+  end
+
+  defp maybe_resume_reads(state, data, false) do
+    transition(state, non_rearm_state(state, data), data, [])
+  end
+
   @doc false
   def getdata_pending?(%Data{proto: nil}), do: false
   def getdata_pending?(%Data{proto: %Proto{getdata_queue: q}}), do: not :queue.is_empty(q)
@@ -522,8 +537,8 @@ defmodule Exnode.P2P.Peer do
   @doc false
   def paused?(%Data{conn: conn, proto: nil}), do: Conn.paused?(conn)
 
-  def paused?(%Data{conn: conn, proto: %Proto{tx_in_flight: n, max_tx_in_flight: max}}),
-    do: Conn.paused?(conn) or (is_integer(max) and n >= max)
+  def paused?(%Data{conn: conn, proto: %Proto{tx_in_flight_refs: refs, max_tx_in_flight: max}}),
+    do: Conn.paused?(conn) or (is_integer(max) and MapSet.size(refs) >= max)
 
   defp blocked?(data), do: getdata_pending?(data) or paused?(data)
 
@@ -658,7 +673,7 @@ defmodule Exnode.P2P.Peer do
       addr_rate: AddrRate.new(Clock.mono(data.node[:clock])),
       announced: announced,
       hb_selected: data.handshake.pending_hb_selected,
-      max_tx_in_flight: Map.get(data.node, :max_tx_in_flight, :infinity)
+      max_tx_in_flight: Map.get(data.node, :max_tx_in_flight, @default_max_tx_in_flight)
     }
 
     data = %{data | proto: proto}
@@ -773,7 +788,7 @@ defmodule Exnode.P2P.Peer do
       else: {:ok, state, data}
   end
 
-  defp handle_msg({:ready, _} = state, {:tx, payload}, data) do
+  defp handle_msg({:ready, _} = state, {:tx, payload}, %Data{proto: %Proto{} = proto} = data) do
     cond do
       data.conn_type == :block_relay ->
         {:stop, {:shutdown, :tx_from_block_relay_peer}, data}
@@ -783,11 +798,20 @@ defmodule Exnode.P2P.Peer do
 
       true ->
         case Tx.decode_exact(payload) do
-          {:ok, tx} -> TxRelay.received_tx(data.node.tx_relay, self(), tx)
-          {:error, _} -> :ok
-        end
+          {:ok, tx} ->
+            ref = make_ref()
 
-        {:ok, state, data}
+            data = %{
+              data
+              | proto: %{proto | tx_in_flight_refs: MapSet.put(proto.tx_in_flight_refs, ref)}
+            }
+
+            TxRelay.submit_tx(data.node.tx_relay, self(), ref, tx)
+            {:ok, flow_state(state, data), data}
+
+          {:error, _} ->
+            {:ok, state, data}
+        end
     end
   end
 

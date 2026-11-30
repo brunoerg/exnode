@@ -74,6 +74,14 @@ defmodule Exnode.Archive.Overlay do
   def lookup(%__MODULE__{tab: t}, {txid, vout}), do: lookup_nif(t, txid, vout)
 
   @doc """
+  Non-blocking `lookup/2` for non-owner processes on normal BEAM schedulers
+  (e.g. lock-free `Chain.View` reads): returns `{:ok, coin}`, `:spent`,
+  `:unknown`, or `:busy` if the owner holds the write lock on a dirty CPU
+  scheduler.
+  """
+  def try_lookup(%__MODULE__{tab: t}, {txid, vout}), do: try_lookup_nif(t, txid, vout)
+
+  @doc """
   The overlay's tables alone (no generation queue), for another process to
   test outpoints with `answerable?/2` (prefetch). The tables stay written
   by the archive's process only.
@@ -254,6 +262,7 @@ defmodule Exnode.Archive.Overlay do
   defp new_nif, do: :erlang.nif_error(:nif_not_loaded)
   defp apply_nif(_t, _gen, _mask, _coins), do: :erlang.nif_error(:nif_not_loaded)
   defp lookup_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
+  defp try_lookup_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp member_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp gen_of_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp evict_nif(_t, _gen, _ops), do: :erlang.nif_error(:nif_not_loaded)

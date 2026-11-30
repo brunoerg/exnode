@@ -48,7 +48,7 @@ defmodule Exnode.Mempool do
   use GenServer
   require Logger
 
-  alias Exnode.Chain.{Headers, HeaderIndex}
+  alias Exnode.Chain.{Headers, HeaderIndex, View}
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Codec.Tx
   alias Exnode.Mempool.{Accept, Linearize, Package, Pool}
@@ -73,11 +73,28 @@ defmodule Exnode.Mempool do
   def accept(server, %Tx{} = tx, args \\ []),
     do: GenServer.call(server, {:accept, tx, args}, :infinity)
 
+  @doc """
+  Non-blocking `accept/3` for P2P callers (`TxRelay`). Runs context-free checks
+  synchronously and returns `:ok` (or `{:error, error}` immediately if rejected
+  context-free or the verification queue is full). When verification completes,
+  sends `{tag, {:ok, result} | {:error, error}}` to `reply_to`.
+  """
+  def accept_async(server, %Tx{} = tx, reply_to, tag, args \\ []),
+    do: GenServer.call(server, {:accept_async, tx, reply_to, tag, args}, :infinity)
+
   @doc "Core `testmempoolaccept`: one tx or a package; results per tx, nothing added."
   def test_accept(server, txs), do: GenServer.call(server, {:test_accept, txs}, :infinity)
 
   @doc "Core `submitpackage` (child with parents). Returns the package result."
   def submit_package(server, txs), do: GenServer.call(server, {:submit_package, txs}, :infinity)
+
+  @doc """
+  Non-blocking `submit_package/2` for P2P callers (`TxRelay` 1p1c). Dispatched
+  via `GenServer.cast` so the caller does not block; evaluates the package in
+  `Mempool` and sends `{tag, reply}` to `reply_to`.
+  """
+  def submit_package_async(server, txs, reply_to, tag),
+    do: GenServer.cast(server, {:submit_package_async, txs, reply_to, tag})
 
   @doc "Core `submitpackage` with RPC options (`:unbroadcast`, `:max_feerate`)."
   def submit_package(server, txs, opts),
@@ -192,8 +209,10 @@ defmodule Exnode.Mempool do
 
   @impl true
   def init(opts) do
+    chain_state = Keyword.fetch!(opts, :chain_state)
+
     st = %{
-      chain_state: Keyword.fetch!(opts, :chain_state),
+      chain_state: chain_state,
       headers: Keyword.fetch!(opts, :headers),
       params: Keyword.fetch!(opts, :params),
       clock: Keyword.get(opts, :clock, fn -> System.os_time(:second) end),
@@ -202,7 +221,7 @@ defmodule Exnode.Mempool do
         fees: Accept.new_fee_state(),
         opts: Map.merge(Accept.default_opts(), Map.new(Keyword.get(opts, :policy, [])))
       },
-      tip_hash: nil,
+      tip_hash: initial_tip_hash(chain_state),
       unbroadcast: MapSet.new(),
       listeners: Keyword.get(opts, :listeners, []),
       verify: Keyword.get(opts, :verify, &Exnode.Kernel.verify_tx_all/3),
@@ -215,6 +234,8 @@ defmodule Exnode.Mempool do
       pending_txids: MapSet.new(),
       # accepts waiting for a pending one they depend on, oldest first
       deferred: :queue.new(),
+      # [{tip_hash, from, timer_ref}] waiting on sync_to/2
+      tip_waiters: [],
       # a :refresh_lin message is in the mailbox
       refresh_queued: false,
       # {computed_at_ms, backlog/1's fee figures}
@@ -250,74 +271,77 @@ defmodule Exnode.Mempool do
 
   @impl true
   def handle_call({:accept, tx, args}, {origin, _} = from, st) do
-    st = sync(st)
-    {unbroadcast, args} = Keyword.pop(args, :unbroadcast, false)
+    case enqueue_accept(st, tx, args, {:call, from}, origin) do
+      {:error, reply} -> {:reply, reply, st}
+      {:ok, st} -> {:noreply, st}
+    end
+  end
 
-    cond do
-      # Core: MemPoolAccept::PreChecks' first checks, with no chain access.
-      (e = Accept.precheck_context_free(st.state, tx)) != :ok ->
-        {:reply, e, st}
-
-      map_size(st.jobs) + :queue.len(st.deferred) >= @max_pending_verifications ->
-        {:reply, {:error, Accept.err(:reconsiderable, "mempool busy")}, st}
-
-      true ->
-        job = %{from: from, origin: origin, tx: tx, args: args, unbroadcast: unbroadcast}
-        {:noreply, start_accept(st, job)}
+  def handle_call({:accept_async, tx, reply_to, tag, args}, _from, st) do
+    case enqueue_accept(st, tx, args, {:send, reply_to, tag}, reply_to) do
+      {:error, reply} -> {:reply, reply, st}
+      {:ok, st} -> {:reply, :ok, st}
     end
   end
 
   def handle_call({:test_accept, txs}, _from, st) do
-    st = sync(st)
     chain = chain_context(st, txs)
 
     reply =
-      case txs do
-        [tx] -> [single_result(tx, Accept.accept(st.state, tx, chain, test_accept: true))]
-        _ -> Package.test_accept(st.state, txs, chain)
+      cond do
+        tip_behind_chain?(st, chain) ->
+          case txs do
+            [tx] -> [{:error, tx, Accept.err(:reconsiderable, "tip-changed")}]
+            _ -> tip_changed_package_result()
+          end
+
+        match?([_], txs) ->
+          [tx] = txs
+          [single_result(tx, Accept.accept(st.state, tx, chain, test_accept: true))]
+
+        true ->
+          Package.test_accept(st.state, txs, chain)
       end
 
     {:reply, reply, st}
   end
 
   def handle_call({:submit_package, txs}, {origin, _}, st) do
-    st = sync(st)
-    chain = chain_context(st, txs)
-    {reply, s} = Package.accept(st.state, txs, chain)
-
-    for {:ok, tx, res} <- Package.accepted(reply, txs),
-        do: notify(st, {:mempool_accepted, tx, res, origin})
-
-    {:reply, reply, %{st | state: s} |> prune_unbroadcast() |> refresh_soon()}
+    {reply, st} = run_submit_package(st, txs, origin)
+    {:reply, reply, st}
   end
 
   def handle_call({:submit_package, txs, opts}, {origin, _}, st) do
-    st = sync(st)
     chain = chain_context(st, txs)
 
-    {reply, s} =
-      submit_package_rpc(st.state, txs, chain, st.verify, Keyword.get(opts, :max_feerate))
+    if tip_behind_chain?(st, chain) do
+      {:reply, tip_changed_package_result(), st}
+    else
+      {reply, s} =
+        submit_package_rpc(st.state, txs, chain, st.verify, Keyword.get(opts, :max_feerate))
 
-    for {:ok, tx, res} <- Package.accepted(reply, txs),
-        do: notify(st, {:mempool_accepted, tx, res, origin})
+      for {:ok, tx, res} <- Package.accepted(reply, txs),
+          do: notify(st, {:mempool_accepted, tx, res, origin})
 
-    unbroadcast =
-      if Keyword.get(opts, :unbroadcast, false) do
-        Enum.reduce(txs, st.unbroadcast, fn tx, acc ->
-          if Pool.exists?(s.pool, tx.txid), do: MapSet.put(acc, tx.txid), else: acc
-        end)
-      else
-        st.unbroadcast
-      end
+      unbroadcast =
+        if Keyword.get(opts, :unbroadcast, false) do
+          Enum.reduce(txs, st.unbroadcast, fn tx, acc ->
+            if Pool.exists?(s.pool, tx.txid), do: MapSet.put(acc, tx.txid), else: acc
+          end)
+        else
+          st.unbroadcast
+        end
 
-    {:reply, reply,
-     %{st | state: s, unbroadcast: unbroadcast} |> prune_unbroadcast() |> refresh_soon()}
+      {:reply, reply,
+       %{st | state: s, unbroadcast: unbroadcast, tip_hash: chain.tip.hash}
+       |> prune_unbroadcast()
+       |> refresh_soon()}
+    end
   end
 
   def handle_call(:txids, _from, st), do: {:reply, Map.keys(st.state.pool.entries), st}
 
   def handle_call({:script_txs, sh, limit}, _from, st) do
-    st = sync(st)
     pool = st.state.pool
 
     ids = if Pool.indexes_scripts?(pool), do: Pool.script_txids(pool, sh)
@@ -341,7 +365,6 @@ defmodule Exnode.Mempool do
   end
 
   def handle_call({:spenders, outpoints}, _from, st) do
-    st = sync(st)
     pool = st.state.pool
 
     reply =
@@ -354,13 +377,11 @@ defmodule Exnode.Mempool do
   end
 
   def handle_call(:fee_rates, _from, st) do
-    st = sync(st)
     pool = st.state.pool
     {:reply, {for({_, e} <- pool.entries, do: {e.fee, e.vsize}), pool.total_vsize}, st}
   end
 
   def handle_call(:backlog, _from, st) do
-    st = sync(st)
     pool = st.state.pool
     now = System.monotonic_time(:millisecond)
 
@@ -399,7 +420,6 @@ defmodule Exnode.Mempool do
   end
 
   def handle_call(:stats, _from, st) do
-    st = sync(st)
     pool = st.state.pool
     {min_fee, fees} = Accept.min_fee(st.state, st.clock.())
     total_fee = Enum.reduce(pool.entries, 0, fn {_, e}, acc -> acc + e.fee end)
@@ -419,7 +439,6 @@ defmodule Exnode.Mempool do
   end
 
   def handle_call({:entry_details, txid}, _from, st) do
-    st = sync(st)
     pool = st.state.pool
 
     reply =
@@ -432,7 +451,6 @@ defmodule Exnode.Mempool do
   end
 
   def handle_call({:raw_mempool, true}, _from, st) do
-    st = sync(st)
     {pool, _} = Pool.cluster_chunks(st.state.pool)
 
     reply =
@@ -444,7 +462,6 @@ defmodule Exnode.Mempool do
   end
 
   def handle_call({:raw_mempool, false}, _from, st) do
-    st = sync(st)
     {pool, cluster_chunks} = Pool.cluster_chunks(st.state.pool)
 
     ordered =
@@ -518,8 +535,13 @@ defmodule Exnode.Mempool do
 
   def handle_call(:sequence, _from, st), do: {:reply, st.state.pool.sequence, st}
 
-  def handle_call({:sync_to, tip_hash}, _from, st) do
-    {:reply, :ok, sync_until(st, tip_hash)}
+  def handle_call({:sync_to, tip_hash}, from, st) do
+    if st.tip_hash == tip_hash do
+      {:reply, :ok, st}
+    else
+      tref = Process.send_after(self(), {:sync_to_timeout, from}, 30_000)
+      {:noreply, %{st | tip_waiters: [{tip_hash, from, tref} | st.tip_waiters]}}
+    end
   end
 
   defp pool_tx(st, h, kind) do
@@ -535,9 +557,36 @@ defmodule Exnode.Mempool do
     do:
       {:noreply, %{st | unbroadcast: Enum.reduce(txids, st.unbroadcast, &MapSet.delete(&2, &1))}}
 
+  def handle_cast({:submit_package_async, txs, reply_to, tag}, st) do
+    {reply, st} = run_submit_package(st, txs, reply_to)
+    send(reply_to, {tag, reply})
+    {:noreply, st}
+  end
+
   @impl true
-  def handle_info({:mempool_update, tip_hash, events}, st),
-    do: {:noreply, st |> apply_update(tip_hash, events) |> prune_unbroadcast() |> refresh_soon()}
+  def handle_info({:mempool_update, tip_hash, events}, st) do
+    st =
+      st
+      |> apply_update(tip_hash, events)
+      |> wake_tip_waiters()
+      |> prune_unbroadcast()
+      |> refresh_soon()
+
+    {:noreply, st}
+  end
+
+  # Preserves the legacy 30s timeout returning :ok so callers/tests do not hang
+  # indefinitely if the target tip is never reached (e.g. superseded by a reorg).
+  def handle_info({:sync_to_timeout, from}, st) do
+    case Enum.split_with(st.tip_waiters, fn {_, f, _} -> f == from end) do
+      {[], _} ->
+        {:noreply, st}
+
+      {matched, rest} ->
+        for {_, f, _} <- matched, do: GenServer.reply(f, :ok)
+        {:noreply, %{st | tip_waiters: rest}}
+    end
+  end
 
   # A script verification ended.
   def handle_info({ref, kernel_result}, st) when is_map_key(st.jobs, ref) do
@@ -585,29 +634,58 @@ defmodule Exnode.Mempool do
   defp single_result(tx, {:ok, res, _}), do: {:ok, tx, res}
   defp single_result(tx, {:error, e, _}), do: {:error, tx, e}
 
-  # Apply every update already in the mailbox, so the pool matches the view
-  # the chain state will answer with (Core holds cs_main across both).
-  defp sync(st) do
-    receive do
-      {:mempool_update, tip_hash, events} -> st |> apply_update(tip_hash, events) |> sync()
-    after
-      0 -> st
+  defp wake_tip_waiters(%{tip_waiters: []} = st), do: st
+
+  defp wake_tip_waiters(st) do
+    {ready, waiting} =
+      Enum.split_with(st.tip_waiters, fn {tip_hash, _from, _tref} -> tip_hash == st.tip_hash end)
+
+    for {_h, from, tref} <- ready do
+      Process.cancel_timer(tref)
+      GenServer.reply(from, :ok)
+    end
+
+    %{st | tip_waiters: waiting}
+  end
+
+  defp run_submit_package(st, txs, origin) do
+    chain = chain_context(st, txs)
+
+    if tip_behind_chain?(st, chain) do
+      {tip_changed_package_result(), st}
+    else
+      {reply, s} = Package.accept(st.state, txs, chain)
+
+      for {:ok, tx, res} <- Package.accepted(reply, txs),
+          do: notify(st, {:mempool_accepted, tx, res, origin})
+
+      {reply, %{st | state: s, tip_hash: chain.tip.hash} |> prune_unbroadcast() |> refresh_soon()}
     end
   end
 
-  defp sync_until(st, tip_hash) do
-    if st.tip_hash == tip_hash do
-      st
-    else
-      receive do
-        {:mempool_update, h, events} -> st |> apply_update(h, events) |> sync_until(tip_hash)
-      after
-        30_000 -> st
-      end
-    end
-  end
+  defp tip_changed_package_result, do: %{state: {:reconsiderable, "tip-changed", ""}, txs: %{}}
+
+  defp reply_job(%{reply: {:call, from}}, value), do: GenServer.reply(from, value)
+  defp reply_job(%{reply: {:send, pid, tag}}, value), do: send(pid, {tag, value})
 
   # --- single-tx accept with background script checks ----------------------------
+
+  defp enqueue_accept(st, tx, args, reply, origin) do
+    {unbroadcast, args} = Keyword.pop(args, :unbroadcast, false)
+
+    cond do
+      # Core: MemPoolAccept::PreChecks' first checks, with no chain access.
+      (e = Accept.precheck_context_free(st.state, tx)) != :ok ->
+        {:error, e}
+
+      map_size(st.jobs) + :queue.len(st.deferred) >= @max_pending_verifications ->
+        {:error, {:error, Accept.err(:reconsiderable, "mempool busy")}}
+
+      true ->
+        job = %{reply: reply, origin: origin, tx: tx, args: args, unbroadcast: unbroadcast}
+        {:ok, start_accept(st, job)}
+    end
+  end
 
   # Core: AcceptToMemoryPool, with the scripts on another thread. A tx that
   # spends a pending tx's inputs or outputs (or is one) waits for it.
@@ -618,37 +696,82 @@ defmodule Exnode.Mempool do
       chain = lazy_chain_context(st)
       args = Accept.normalize_args(job.args)
 
-      case Accept.prepare(st.state, job.tx, chain, args) do
-        {:error, e} ->
-          GenServer.reply(job.from, {:error, e})
-          st
-
-        {:ok, ws} ->
-          {raw, spent, flags} = Accept.script_input(ws, chain)
-          verify = st.verify
-          task = Task.Supervisor.async_nolink(st.verify_sup, fn -> verify.(raw, spent, flags) end)
-
-          job =
-            Map.merge(job, %{
-              ws: ws,
-              chain: chain,
-              spent: spent,
-              flags: flags,
-              tip_hash: st.tip_hash,
-              # The state prepare/4 judged against (shared, not copied).
-              state: st.state
-            })
-
-          %{
+      if tip_behind_chain?(st, chain) do
+        reply_job(job, {:error, Accept.err(:reconsiderable, "tip-changed")})
+        st
+      else
+        case Accept.prepare(st.state, job.tx, chain, args) do
+          {:error, e} ->
+            reply_job(job, {:error, e})
             st
-            | jobs: Map.put(st.jobs, task.ref, job),
-              pending_spends:
-                Enum.reduce(inputs(job.tx), st.pending_spends, &Map.put(&2, &1, task.ref)),
-              pending_txids: MapSet.put(st.pending_txids, job.tx.txid)
-          }
+
+          {:ok, ws} ->
+            {raw, spent, flags} = Accept.script_input(ws, chain)
+            verify = st.verify
+
+            task =
+              Task.Supervisor.async_nolink(st.verify_sup, fn -> verify.(raw, spent, flags) end)
+
+            job =
+              Map.merge(job, %{
+                ws: ws,
+                chain: chain,
+                spent: spent,
+                flags: flags,
+                tip_hash: chain.tip.hash,
+                # The state prepare/4 judged against (shared, not copied).
+                state: st.state
+              })
+
+            %{
+              st
+              | tip_hash:
+                  if(map_size(st.state.pool.entries) == 0, do: chain.tip.hash, else: st.tip_hash),
+                jobs: Map.put(st.jobs, task.ref, job),
+                pending_spends:
+                  Enum.reduce(inputs(job.tx), st.pending_spends, &Map.put(&2, &1, task.ref)),
+                pending_txids: MapSet.put(st.pending_txids, job.tx.txid)
+            }
+        end
       end
     end
   end
+
+  defp initial_tip_hash(chain_state) do
+    case ChainState.view(chain_state) do
+      nil ->
+        nil
+
+      view ->
+        try do
+          ChainState.view_tip(view).hash
+        rescue
+          ArgumentError -> nil
+        end
+    end
+  end
+
+  defp live_tip_hash(chain_state) do
+    with view when view != nil <- ChainState.view(chain_state),
+         {:ok, {tip, _}} <- View.resolve_active(view, []) do
+      tip.hash
+    else
+      _ ->
+        {tip, _} = ChainState.mempool_view(chain_state, [])
+        tip.hash
+    end
+  end
+
+  # When the pool is empty, evaluating against a newer chain tip cannot clash
+  # with stale in-pool txs (and allows boot / restart / IBD transitions cleanly).
+  # Once the pool is non-empty, refuse any accept/package/test_accept while
+  # st.tip_hash lags the active chain tip so pool and UTXO view never skew.
+  defp tip_behind_chain?(%{tip_hash: nil}, _chain), do: false
+
+  defp tip_behind_chain?(%{tip_hash: h, state: %{pool: %{entries: entries}}}, %{
+         tip: %{hash: ch}
+       }),
+       do: h != ch and map_size(entries) > 0
 
   defp inputs(tx), do: for(i <- tx.inputs, do: {i.prev_hash, i.prev_index})
 
@@ -664,7 +787,7 @@ defmodule Exnode.Mempool do
     {job, jobs} = Map.pop(st.jobs, ref)
 
     st = %{
-      sync(st)
+      st
       | jobs: jobs,
         pending_spends: Map.drop(st.pending_spends, inputs(job.tx)),
         pending_txids: MapSet.delete(st.pending_txids, job.tx.txid)
@@ -680,30 +803,37 @@ defmodule Exnode.Mempool do
   # The pool (and maybe the tip) changed while the scripts ran: decide on
   # the state of now, as Core would have, reusing the script verdict when
   # the kernel would get the same inputs.
+  defp finish_accept(st, job, {:crash, _reason}) do
+    reply_job(job, {:error, Accept.err(:reconsiderable, "script-check-crashed")})
+    st
+  end
+
   defp finish_accept(st, job, kernel_result) do
-    chain =
-      if st.tip_hash == job.tip_hash,
-        do: cached_chain_context(st, job),
-        else: lazy_chain_context(st)
+    live_hash = live_tip_hash(st.chain_state)
 
-    args = Accept.normalize_args(job.args)
+    if live_hash != st.tip_hash do
+      reply_job(job, {:error, Accept.err(:reconsiderable, "tip-changed")})
+      st
+    else
+      same_tip? = st.tip_hash == job.tip_hash
 
-    reply =
-      cond do
-        match?({:crash, _}, kernel_result) ->
-          {:error, Accept.err(:reconsiderable, "script-check-crashed")}
+      chain =
+        if same_tip?,
+          do: cached_chain_context(st, job),
+          else: lazy_chain_context(st)
 
-        # The tip moved again: the chain state is ahead of the updates here.
-        st.tip_hash != job.tip_hash and chain.tip.hash != st.tip_hash ->
+      args = Accept.normalize_args(job.args)
+
+      reply =
+        if (not same_tip? and chain.tip.hash != st.tip_hash) or tip_behind_chain?(st, chain) do
           {:error, Accept.err(:reconsiderable, "tip-changed")}
-
-        true ->
+        else
           # Nothing changed since prepare/4 (same tip, and the very same
           # state term: `===` is a pointer check then): it would decide the
           # same, so its workspace stands. An attempt that fails its scripts
           # then costs one prepare, not two.
           prepared =
-            if st.tip_hash == job.tip_hash and st.state === job.state,
+            if same_tip? and st.state === job.state,
               do: {:ok, job.ws},
               else: Accept.prepare(st.state, job.tx, chain, args)
 
@@ -721,25 +851,26 @@ defmodule Exnode.Mempool do
 
               Accept.complete(st.state, ws, kernel_result, chain, args)
           end
+        end
+
+      case reply do
+        {:ok, res, s} ->
+          notify(st, {:mempool_accepted, job.tx, res, job.origin})
+          reply_job(job, {:ok, res})
+
+          unbroadcast =
+            if job.unbroadcast, do: MapSet.put(st.unbroadcast, job.tx.txid), else: st.unbroadcast
+
+          %{st | state: s, unbroadcast: unbroadcast, tip_hash: chain.tip.hash}
+
+        {:error, e, s} ->
+          reply_job(job, {:error, e})
+          %{st | state: s}
+
+        {:error, e} ->
+          reply_job(job, {:error, e})
+          st
       end
-
-    case reply do
-      {:ok, res, s} ->
-        notify(st, {:mempool_accepted, job.tx, res, job.origin})
-        GenServer.reply(job.from, {:ok, res})
-
-        unbroadcast =
-          if job.unbroadcast, do: MapSet.put(st.unbroadcast, job.tx.txid), else: st.unbroadcast
-
-        %{st | state: s, unbroadcast: unbroadcast}
-
-      {:error, e, s} ->
-        GenServer.reply(job.from, {:error, e})
-        %{st | state: s}
-
-      {:error, e} ->
-        GenServer.reply(job.from, {:error, e})
-        st
     end
   end
 

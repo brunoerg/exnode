@@ -13,10 +13,11 @@
  * key and script in one allocation (~100-130 bytes), and a slot is 16 bytes.
  *
  * One resource holds both tables. The archive's process is the only
- * writer and the only one to look coins up; other processes (prefetch)
- * only test membership, without waiting (see nif_member). A rwlock guards
- * every call. Calls that insert or delete in bulk run on dirty CPU
- * schedulers (a table resize rehashes every entry).
+ * writer; other processes test membership (`nif_member`, prefetch) or read
+ * coins (`nif_try_lookup`, lock-free `Chain.View` reads) without blocking a
+ * normal scheduler on the writer's lock. A rwlock guards every call. Calls
+ * that insert or delete in bulk run on dirty CPU schedulers (a table resize
+ * rehashes every entry).
  *
  * Packed formats (big-endian integers, as Elixir's bit syntax writes them):
  *   outpoints: <<len::8, txid::binary-size(len), vout::32>>...
@@ -74,7 +75,7 @@ typedef struct {
 } overlay_t;
 
 static ErlNifResourceType *overlay_type;
-static ERL_NIF_TERM atom_ok, atom_spent, atom_unknown, atom_true, atom_false;
+static ERL_NIF_TERM atom_ok, atom_spent, atom_unknown, atom_busy, atom_true, atom_false;
 static ERL_NIF_TERM k_output_id, k_value, k_script_pubkey, k_height, k_coinbase;
 
 /* --- SipHash-1-3 (Core crypto/siphash.h SipHasher13 role) ---------------- */
@@ -414,6 +415,27 @@ static int get_op_args(ErlNifEnv *env, const ERL_NIF_TERM argv[], overlay_t **ov
            enif_get_uint(env, argv[2], vout);
 }
 
+static ERL_NIF_TERM lookup_locked(ErlNifEnv *env, overlay_t *ov, const ErlNifBinary *key,
+                                  unsigned int vout) {
+    uint64_t h = hash_op(ov, key->data, key->size, vout);
+    long i = table_find(&ov->coins, h, key->data, key->size, vout);
+    if (i >= 0) {
+        entry_t *e = ov->coins.slots[i].e;
+        ERL_NIF_TERM spk;
+        unsigned char *p = enif_make_new_binary(env, e->spk_len, &spk);
+        if (!p) return enomem(env);
+        memcpy(p, e->data + e->key_len, e->spk_len);
+        ERL_NIF_TERM keys[5] = {k_output_id, k_value, k_script_pubkey, k_height, k_coinbase};
+        ERL_NIF_TERM vals[5] = {enif_make_uint64(env, e->output_id), enif_make_uint64(env, e->value), spk,
+                                enif_make_uint(env, e->height), e->coinbase ? atom_true : atom_false};
+        ERL_NIF_TERM map;
+        enif_make_map_from_arrays(env, keys, vals, 5, &map);
+        return enif_make_tuple2(env, atom_ok, map);
+    }
+    if (table_find(&ov->spent, h, key->data, key->size, vout) >= 0) return atom_spent;
+    return atom_unknown;
+}
+
 /* lookup(ov, txid, vout): {:ok, coin} | :spent | :unknown. */
 static ERL_NIF_TERM nif_lookup(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
@@ -421,30 +443,25 @@ static ERL_NIF_TERM nif_lookup(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     ErlNifBinary key;
     unsigned int vout;
     if (!get_op_args(env, argv, &ov, &key, &vout)) return enif_make_badarg(env);
-    ERL_NIF_TERM res;
     enif_rwlock_rlock(ov->lock);
-    uint64_t h = hash_op(ov, key.data, key.size, vout);
-    long i = table_find(&ov->coins, h, key.data, key.size, vout);
-    if (i >= 0) {
-        entry_t *e = ov->coins.slots[i].e;
-        ERL_NIF_TERM spk;
-        unsigned char *p = enif_make_new_binary(env, e->spk_len, &spk);
-        if (!p) {
-            enif_rwlock_runlock(ov->lock);
-            return enomem(env);
-        }
-        memcpy(p, e->data + e->key_len, e->spk_len);
-        ERL_NIF_TERM keys[5] = {k_output_id, k_value, k_script_pubkey, k_height, k_coinbase};
-        ERL_NIF_TERM vals[5] = {enif_make_uint64(env, e->output_id), enif_make_uint64(env, e->value), spk,
-                                enif_make_uint(env, e->height), e->coinbase ? atom_true : atom_false};
-        ERL_NIF_TERM map;
-        enif_make_map_from_arrays(env, keys, vals, 5, &map);
-        res = enif_make_tuple2(env, atom_ok, map);
-    } else if (table_find(&ov->spent, h, key.data, key.size, vout) >= 0) {
-        res = atom_spent;
-    } else {
-        res = atom_unknown;
-    }
+    ERL_NIF_TERM res = lookup_locked(env, ov, &key, vout);
+    enif_rwlock_runlock(ov->lock);
+    return res;
+}
+
+/* try_lookup(ov, txid, vout): {:ok, coin} | :spent | :unknown | :busy.
+ * Non-blocking counterpart to nif_lookup for non-owner processes running on
+ * normal BEAM schedulers (e.g. lock-free Chain.View reads): returns :busy if
+ * the owner holds the write lock on a dirty CPU scheduler so the caller can
+ * retry/fall back without stalling a normal scheduler. */
+static ERL_NIF_TERM nif_try_lookup(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    overlay_t *ov;
+    ErlNifBinary key;
+    unsigned int vout;
+    if (!get_op_args(env, argv, &ov, &key, &vout)) return enif_make_badarg(env);
+    if (enif_rwlock_tryrlock(ov->lock) != 0) return atom_busy;
+    ERL_NIF_TERM res = lookup_locked(env, ov, &key, vout);
     enif_rwlock_runlock(ov->lock);
     return res;
 }
@@ -546,6 +563,7 @@ static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
     atom_ok = enif_make_atom(env, "ok");
     atom_spent = enif_make_atom(env, "spent");
     atom_unknown = enif_make_atom(env, "unknown");
+    atom_busy = enif_make_atom(env, "busy");
     atom_true = enif_make_atom(env, "true");
     atom_false = enif_make_atom(env, "false");
     k_output_id = enif_make_atom(env, "output_id");
@@ -560,6 +578,7 @@ static ErlNifFunc funcs[] = {
     {"new_nif", 0, nif_new, 0},
     {"apply_nif", 4, nif_apply, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"lookup_nif", 3, nif_lookup, 0},
+    {"try_lookup_nif", 3, nif_try_lookup, 0},
     {"member_nif", 3, nif_member, 0},
     {"gen_of_nif", 3, nif_gen_of, 0},
     {"evict_nif", 3, nif_evict, ERL_NIF_DIRTY_JOB_CPU_BOUND},

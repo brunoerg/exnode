@@ -282,6 +282,33 @@ defmodule Exnode.P2P.TxRelay.Orphanage do
       else: o
   end
 
+  @doc "Pushes orphan `w` back to the front of `peer`'s work queue (e.g. on transient mempool busy)."
+  def requeue_peer_work(%__MODULE__{} = o, w, peer) do
+    cond do
+      not Map.has_key?(o.orphans, w) ->
+        o
+
+      MapSet.member?(o.orphan_work_set, w) ->
+        o
+
+      true ->
+        q = Map.get(o.orphan_work, peer, :queue.new())
+        work = Map.put(o.orphan_work, peer, :queue.in_r(w, q))
+
+        peers =
+          if :queue.member(peer, o.orphan_work_peers),
+            do: o.orphan_work_peers,
+            else: :queue.in(peer, o.orphan_work_peers)
+
+        %{
+          o
+          | orphan_work: work,
+            orphan_work_peers: peers,
+            orphan_work_set: MapSet.put(o.orphan_work_set, w)
+        }
+    end
+  end
+
   # --- internal helpers -------------------------------------------------------
 
   defp trim_count(%__MODULE__{} = o) do

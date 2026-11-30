@@ -14,22 +14,25 @@ defmodule Exnode.Chain.View do
   * slot 1 (`@ibd_done_slot`): `0` while still in IBD, `1` once finished
     (latched lock-free by any reader via `:atomics.put/3`);
   * slot 2 (`@active_gen_slot`): monotonic seqlock counter for lock-free
-    active-chain coin reads (Plan 02).
+    active-chain coin reads.
   """
 
   alias Exnode.Archive
+  alias Exnode.Archive.Overlay
   alias Exnode.Chain.HeaderIndex
   alias Exnode.Node.Runtime
 
   @handle_ns Exnode.Chain.State
   @ibd_done_slot 1
   @active_gen_slot 2
+  @seqlock_retries 6
 
   @doc "Creates the `:protected` `:chain_view` ETS table and publishes it if `name` is given."
   def new(kv, name \\ nil) do
     t = :ets.new(:chain_view, [:set, :protected, read_concurrency: true])
+    batch_txs = :ets.new(:chain_view_batch_txs, [:set, :protected, read_concurrency: true])
     atomics = :atomics.new(2, [])
-    :ets.insert(t, [{:kv, kv}, {:halted, false}, {:atomics, atomics}])
+    :ets.insert(t, [{:kv, kv}, {:halted, false}, {:atomics, atomics}, {:batch_txs, batch_txs}])
     if name, do: Runtime.put_handle({@handle_ns, name}, t)
     t
   end
@@ -39,6 +42,7 @@ defmodule Exnode.Chain.View do
   or `nil` if none is published.
   """
   def view(server) when is_atom(server), do: Runtime.get_handle({@handle_ns, server}, nil)
+  def view(_server), do: nil
 
   @doc "The 2-slot `:atomics` ref backing `ibd_done` (slot 1) and `active_gen` (slot 2)."
   def view_atomics(view), do: :ets.lookup_element(view, :atomics, 2)
@@ -72,6 +76,90 @@ defmodule Exnode.Chain.View do
 
   @doc "Active tip from the view (no call into the chain-state process)."
   def view_tip(view), do: :ets.lookup_element(view, :tip, 2)
+
+  @doc """
+  Lock-free active-chain coin lookup (seqlock): reads the active tip and
+  resolves `outpoints` against the published overlay and committed reader
+  without calling `Chain.State`.
+
+  Returns `{:ok, {tip, %{outpoint => {:ok, coin} | :missing}}}` on a clean
+  seqlock read, or `:retry` if `Chain.State` mutated the active state during
+  the read (or the view has no published overlay yet).
+  """
+  def resolve_active(view, outpoints) do
+    do_resolve_active(view, Enum.uniq(outpoints), @seqlock_retries)
+  end
+
+  defp do_resolve_active(_view, _ops, 0), do: :retry
+
+  defp do_resolve_active(view, ops, retries) do
+    atomics = view_atomics(view)
+    g1 = :atomics.get(atomics, @active_gen_slot)
+
+    with {:gen, 0} <- {:gen, rem(g1, 2)},
+         {:ok, tip, reader, overlay, batch_txs} <- lookup_active_snapshot(view),
+         {:ok, resolved} <- resolve_with_overlay(reader, overlay, batch_txs, ops),
+         ^g1 <- :atomics.get(atomics, @active_gen_slot) do
+      {:ok, {tip, resolved}}
+    else
+      :unavailable ->
+        :retry
+
+      busy when busy in [{:gen, 1}, :busy] ->
+        :erlang.yield()
+        do_resolve_active(view, ops, retries - 1)
+
+      _changed_gen ->
+        do_resolve_active(view, ops, retries - 1)
+    end
+  rescue
+    # View or reader ETS tables (:chain_view / :chain_view_batch_txs /
+    # :archive_chain / :archive_onchain) can vanish mid-read if Chain.State
+    # restarts; fall back cleanly.
+    ArgumentError -> :retry
+  end
+
+  defp lookup_active_snapshot(view) do
+    with [{:tip, tip}] <- :ets.lookup(view, :tip),
+         [{:reader, reader}] <- :ets.lookup(view, :reader),
+         [{:overlay, overlay}] when overlay != nil <- :ets.lookup(view, :overlay),
+         [{:batch_txs, batch_txs}] <- :ets.lookup(view, :batch_txs) do
+      {:ok, tip, reader, overlay, batch_txs}
+    else
+      _ -> :unavailable
+    end
+  end
+
+  defp resolve_with_overlay(_reader, _overlay, _batch_txs, []), do: {:ok, %{}}
+
+  defp resolve_with_overlay(reader, overlay, batch_txs, ops) do
+    case Enum.reduce_while(ops, {:ok, %{}, []}, fn {txid, _} = op, {:ok, known, rest} ->
+           case Overlay.try_lookup(overlay, op) do
+             {:ok, coin} ->
+               {:cont, {:ok, Map.put(known, op, {:ok, coin}), rest}}
+
+             :spent ->
+               {:cont, {:ok, Map.put(known, op, :missing), rest}}
+
+             :unknown ->
+               if :ets.member(batch_txs, txid),
+                 do: {:cont, {:ok, Map.put(known, op, :missing), rest}},
+                 else: {:cont, {:ok, known, [op | rest]}}
+
+             :busy ->
+               {:halt, :busy}
+           end
+         end) do
+      :busy ->
+        :busy
+
+      {:ok, known, []} ->
+        {:ok, known}
+
+      {:ok, known, rest} ->
+        {:ok, Map.merge(known, Archive.committed_answers(reader, rest))}
+    end
+  end
 
   @doc """
   Core `IsInitialBlockDownload`, the one answer for peers and RPC: the
@@ -125,29 +213,64 @@ defmodule Exnode.Chain.View do
 
   @doc false
   def publish(view, %Archive{} = a) do
+    batch_txs = :ets.lookup_element(view, :batch_txs, 2)
+    :ets.delete_all_objects(batch_txs)
+
+    if map_size(a.batch.txindex) > 0 do
+      :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
+    end
+
     :ets.insert(view, [
       {:tip, Archive.tip(a)},
       {:committed, Archive.committed_tip(a).height},
-      {:reader, Archive.reader(a)}
+      {:reader, Archive.reader(a)},
+      {:overlay, Overlay.hint(a.overlay)}
     ])
 
     :ok
   end
 
   @doc false
-  def put_tip(view, tip) do
+  def put_tip(view, tip, new_txids \\ nil) do
+    if is_list(new_txids) and new_txids != [] do
+      batch_txs = :ets.lookup_element(view, :batch_txs, 2)
+      :ets.insert(batch_txs, Enum.map(new_txids, &{&1}))
+    end
+
     :ets.insert(view, {:tip, tip})
     :ok
   end
 
   @doc false
   def put_committed(view, %Archive{} = a) do
+    batch_txs = :ets.lookup_element(view, :batch_txs, 2)
+    :ets.delete_all_objects(batch_txs)
+
     :ets.insert(view, [
       {:committed, Archive.committed_tip(a).height},
-      {:reader, Archive.reader(a)}
+      {:reader, Archive.reader(a)},
+      {:overlay, Overlay.hint(a.overlay)}
     ])
 
     :ok
+  end
+
+  @doc false
+  def with_active_mutation(view, fun) do
+    bump_active_gen(view)
+    res = fun.()
+    bump_active_gen(view)
+    res
+  rescue
+    e ->
+      :ets.insert(view, {:overlay, nil})
+      bump_active_gen(view)
+      reraise e, __STACKTRACE__
+  catch
+    kind, reason ->
+      :ets.insert(view, {:overlay, nil})
+      bump_active_gen(view)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   @doc false
