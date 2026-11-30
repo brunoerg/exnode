@@ -10,12 +10,14 @@ defmodule Exnode.Test.Node do
   port: listen port or nil, clock: the node's Exnode.Clock}`.
 
   `opts` go to `Exnode.Node` with these defaults: `chain: :regtest`, a
-  unique `name`, and `connect: [{"127.0.0.1", 1}]` (manual mode with a
-  dead address: no outbound peers, no DNS or fixed seeds), a 16 MiB
-  chain-state minimum heap (`chain_state_min_heap`; the node's 384 MiB
-  default, times the nodes of concurrent tests, would be gigabytes) and no
-  garbage collection probe (`gc_probe`: tracing and the system monitor are
-  VM-wide). `listen: 0`
+  unique `name`, `connect: [{"127.0.0.1", 1}]` (manual mode with a dead
+  address: no outbound peers, no DNS or fixed seeds), a 16 MiB chain-state
+  minimum heap (`chain_state_min_heap`; the node's 384 MiB default, times
+  the nodes of concurrent tests, would be gigabytes), no garbage collection
+  probe (`gc_probe`: tracing and the system monitor are VM-wide), and
+  `snapshots: false` (so per-block commits do not rotate RocksDB
+  checkpoints on disk; tests exercising snapshots/restore pass
+  `snapshots: true`). `listen: 0`
   binds a free port, returned as `port`. The clock is a new one unless
   given (`:clock`): `Exnode.Clock.advance/2` it, then `Exnode.Node.tick/1`
   the node's name, instead of sleeping. The child id is the name, so
@@ -33,7 +35,8 @@ defmodule Exnode.Test.Node do
           datadir: dir,
           connect: [{"127.0.0.1", 1}],
           chain_state_min_heap: 2_000_000,
-          gc_probe: false
+          gc_probe: false,
+          snapshots: false
         ],
         opts
       )

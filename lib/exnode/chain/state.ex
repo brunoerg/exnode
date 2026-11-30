@@ -97,6 +97,7 @@ defmodule Exnode.Chain.State do
     batch_ms: @batch_ms,
     batch_ms_behind: @batch_ms_behind,
     near_tip_blocks: @near_tip_blocks,
+    snapshots: true,
     snapshot_every_commits: 1,
     commits_since_snapshot: 0,
     prefetch_depth: @prefetch_depth,
@@ -272,6 +273,7 @@ defmodule Exnode.Chain.State do
 
     guard = Keyword.get(opts, :guard, kv.guard)
     chain_dir = Keyword.get(opts, :chain_dir)
+    snapshots? = Keyword.get(opts, :snapshots, true) and chain_dir != nil
     if chain_dir != nil, do: Guard.clear_clean_close!(guard)
 
     strict_clean? =
@@ -292,7 +294,7 @@ defmodule Exnode.Chain.State do
           prune_keep: if(opts[:prune_witness], do: Keyword.get(opts, :prune_keep, 288)),
           segwit_height: p.segwit_height,
           strict_clean: strict_clean?,
-          defer_prune: chain_dir != nil
+          defer_prune: snapshots?
         ]
         |> Enum.reject(&is_nil(elem(&1, 1)))
       )
@@ -306,7 +308,7 @@ defmodule Exnode.Chain.State do
 
     # Ensure a fresh datadir immediately has a valid genesis snapshot on disk
     # so even a crash at height 0 can be restored cleanly.
-    if chain_dir != nil and
+    if snapshots? and
          match?(
            {:error, :no_valid_snapshot},
            Snapshot.latest_valid(Snapshot.snapshots_dir(chain_dir))
@@ -363,6 +365,7 @@ defmodule Exnode.Chain.State do
       batch_ms: Keyword.get(opts, :batch_ms, @batch_ms),
       batch_ms_behind: Keyword.get(opts, :batch_ms_behind, @batch_ms_behind),
       near_tip_blocks: Keyword.get(opts, :near_tip_blocks, @near_tip_blocks),
+      snapshots: snapshots?,
       snapshot_every_commits: max(1, Keyword.get(opts, :snapshot_every_commits, 1)),
       prefetch_depth: Keyword.get(opts, :prefetch_depth, @prefetch_depth),
       catch_up_chunk: Keyword.get(opts, :catch_up_chunk, 128),
@@ -499,7 +502,7 @@ defmodule Exnode.Chain.State do
 
   defp split_store?(%__MODULE__{kv: kv, staging_kv: skv}), do: kv != skv
 
-  defp maybe_snapshot_after_commit(%__MODULE__{chain_dir: nil} = st, a), do: %{st | a: a}
+  defp maybe_snapshot_after_commit(%__MODULE__{snapshots: false} = st, a), do: %{st | a: a}
 
   defp maybe_snapshot_after_commit(st, a) do
     next_since = st.commits_since_snapshot + 1
@@ -515,7 +518,7 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp take_snapshot_and_prune(%__MODULE__{chain_dir: nil} = st, a), do: %{st | a: a}
+  defp take_snapshot_and_prune(%__MODULE__{snapshots: false} = st, a), do: %{st | a: a}
 
   defp take_snapshot_and_prune(%__MODULE__{chain_dir: dir} = st, a) do
     t0 = System.monotonic_time(:microsecond)
@@ -909,7 +912,7 @@ defmodule Exnode.Chain.State do
         # On clean shutdown with snapshots enabled, ensure any deferred IBD
         # snapshot or 1-snapshot-deferred witness pruning is captured before close.
         st =
-          if st.chain_dir != nil and
+          if st.snapshots and
                (st.commits_since_snapshot > 0 or st.a.wpruned > st.a.wpruned_deleted) do
             take_snapshot_and_prune(st, st.a)
           else

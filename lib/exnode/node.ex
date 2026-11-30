@@ -431,6 +431,8 @@ defmodule Exnode.Node do
         []
       end
 
+    snapshots? = Keyword.get(opts, :snapshots, true)
+
     indexes =
       if(want_filters?,
         do: [
@@ -438,6 +440,7 @@ defmodule Exnode.Node do
            name: n.filter_index,
            node_name: name,
            store_dir: filters_store,
+           snapshots: snapshots?,
            chain_state: n.chain_state}
         ],
         else: []
@@ -448,6 +451,7 @@ defmodule Exnode.Node do
              name: n.scripthash_index,
              node_name: name,
              store_dir: scripthash_store,
+             snapshots: snapshots?,
              chain_state: n.chain_state}
           ],
           else: []
@@ -532,6 +536,7 @@ defmodule Exnode.Node do
               Keyword.get(opts, :batch_blocks, elem(ChainState.default_batch_limits(), 0)),
             batch_bytes:
               Keyword.get(opts, :batch_bytes, elem(ChainState.default_batch_limits(), 1)),
+            snapshots: snapshots?,
             snapshot_every_commits: Keyword.get(opts, :snapshot_every_commits, 1),
             prefetch_depth:
               Keyword.get(opts, :prefetch_depth, Exnode.Chain.State.default_prefetch_depth()),

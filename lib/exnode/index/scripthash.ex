@@ -266,6 +266,7 @@ defmodule Exnode.Index.Scripthash do
       end
 
     store_dir = Keyword.get(opts, :store_dir)
+    snapshots? = Keyword.get(opts, :snapshots, true) and store_dir != nil
 
     if store_dir != nil do
       Process.flag(:trap_exit, true)
@@ -279,6 +280,7 @@ defmodule Exnode.Index.Scripthash do
      %{
        kv: kv,
        store_dir: store_dir,
+       snapshots: snapshots?,
        chain_state: Keyword.fetch!(opts, :chain_state),
        waiters: [],
        stats: %{},
@@ -347,11 +349,12 @@ defmodule Exnode.Index.Scripthash do
       try do
         :ok = KV.sync_wal!(st.kv)
 
-        if st.dirty_since_snap or
-             match?(
-               {:error, :no_valid_snapshot},
-               Snapshot.latest_valid(Snapshot.snapshots_dir(dir))
-             ) do
+        if st.snapshots and
+             (st.dirty_since_snap or
+                match?(
+                  {:error, :no_valid_snapshot},
+                  Snapshot.latest_valid(Snapshot.snapshots_dir(dir))
+                )) do
           :ok = Snapshot.take_derived!(st.kv, dir)
         end
 
@@ -371,7 +374,7 @@ defmodule Exnode.Index.Scripthash do
 
   # Sole writer of `derived/scripthash/`: take a quiescent snapshot between
   # batches once caught up or after `@snapshot_interval_ms`.
-  defp maybe_snapshot(%{store_dir: nil} = st, _result), do: st
+  defp maybe_snapshot(%{snapshots: false} = st, _result), do: st
   defp maybe_snapshot(%{dirty_since_snap: false} = st, _result), do: st
 
   defp maybe_snapshot(%{store_dir: dir} = st, result) do

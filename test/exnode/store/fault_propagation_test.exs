@@ -69,7 +69,7 @@ defmodule Exnode.Store.FaultPropagationTest do
     [b1, b2, b3, b4] = blocks(4)
 
     # 1. Start, connect 2 blocks, stop cleanly -> flush.lock removed, reopen succeeds.
-    %{name: name1, n: n1} = TestNode.start(dir)
+    %{name: name1, n: n1} = TestNode.start(dir, snapshots: true)
     assert {:dirty, %{status: :open}} = Guard.inspect_lock(chain_dir)
     for b <- [b1, b2], do: assert({:ok, :connected} = State.submit_block(n1.chain_state, b))
     :ok = stop_supervised(name1)
@@ -123,7 +123,7 @@ defmodule Exnode.Store.FaultPropagationTest do
     assert Guard.inspect_lock(chain_dir) == :clean
 
     # Reopen succeeds with strict_clean: true at exact height 2.
-    %{name: name3, n: n3} = TestNode.start(dir)
+    %{name: name3, n: n3} = TestNode.start(dir, snapshots: true)
     assert State.tip(n3.chain_state).height == 2
 
     State.with_archive(n3.chain_state, fn a ->
@@ -344,7 +344,7 @@ defmodule Exnode.Store.FaultPropagationTest do
     [b1, b2] = blocks(2)
 
     # 1. Start node with block_filter_index, sync 2 blocks, stop cleanly.
-    %{name: name1, n: n1} = TestNode.start(dir, block_filter_index: true)
+    %{name: name1, n: n1} = TestNode.start(dir, block_filter_index: true, snapshots: true)
     for b <- [b1, b2], do: assert({:ok, :connected} = State.submit_block(n1.chain_state, b))
     :ok = Exnode.Index.BlockFilter.sync_to(n1.filter_index, b2.header.hash)
     :ok = stop_supervised(name1)
@@ -396,7 +396,7 @@ defmodule Exnode.Store.FaultPropagationTest do
     assert Guard.inspect_lock(filters_dir) == :clean
 
     # 5. Node reopens cleanly and filter index serves b2.
-    %{name: name2, n: n2} = TestNode.start(dir, block_filter_index: true)
+    %{name: name2, n: n2} = TestNode.start(dir, block_filter_index: true, snapshots: true)
     :ok = Exnode.Index.BlockFilter.sync_to(n2.filter_index, b2.header.hash)
     :ok = stop_supervised(name2)
   end
@@ -411,6 +411,7 @@ defmodule Exnode.Store.FaultPropagationTest do
       TestNode.start(dir,
         batch_blocks: 1,
         commit_at_tip: false,
+        snapshots: true,
         snapshot_every_commits: 3
       )
 
