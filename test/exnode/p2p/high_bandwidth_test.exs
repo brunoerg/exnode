@@ -16,7 +16,9 @@ defmodule Exnode.P2P.HighBandwidthTest do
 
   defp forward(test) do
     receive do
-      m -> send(test, {:to_peer, self(), m}) && forward(test)
+      m ->
+        send(test, {:to_peer, self(), m})
+        forward(test)
     end
   end
 

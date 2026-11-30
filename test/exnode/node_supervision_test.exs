@@ -179,8 +179,12 @@ defmodule Exnode.NodeSupervisionTest do
            mode: :canonical,
            lock_wait_ms: 0
          ) do
-      {:ok, kv} -> Exnode.Store.KV.close(kv) && {:ok, kv}
-      other -> other
+      {:ok, kv} ->
+        Exnode.Store.KV.close(kv)
+        {:ok, kv}
+
+      other ->
+        other
     end
   end
 

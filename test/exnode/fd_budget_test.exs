@@ -57,7 +57,7 @@ defmodule Exnode.FdBudgetTest do
     case FdBudget.soft_limit() do
       :unknown -> :ok
       :infinity -> :ok
-      n -> assert is_integer(n) and n > 0
+      n when is_integer(n) -> assert n > 0
     end
 
     {:ok, kv} = KV.open(dir, max_open_files: 64)

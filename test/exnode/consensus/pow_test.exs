@@ -63,14 +63,18 @@ defmodule Exnode.Consensus.PowTest do
                unquote(expected)
              )
 
-      if unquote(invalid) do
-        refute Pow.permitted_difficulty_transition?(
-                 p,
-                 unquote(height) + 1,
-                 unquote(bits),
-                 unquote(expected) + unquote(invalid)
-               )
-      end
+      unquote(
+        if invalid do
+          quote do
+            refute Pow.permitted_difficulty_transition?(
+                     var!(p),
+                     unquote(height) + 1,
+                     unquote(bits),
+                     unquote(expected + invalid)
+                   )
+          end
+        end
+      )
     end
   end
 
