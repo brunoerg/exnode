@@ -13,7 +13,6 @@ defmodule Exnode.RPC.Server do
     oversize batch is rejected in full before any method executes.
   """
   use Plug.Builder
-  require Logger
 
   alias Exnode.RPC.Methods
 

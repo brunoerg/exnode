@@ -468,7 +468,6 @@ defmodule Exnode.P2P.Peer do
       else: dispatch_now(state, data, msgs)
   end
 
-  defp dispatch_now(state, data, []), do: {:ok, flow_state(state, data), data}
   defp dispatch_now(state, data, [:reject | rest]), do: dispatch(state, data, rest)
 
   defp dispatch_now(state, data, [{:msg, cmd, payload} | rest]) do

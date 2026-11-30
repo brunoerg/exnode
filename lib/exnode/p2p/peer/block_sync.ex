@@ -86,7 +86,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
           else
             in_flight =
               bd != nil and
-                BlockDownload.received(bd, peer, b.header.hash, byte_size(b.raw || <<>>))
+                BlockDownload.received(bd, peer, b.header.hash, byte_size(b.raw))
 
             outcome = submit_decoded_block(cs, b, params, ibd, in_flight, peer)
 
