@@ -92,7 +92,7 @@ defmodule Exnode.Replay.DatasetTest do
 
     # One byte of a tx changed (same length, still linked): only the checksum sees it.
     pos = byte_size(good) - 10
-    <<a::binary-size(pos), b, c::binary>> = good
+    <<a::binary-size(^pos), b, c::binary>> = good
     File.write!(path, <<a::binary, Bitwise.bxor(b, 1), c::binary>>)
     assert {:error, {:block_checksum, _}} = Dataset.validate(dir)
     assert {:ok, _} = Dataset.validate(dir, checksums: false)

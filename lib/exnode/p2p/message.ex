@@ -228,7 +228,7 @@ defmodule Exnode.P2P.Message do
     if len > max, do: throw({:codec_error, :string_too_long})
 
     case rest do
-      <<s::binary-size(len), r::binary>> -> {s, r}
+      <<s::binary-size(^len), r::binary>> -> {s, r}
       _ -> throw({:codec_error, :truncated})
     end
   end
@@ -302,7 +302,7 @@ defmodule Exnode.P2P.Message do
         if len > @max_addrv2_size, do: throw({:codec_error, :addrv2_too_long})
 
         case rest do
-          <<addr::binary-size(len), port::big-16, rest::binary>> ->
+          <<addr::binary-size(^len), port::big-16, rest::binary>> ->
             entry =
               case Map.fetch(@bip155, net_id) do
                 # Known network with the wrong size: Core throws.

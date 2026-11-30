@@ -57,7 +57,7 @@ defmodule Exnode.P2P.Frame do
         :more
 
       true ->
-        <<payload::binary-size(len), rest::binary>> = rest
+        <<payload::binary-size(^len), rest::binary>> = rest
         <<expected::binary-size(4), _::binary>> = Hash.hash256(payload)
         command = cmd |> :binary.split(<<0>>) |> hd()
 

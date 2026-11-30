@@ -64,7 +64,7 @@ defmodule Exnode.Store.PackedSort do
     do: acc |> Enum.reverse() |> Enum.sort() |> IO.iodata_to_binary()
 
   defp sort_keys(bin, ks, acc) do
-    <<k::binary-size(ks), rest::binary>> = bin
+    <<k::binary-size(^ks), rest::binary>> = bin
     sort_keys(rest, ks, [k | acc])
   end
 

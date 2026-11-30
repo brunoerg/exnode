@@ -35,7 +35,7 @@ defmodule Exnode.Script do
 
   def get_op(<<op, rest::binary>>) when op < @op_pushdata1 do
     case rest do
-      <<d::binary-size(op), r::binary>> -> {:ok, op, d, r}
+      <<d::binary-size(^op), r::binary>> -> {:ok, op, d, r}
       _ -> :error
     end
   end
@@ -51,7 +51,7 @@ defmodule Exnode.Script do
 
   defp take_push(op, n, rest) do
     case rest do
-      <<d::binary-size(n), r::binary>> -> {:ok, op, d, r}
+      <<d::binary-size(^n), r::binary>> -> {:ok, op, d, r}
       _ -> :error
     end
   end

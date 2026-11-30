@@ -40,7 +40,7 @@ defmodule Exnode.P2P.FrameBufferTest do
     {chunks, rest} =
       Enum.reduce(sizes, {[], bin}, fn n, {acc, b} ->
         n = min(n, byte_size(b))
-        <<c::binary-size(n), r::binary>> = b
+        <<c::binary-size(^n), r::binary>> = b
         {[c | acc], r}
       end)
 

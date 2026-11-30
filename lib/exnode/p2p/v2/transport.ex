@@ -208,7 +208,7 @@ defmodule Exnode.P2P.V2.Transport do
 
     case :binary.match(buf, term, scope: {0, window}) do
       {pos, ^tl} ->
-        <<garbage::binary-size(pos), _::binary-size(tl), rest::binary>> = buf
+        <<garbage::binary-size(^pos), _::binary-size(^tl), rest::binary>> = buf
         step(%{t | recv_state: :version, aad: garbage, buf: rest}, out, msgs)
 
       :nomatch when window == @max_garbage_len + tl ->
@@ -223,7 +223,7 @@ defmodule Exnode.P2P.V2.Transport do
     ll = Cipher.length_len()
 
     case {t.recv_len, buf} do
-      {nil, <<len3::binary-size(ll), rest::binary>>} ->
+      {nil, <<len3::binary-size(^ll), rest::binary>>} ->
         {c, len} = Cipher.decrypt_length(t.cipher, len3)
 
         if len > @max_contents_len,
@@ -231,7 +231,7 @@ defmodule Exnode.P2P.V2.Transport do
           else: step(%{t | cipher: c, recv_len: len, buf: rest}, out, msgs)
 
       {len, _} when is_integer(len) and byte_size(buf) >= len + 17 ->
-        <<packet::binary-size(len + 17), rest::binary>> = buf
+        <<packet::binary-size(^len + 17), rest::binary>> = buf
 
         case Cipher.decrypt(t.cipher, packet, t.aad) do
           {_c, :error} ->

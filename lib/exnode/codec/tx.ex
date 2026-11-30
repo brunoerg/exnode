@@ -264,7 +264,7 @@ defmodule Exnode.Codec.Tx do
     {len, rest} = CompactSize.decode(bin)
 
     case rest do
-      <<_::binary-size(len), rest2::binary>> -> rest2
+      <<_::binary-size(^len), rest2::binary>> -> rest2
       _ -> throw({:codec_error, :truncated})
     end
   end
