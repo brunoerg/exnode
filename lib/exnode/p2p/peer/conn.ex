@@ -10,7 +10,7 @@ defmodule Exnode.P2P.Peer.Conn do
   """
 
   alias Exnode.Clock
-  alias Exnode.P2P.{Frame, FrameBuffer}
+  alias Exnode.P2P.{Frame, FrameBuffer, NetAddr, Socks5}
   alias Exnode.P2P.Peer.Writer
   alias Exnode.P2P.V2.Transport
 
@@ -24,6 +24,7 @@ defmodule Exnode.P2P.Peer.Conn do
     :magic,
     :inbound,
     :v2,
+    :proxy,
     :socket,
     :writer,
     :send_fun,
@@ -48,6 +49,7 @@ defmodule Exnode.P2P.Peer.Conn do
       magic: Keyword.fetch!(opts, :magic),
       inbound: Keyword.fetch!(opts, :inbound),
       v2: Keyword.get(opts, :v2, false),
+      proxy: Keyword.get(opts, :proxy),
       send_fun: Keyword.get(opts, :send_fun, &:gen_tcp.send/2),
       send_timeout_ms: Keyword.get(opts, :send_timeout_ms, @default_send_timeout_ms),
       max_send_buffer: Keyword.get(opts, :max_send_buffer, @default_max_send_buffer)
@@ -55,28 +57,36 @@ defmodule Exnode.P2P.Peer.Conn do
   end
 
   @doc """
-  Dials `{host, port}` (outbound), stamps `Clock.now(clock)` once connected,
-  and starts the writer and BIP324 session if enabled.
+  Dials `{host, port}` (outbound, directly or via configured SOCKS5 proxy),
+  stamps `Clock.now(clock)` once connected, and starts the writer and BIP324
+  session if enabled. Refuses direct `.onion` dials without a proxy so `.onion`
+  names are never leaked to the OS DNS resolver.
   """
-  def connect(%__MODULE__{} = conn, {host, port}, clock) do
-    # IP literals are parsed to tuples. IPv6 needs the :inet6 option, otherwise
-    # gen_tcp treats the literal as a hostname (nxdomain).
-    {addr, family} =
-      case :inet.parse_address(to_charlist(host)) do
-        {:ok, ip} when tuple_size(ip) == 8 -> {ip, [:inet6]}
-        {:ok, ip} -> {ip, []}
-        {:error, _} -> {to_charlist(host), []}
-      end
-
-    opts = family ++ [:binary, active: :once, packet: :raw, nodelay: true] ++ send_opts(conn)
-
-    case dial(addr, port, opts) do
+  def connect(%__MODULE__{} = conn, target, clock) do
+    case dial_target(conn, target) do
       {:ok, sock} ->
         t = Clock.now(clock)
         {:ok, start_session(%{conn | socket: sock}, t), t}
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp dial_target(%__MODULE__{proxy: %{host: ph, port: pp} = proxy} = conn, {host, port}) do
+    Socks5.connect(ph, pp, host, port,
+      randomize: Map.get(proxy, :randomize, true),
+      sock_opts: send_opts(conn)
+    )
+  end
+
+  defp dial_target(%__MODULE__{proxy: nil} = conn, {host, port}) do
+    if NetAddr.onion_host?(host) do
+      {:error, :no_proxy_for_onion}
+    else
+      {addr, family} = NetAddr.tcp_host(host)
+      opts = family ++ [:binary, active: :once, packet: :raw, nodelay: true] ++ send_opts(conn)
+      dial(addr, port, opts)
     end
   end
 

@@ -65,7 +65,8 @@ defmodule Exnode.P2P.Connman do
     NetAddr,
     OutboundRotation,
     Peer,
-    PeerFile
+    PeerFile,
+    Socks5
   }
 
   @max_full_relay 8
@@ -146,11 +147,14 @@ defmodule Exnode.P2P.Connman do
   def reject_discouraged(server, addrs),
     do: GenServer.call(server, {:reject_discouraged, addrs}, 5_000)
 
-  @doc "Networks we can connect to (Core g_reachable_nets: no proxy, so IPv4 and IPv6)."
+  @doc "Default reachable networks without a Tor/SOCKS5 proxy."
   def reachable_nets, do: @reachable_nets
 
   @doc "Stale-tip and extra-block-relay rotation state (for diagnostics and tests)."
   def stale_tip_state(server), do: GenServer.call(server, :stale_tip_state, 5_000)
+
+  @doc "Reachable networks configured on a running Connman."
+  def reachable_nets(server), do: GenServer.call(server, :reachable_nets, 5_000)
 
   @impl true
   def init(opts) do
@@ -181,6 +185,16 @@ defmodule Exnode.P2P.Connman do
         OutboundRotation.extra_block_relay_interval_s()
       )
 
+    proxies =
+      if Enum.any?([:proxy, :onion, :proxy_randomize], &Keyword.has_key?(opts, &1)) do
+        Socks5.config(opts)
+      else
+        node[:proxies] || Socks5.config()
+      end
+
+    onlynet = Keyword.get(opts, :onlynet, node[:onlynet])
+    reachable = Socks5.reachable_nets(proxies, onlynet)
+
     st = %{
       anchors_path: anchors_path,
       node_name: node_name,
@@ -202,7 +216,10 @@ defmodule Exnode.P2P.Connman do
       last_tip_update: now_wall,
       in_flight_fun: Keyword.get(opts, :in_flight_fun),
       tip_info_fun: Keyword.get(opts, :tip_info_fun),
-      node: node,
+      proxies: proxies,
+      onlynet: onlynet,
+      reachable_nets: reachable,
+      node: Map.merge(node, %{proxies: proxies, reachable_nets: reachable}),
       sup: Keyword.fetch!(opts, :peer_sup),
       manual: Keyword.get(opts, :connect),
       max_full: Keyword.get(opts, :max_outbound_full_relay, @max_full_relay),
@@ -329,6 +346,8 @@ defmodule Exnode.P2P.Connman do
        last_tip_update: st.last_tip_update
      }, st}
   end
+
+  def handle_call(:reachable_nets, _from, st), do: {:reply, st.reachable_nets, st}
 
   @impl true
   def handle_info(:tick, st) do
@@ -692,6 +711,10 @@ defmodule Exnode.P2P.Connman do
     now = mono_s(st)
 
     cond do
+      # Do not leak clearnet DNS queries when neither IPv4 nor IPv6 is reachable (e.g. --onlynet onion).
+      not Enum.any?(st.reachable_nets, &(&1 in [:ipv4, :ipv6])) ->
+        st
+
       p.dns_seeds == [] ->
         st
 
@@ -730,7 +753,7 @@ defmodule Exnode.P2P.Connman do
 
   defp maybe_fixed_seeds(st) do
     p = st.node.params
-    empty = for net <- @reachable_nets, book_size(st, net) == 0, do: net
+    empty = for net <- st.reachable_nets, book_size(st, net) == 0, do: net
 
     cond do
       empty == [] ->
@@ -816,13 +839,16 @@ defmodule Exnode.P2P.Connman do
 
   defp exp_delay(mean_s), do: round(-mean_s * :math.log(1.0 - :rand.uniform()))
 
+  # Core ThreadOpenConnections (net.cpp:2765-2776): enforce distinct netgroups
+  # for IPv4/IPv6 outbound slots, not privacy networks (Tor v3 groups are random).
   defp outbound_groups(st) do
-    st.peers
-    |> Map.values()
-    |> Enum.filter(
-      &(&1.type in [:outbound_full_relay, :block_relay, :manual] and &1.group != nil)
-    )
-    |> MapSet.new(& &1.group)
+    for {_, p} <- st.peers,
+        p.type in [:outbound_full_relay, :block_relay, :manual],
+        p.group != nil,
+        p.target != nil,
+        NetAddr.from_target(p.target).net in [:ipv4, :ipv6],
+        into: MapSet.new(),
+        do: p.group
   end
 
   # Core AlreadyConnectedToAddress: the address (IP and port) or its IP
@@ -837,24 +863,25 @@ defmodule Exnode.P2P.Connman do
   defp already_connected?(connected, key),
     do: MapSet.member?(connected, key) or MapSet.member?(connected, ip_only(key))
 
-  defp ip_only({net, a, _port}) when net in [:ipv4, :ipv6], do: {:ip, net, a}
+  defp ip_only({net, a, _port}) when net in [:ipv4, :ipv6, :torv3], do: {:ip, net, a}
   defp ip_only(key), do: key
 
   # An anchor (a block-relay peer of the last run) is reconnected as block-relay.
   defp connect_anchor(%{anchors: [a | rest]} = st) do
     st = %{st | anchors: rest}
     k = AddrMan.key(a)
+    group_ok? = a.net not in [:ipv4, :ipv6] or AddrMan.group(a) not in outbound_groups(st)
 
-    if NetAddr.valid?(a) and not NetAddr.local?(a) and a.net in [:ipv4, :ipv6] and
+    if NetAddr.valid?(a) and not NetAddr.local?(a) and a.net in st.reachable_nets and
          desirable?(a.services) and not already_connected?(connected_targets(st), k) and
-         AddrMan.group(a) not in outbound_groups(st) do
-      ip_str = NetAddr.ip_string(a)
-      Logger.info("reconnecting anchor #{inspect(ip_str)}:#{a.port}")
+         group_ok? do
+      host_str = NetAddr.ip_string(a)
+      Logger.info("reconnecting anchor #{inspect(host_str)}:#{a.port}")
       AddrMan.attempt(st.node.addrman, k, count_failures?(st))
 
       start_outbound(
         st,
-        {ip_str, a.port},
+        {host_str, a.port},
         :block_relay,
         local_v2?(st.node) and v2_bit?(a.services)
       )
@@ -876,18 +903,40 @@ defmodule Exnode.P2P.Connman do
           if feeler, do: feeler_candidate(st, connected), else: book_select(st)
 
         cond do
-          info == nil -> {:halt, nil}
-          # Outbound IPv4/IPv6 connections (not feelers) to distinct groups.
-          not feeler and AddrMan.group(info) in groups -> {:cont, nil}
-          not NetAddr.valid?(info) or NetAddr.local?(info) -> {:halt, nil}
+          info == nil ->
+            {:halt, nil}
+
+          info.net not in st.reachable_nets ->
+            {:cont, nil}
+
+          # Outbound IPv4/IPv6 connections (not feelers or Tor v3) to distinct groups.
+          not feeler and info.net in [:ipv4, :ipv6] and AddrMan.group(info) in groups ->
+            {:cont, nil}
+
+          not NetAddr.valid?(info) or NetAddr.local?(info) ->
+            {:halt, nil}
+
           # Only very recently tried addresses after 30 picks.
-          now - info.last_try < 600 and tries < 30 -> {:cont, nil}
-          not feeler and not desirable?(info.services) -> {:cont, nil}
-          feeler and not useful_addr_db?(info.services) -> {:cont, nil}
-          tries < 50 and NetAddr.bad_port?(info.port) -> {:cont, nil}
-          disc?(st, Discouraged.key(info)) -> {:cont, nil}
-          already_connected?(connected, info.key) -> {:cont, nil}
-          true -> {:halt, info}
+          now - info.last_try < 600 and tries < 30 ->
+            {:cont, nil}
+
+          not feeler and not desirable?(info.services) ->
+            {:cont, nil}
+
+          feeler and not useful_addr_db?(info.services) ->
+            {:cont, nil}
+
+          tries < 50 and NetAddr.bad_port?(info.port) ->
+            {:cont, nil}
+
+          disc?(st, Discouraged.key(info)) ->
+            {:cont, nil}
+
+          already_connected?(connected, info.key) ->
+            {:cont, nil}
+
+          true ->
+            {:halt, info}
         end
       end)
 
@@ -939,7 +988,10 @@ defmodule Exnode.P2P.Connman do
   defp book_size(st, net),
     do: book(fn -> AddrMan.size(st.node.addrman, net, st.addr_call_timeout_ms) end, nil)
 
-  defp book_select(st, opts \\ []), do: book(fn -> AddrMan.select(st.node.addrman, opts) end, nil)
+  defp book_select(st, opts \\ []) do
+    opts = Keyword.put_new(opts, :networks, st.reachable_nets)
+    book(fn -> AddrMan.select(st.node.addrman, opts) end, nil)
+  end
 
   # Core fCountFailure: only while at least 2 outbound groups are connected.
   defp count_failures?(st), do: MapSet.size(outbound_groups(st)) >= min(st.max_conn - 1, 2)
@@ -1079,10 +1131,18 @@ defmodule Exnode.P2P.Connman do
 
   defp start_outbound(st, target, type, v2) do
     connman_ref = st.connman_name || st.node[:connman] || self()
+    target_net = NetAddr.from_target(target).net
+    proxy = Socks5.proxy_for(st.proxies, target_net)
 
     spec =
       {Peer,
-       %{node: Map.put(st.node, :connman, connman_ref), conn_type: type, connect: target, v2: v2}}
+       %{
+         node: Map.put(st.node, :connman, connman_ref),
+         conn_type: type,
+         connect: target,
+         v2: v2,
+         proxy: proxy
+       }}
 
     case DynamicSupervisor.start_child(st.sup, spec) do
       {:ok, pid} -> track(st, pid, type, target, v2)
@@ -1207,6 +1267,7 @@ defmodule Exnode.P2P.Connman do
 
   defp network({:ipv4, _, _}), do: :ipv4
   defp network({:ipv6, _, _}), do: :ipv6
+  defp network({:torv3, _, _}), do: :onion
   defp network(_), do: :unroutable
 
   # AddrMan-facing key, (IP, port) as AddrMan entries are. Discouragement

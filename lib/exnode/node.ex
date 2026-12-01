@@ -212,6 +212,8 @@ defmodule Exnode.Node do
           params: params,
           services: node.services,
           user_agent: node.user_agent,
+          proxies: node.proxies,
+          reachable_nets: node.reachable_nets,
           prune_witness: Keyword.get(opts, :prune_witness, false),
           clock: node.clock,
           started_at: Exnode.Clock.now(node.clock),
@@ -355,10 +357,16 @@ defmodule Exnode.Node do
     :atomics.put(boot_open, 1, 0)
 
     clock = Keyword.get_lazy(opts, :clock, &Exnode.Clock.new/0)
+    proxies = Exnode.P2P.Socks5.config(opts)
+    onlynet = Keyword.get(opts, :onlynet)
+    reachable_nets = Exnode.P2P.Socks5.reachable_nets(proxies, onlynet)
 
     node = %{
       params: params,
       clock: clock,
+      proxies: proxies,
+      onlynet: onlynet,
+      reachable_nets: reachable_nets,
       headers: n.headers,
       addrman: n.addrman,
       sync: n.sync,
@@ -413,7 +421,11 @@ defmodule Exnode.Node do
           :stale_check_interval_s,
           :extra_peer_check_interval_s,
           :minimum_connect_time_s,
-          :extra_block_relay_interval_s
+          :extra_block_relay_interval_s,
+          :proxy,
+          :onion,
+          :proxy_randomize,
+          :onlynet
         ])
 
     shadow =

@@ -55,22 +55,94 @@ defmodule Exnode.P2P.NetAddr do
   def to_ip(<<a::16, b::16, c::16, d::16, e::16, f::16, g::16, h::16>>),
     do: {a, b, c, d, e, f, g, h}
 
-  @doc "Formats an IPv4 or IPv6 address map as an IP literal string."
+  @doc "Formats an IPv4, IPv6, or Tor v3 address map as a dialable host string."
   def ip_string(%{net: :ipv4, addr: <<a, b, c, d>>}), do: "#{a}.#{b}.#{c}.#{d}"
 
   def ip_string(%{net: :ipv6, addr: <<_::128>>} = x),
     do: x |> to_ip() |> :inet.ntoa() |> to_string()
 
+  def ip_string(%{net: :torv3, addr: <<_::256>> = pubkey}), do: onion_string(pubkey)
+
+  @doc """
+  Core `torv3::Checksum` (`netaddress.cpp`): first 2 bytes of
+  `SHA3-256(".onion checksum" || pubkey || 0x03)`.
+  """
+  def torv3_checksum(<<pubkey::binary-size(32)>>) do
+    <<cksum::binary-size(2), _::binary>> =
+      :crypto.hash(:sha3_256, <<".onion checksum", pubkey::binary, 3>>)
+
+    cksum
+  end
+
+  @doc """
+  Core `OnionToString` (`netaddress.cpp`): encodes a 32-byte Tor v3 ed25519
+  public key as `<base32(pubkey || checksum || 0x03)>.onion` (62 chars).
+  """
+  def onion_string(<<pubkey::binary-size(32)>>) do
+    cksum = torv3_checksum(pubkey)
+    Base.encode32(<<pubkey::binary, cksum::binary, 3>>, case: :lower, padding: false) <> ".onion"
+  end
+
+  @doc """
+  Core `CNetAddr::SetTor` (`netaddress.cpp`): parses a Tor v3 `.onion` host
+  string (case-insensitive, 56 base32 chars + `.onion`), verifying version 3
+  and the SHA3-256 checksum. Returns `{:ok, pubkey_32bytes}` or `:error`.
+  """
+  def parse_onion(host) when is_binary(host) do
+    with <<b32::binary-size(56), ".onion">> <- String.downcase(host),
+         {:ok, <<pubkey::binary-size(32), cksum::binary-size(2), 3>>} <-
+           Base.decode32(b32, case: :lower, padding: false),
+         ^cksum <- torv3_checksum(pubkey) do
+      {:ok, pubkey}
+    else
+      _ -> :error
+    end
+  end
+
+  def parse_onion(_), do: :error
+
+  @doc """
+  Parses a dialable host (IP tuple, string, or charlist) into `{addr, family_opts}`
+  for `:gen_tcp.connect/4`, adding `[:inet6]` for IPv6 literals.
+  """
+  def tcp_host(host) when is_tuple(host) and tuple_size(host) == 8, do: {host, [:inet6]}
+  def tcp_host(host) when is_tuple(host), do: {host, []}
+
+  def tcp_host(host) do
+    host_cl = to_charlist(host)
+
+    case :inet.parse_address(host_cl) do
+      {:ok, ip} when tuple_size(ip) == 8 -> {ip, [:inet6]}
+      {:ok, ip} -> {ip, []}
+      {:error, _} -> {host_cl, []}
+    end
+  end
+
+  @doc "True if `host` is a `.onion` hostname (valid or not)."
+  def onion_host?(host) when is_binary(host),
+    do: String.ends_with?(String.downcase(host), ".onion")
+
+  def onion_host?(host) when is_list(host), do: onion_host?(to_string(host))
+  def onion_host?(_), do: false
+
   @doc """
   Parses a `{host, port}` target (where `host` is a string, charlist, or IP
-  tuple) into `%{net: :ipv4 | :ipv6 | :dns, addr: binary(), port: port}`.
+  tuple) into `%{net: :ipv4 | :ipv6 | :torv3 | :dns, addr: binary(), port: port}`.
   """
   def from_target({host, port}) when is_tuple(host), do: Map.put(from_ip(host), :port, port)
 
   def from_target({host, port}) do
-    case :inet.parse_address(to_charlist(host)) do
-      {:ok, ip} -> Map.put(from_ip(ip), :port, port)
-      {:error, _} -> %{net: :dns, addr: to_string(host), port: port}
+    host_str = to_string(host)
+
+    case :inet.parse_address(to_charlist(host_str)) do
+      {:ok, ip} ->
+        Map.put(from_ip(ip), :port, port)
+
+      {:error, _} ->
+        case parse_onion(host_str) do
+          {:ok, pubkey} -> %{net: :torv3, addr: pubkey, port: port}
+          :error -> %{net: :dns, addr: host_str, port: port}
+        end
     end
   end
 

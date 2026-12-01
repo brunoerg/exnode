@@ -125,6 +125,13 @@ defmodule Exnode.P2P.Peer do
   @impl :gen_statem
   def callback_mode, do: :handle_event_function
 
+  defp resolve_proxy(%{proxy: proxy}, _node), do: proxy
+
+  defp resolve_proxy(%{connect: {_, _} = target}, %{proxies: proxies}),
+    do: Exnode.P2P.Socks5.proxy_for(proxies, Exnode.P2P.NetAddr.from_target(target).net)
+
+  defp resolve_proxy(_args, _node), do: nil
+
   @impl :gen_statem
   def init(args) do
     node = Map.fetch!(args, :node)
@@ -135,7 +142,8 @@ defmodule Exnode.P2P.Peer do
       [
         magic: node.params.magic,
         inbound: inbound,
-        v2: Map.get(args, :v2, false)
+        v2: Map.get(args, :v2, false),
+        proxy: resolve_proxy(args, node)
       ] ++
         if(Map.has_key?(node, :socket_send), do: [send_fun: node.socket_send], else: []) ++
         if(Map.has_key?(node, :send_timeout_ms),
@@ -1203,7 +1211,9 @@ defmodule Exnode.P2P.Peer do
   defp sanitize_addrs(data, addrs) do
     now = now(data)
     full = Message.service(:network) ||| Message.service(:network_limited)
-    reachable = Connman.reachable_nets()
+    # Configured nets (e.g. :torv3 with --onion/--proxy), not the static
+    # no-proxy default, or gossiped onion addresses never reach AddrMan.
+    reachable = (is_map(data.node) && data.node[:reachable_nets]) || Connman.reachable_nets()
 
     addrs
     |> Enum.filter(&((&1.services &&& full) != 0 and &1.net in reachable))

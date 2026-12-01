@@ -6,6 +6,7 @@ defmodule Exnode.RPC.Net do
   import Bitwise
 
   alias Exnode.Mempool.Policy
+  alias Exnode.P2P.{NetAddr, Socks5}
   alias Exnode.RPC.Methods
   import Exnode.RPC.JSON, only: [obj: 1, amount: 1]
 
@@ -81,21 +82,38 @@ defmodule Exnode.RPC.Net do
        {"connections_out", map_size(peers) - inbound},
        {"networks",
         for(
-          n <- ~w(ipv4 ipv6 onion i2p cjdns),
-          do:
-            obj([
-              {"name", n},
-              {"limited", n not in ~w(ipv4 ipv6)},
-              {"reachable", n in ~w(ipv4 ipv6)},
-              {"proxy", ""},
-              {"proxy_randomize_credentials", false}
-            ])
+          {name, net_atom} <- [
+            {"ipv4", :ipv4},
+            {"ipv6", :ipv6},
+            {"onion", :torv3},
+            {"i2p", :i2p},
+            {"cjdns", :cjdns}
+          ],
+          do: network_info_json(name, net_atom, ctx)
         )},
        {"relayfee", amount(Policy.default_min_relay_tx_fee())},
        {"incrementalfee", amount(Policy.default_incremental_relay_fee())},
        {"localaddresses", []},
        {"warnings", []}
      ])}
+  end
+
+  defp network_info_json(name, net_atom, ctx) do
+    reachable_nets = Map.get(ctx, :reachable_nets, [:ipv4, :ipv6])
+    proxies = Map.get(ctx, :proxies)
+
+    proxy =
+      if net_atom in [:ipv4, :ipv6, :torv3], do: Socks5.proxy_for(proxies, net_atom), else: nil
+
+    reachable = net_atom in reachable_nets
+
+    obj([
+      {"name", name},
+      {"limited", not reachable},
+      {"reachable", reachable},
+      {"proxy", Socks5.format_proxy(proxy)},
+      {"proxy_randomize_credentials", proxy != nil and Map.get(proxy, :randomize, true)}
+    ])
   end
 
   defp bucket_json(%{backlog: n, count_tok: c, size_tok: s}),
@@ -147,7 +165,7 @@ defmodule Exnode.RPC.Net do
           [
             {"id", id},
             {"addr", "#{host}:#{port}"},
-            {"network", if(String.contains?("#{host}", ":"), do: "ipv6", else: "ipv4")},
+            {"network", peer_network_name("#{host}")},
             {"services",
              svc |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(16, "0")},
             {"servicesnames", service_names(svc)},
@@ -192,6 +210,14 @@ defmodule Exnode.RPC.Net do
       end)
 
     {:ok, list}
+  end
+
+  defp peer_network_name(host) do
+    cond do
+      NetAddr.onion_host?(host) -> "onion"
+      String.contains?(host, ":") -> "ipv6"
+      true -> "ipv4"
+    end
   end
 
   defp conn_type(:inbound), do: "inbound"
