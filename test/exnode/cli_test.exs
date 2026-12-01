@@ -80,6 +80,41 @@ defmodule Exnode.CLITest do
     assert out2 =~ "not enough file descriptors"
   end
 
+  test "node validates --proxy, --onion, and --onlynet flags", %{tmp_dir: dir} do
+    {out1, code1} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--onlynet">>, <<"onion">>])|
+      )
+
+    assert code1 == 1
+    assert out1 =~ "leaves no reachable networks"
+
+    {out2, code2} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--onion">>, <<"127.0.0.1:99999">>])|
+      )
+
+    assert code2 == 1
+    assert out2 =~ "invalid --onion address"
+
+    {out3, code3} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--onlynet">>, <<"bogus">>])|
+      )
+
+    assert code3 == 1
+    assert out3 =~ "unknown --onlynet"
+
+    # Valid --onion + --onlynet onion passes CLI parsing and reaches FD budget check.
+    {out4, code4} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--onion">>, <<"127.0.0.1:9050">>, <<"--onlynet">>, <<"onion">>, <<"--max-connections">>, <<"999999">>])|
+      )
+
+    assert code4 == 1
+    assert out4 =~ "not enough file descriptors"
+  end
+
   test "restore reports already-clean stores and rejects unknown chains or missing datadirs", %{
     tmp_dir: dir
   } do
