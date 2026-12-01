@@ -92,7 +92,7 @@ defmodule Exnode.MixProject do
       {:plug, "~> 1.16"},
       {:rocksdb, "~> 3.1"},
       {:stream_data, "~> 1.1", only: [:dev, :test]},
-      {:beam_fuzz, path: "../beam_fuzz", only: [:dev, :test]}
+      {:beam_fuzz, github: "brunoerg/beam_fuzz", only: [:dev, :test]}
     ]
   end
 end
