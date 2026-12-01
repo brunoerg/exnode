@@ -316,6 +316,8 @@ defmodule Exnode.P2P.Peer.BlockSync do
         {:ok, data}
 
       true ->
+        new_header? = HeaderIndex.lookup(idx, c.header.hash) == nil
+
         case Headers.process_headers(data.node.headers, [c.header],
                min_pow_checked: true,
                now: Peer.now(data)
@@ -327,18 +329,25 @@ defmodule Exnode.P2P.Peer.BlockSync do
             maybe_punish_for_block(data, result, "invalid header via cmpctblock: #{reason}", true)
 
           {:ok, _} ->
-            compact_block_header_ok(data, c)
+            compact_block_header_ok(data, c, new_header?)
         end
     end
   end
 
-  defp compact_block_header_ok(data, c) do
+  defp compact_block_header_ok(data, c, new_header?) do
     hash = c.header.hash
     idx = Headers.index(data.node.headers)
     e = HeaderIndex.lookup(idx, hash)
     view = ChainState.view(data.node.chain_state)
     tip = ChainState.view_tip(view)
     tip_e = HeaderIndex.lookup(idx, tip.hash)
+
+    # Core ProcessMessage CMPCTBLOCK (net_processing.cpp:4865):
+    # a new header with more work than our tip refreshes last_block_announcement.
+    data =
+      if new_header? and e != nil and tip_e != nil and e.chain_work > tip_e.chain_work,
+        do: Peer.report_stats(data, %{last_block_announcement: Peer.now(data)}),
+        else: data
 
     data =
       Data.update_proto(data, fn proto ->

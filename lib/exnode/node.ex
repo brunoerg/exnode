@@ -409,7 +409,11 @@ defmodule Exnode.Node do
           :connect,
           :max_outbound_full_relay,
           :max_block_relay,
-          :max_connections
+          :max_connections,
+          :stale_check_interval_s,
+          :extra_peer_check_interval_s,
+          :minimum_connect_time_s,
+          :extra_block_relay_interval_s
         ])
 
     shadow =
@@ -524,7 +528,7 @@ defmodule Exnode.Node do
                 :chain_state_min_bin_vheap,
                 ChainState.default_min_bin_vheap_size()
               ),
-            listeners: [n.block_download],
+            listeners: [n.block_download, n.connman],
             gc_probe: Keyword.get(opts, :gc_probe, true),
             name: n.chain_state,
             node_name: name,

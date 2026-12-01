@@ -44,6 +44,7 @@ defmodule Exnode.ArchCheck do
                       "lib/exnode/p2p/eviction.ex",
                       "lib/exnode/p2p/frame.ex",
                       "lib/exnode/p2p/frame_buffer.ex",
+                      "lib/exnode/p2p/outbound_rotation.ex",
                       "lib/exnode/p2p/tx_relay/orphanage.ex",
                       "lib/exnode/p2p/tx_relay/request_tracker.ex",
                       "lib/exnode/p2p/v2/cipher.ex"

@@ -196,17 +196,27 @@ defmodule Exnode.P2P.Peer.HeadersHandler do
         case not already_validated &&
                try_low_work_headers_sync(data, idx, chain_start, headers, count) do
           {:handled, data} -> {:ok, data}
-          _ -> accept_headers(data, headers, count, have_headers_sync)
+          _ -> accept_headers(data, headers, count, have_headers_sync, last_received == nil)
         end
     end
   end
 
-  defp accept_headers(data, headers, count, have_headers_sync) do
+  defp accept_headers(data, headers, count, have_headers_sync, received_new_header?) do
     case Headers.process_headers(data.node.headers, headers,
            min_pow_checked: true,
            now: Peer.now(data)
          ) do
       {:ok, last} ->
+        idx = Headers.index(data.node.headers)
+
+        # Core UpdatePeerStateForReceivedHeaders (net_processing.cpp:3177):
+        # a new header with strictly more work than our active tip refreshes
+        # the peer's last block announcement time (used by EvictExtraOutboundPeers).
+        data =
+          if received_new_header? and last.chain_work > chain_sync_tip(data, idx).chain_work,
+            do: Peer.report_stats(data, %{last_block_announcement: Peer.now(data)}),
+            else: data
+
         data =
           Data.update_proto(data, &%{&1 | best_known: Peer.better(&1.best_known, last)})
           |> maybe_update_best_known_block(last)
@@ -217,7 +227,7 @@ defmodule Exnode.P2P.Peer.HeadersHandler do
             do:
               maybe_send_getheaders(
                 data,
-                HeaderIndex.locator(Headers.index(data.node.headers), last)
+                HeaderIndex.locator(idx, last)
               ),
             else: data
 
@@ -325,15 +335,19 @@ defmodule Exnode.P2P.Peer.HeadersHandler do
   defp maybe_protect(
          %Data{
            conn_type: :outbound_full_relay,
-           proto: %Proto{chain_sync: %{protect: false} = cs, best_known: b} = proto
+           proto: %Proto{chain_sync: %{protect: false} = cs, best_known: b}
          } = data
        )
        when b != nil do
     tip = chain_sync_tip(data, Headers.index(data.node.headers))
 
-    if b.chain_work >= tip.chain_work and SyncState.try_protect(data.node.sync, self()),
-      do: %{data | proto: %{proto | chain_sync: %{cs | protect: true}}},
-      else: data
+    if b.chain_work >= tip.chain_work and SyncState.try_protect(data.node.sync, self()) do
+      data
+      |> Data.update_proto(&%{&1 | chain_sync: %{cs | protect: true}})
+      |> Peer.report_stats(%{chain_sync_protect: true})
+    else
+      data
+    end
   end
 
   defp maybe_protect(data), do: data
