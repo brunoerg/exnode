@@ -232,8 +232,12 @@ defmodule Exnode.Mempool do
       # in use until the accept ends)
       pending_spends: %{},
       pending_txids: MapSet.new(),
-      # accepts waiting for a pending one they depend on, oldest first
+      # accepts & synchronous barriers waiting for a pending job, oldest first,
+      # with O(1)-lookup indexes kept in sync to avoid quadratic scans on drain
       deferred: :queue.new(),
+      deferred_barriers: 0,
+      deferred_txids: MapSet.new(),
+      deferred_spends: MapSet.new(),
       # [{tip_hash, from, timer_ref}] waiting on sync_to/2
       tip_waiters: [],
       # a :refresh_lin message is in the mailbox
@@ -284,59 +288,15 @@ defmodule Exnode.Mempool do
     end
   end
 
-  def handle_call({:test_accept, txs}, _from, st) do
-    chain = chain_context(st, txs)
-
-    reply =
-      cond do
-        tip_behind_chain?(st, chain) ->
-          case txs do
-            [tx] -> [{:error, tx, Accept.err(:reconsiderable, "tip-changed")}]
-            _ -> tip_changed_package_result()
-          end
-
-        match?([_], txs) ->
-          [tx] = txs
-          [single_result(tx, Accept.accept(st.state, tx, chain, test_accept: true))]
-
-        true ->
-          Package.test_accept(st.state, txs, chain)
-      end
-
-    {:reply, reply, st}
+  def handle_call({:test_accept, txs}, from, st) do
+    call_or_barrier(st, from, {:test_accept, txs})
   end
 
-  def handle_call({:submit_package, txs}, {origin, _}, st) do
-    {reply, st} = run_submit_package(st, txs, origin)
-    {:reply, reply, st}
-  end
+  def handle_call({:submit_package, txs}, from, st),
+    do: handle_call({:submit_package, txs, []}, from, st)
 
-  def handle_call({:submit_package, txs, opts}, {origin, _}, st) do
-    chain = chain_context(st, txs)
-
-    if tip_behind_chain?(st, chain) do
-      {:reply, tip_changed_package_result(), st}
-    else
-      {reply, s} =
-        submit_package_rpc(st.state, txs, chain, st.verify, Keyword.get(opts, :max_feerate))
-
-      for {:ok, tx, res} <- Package.accepted(reply, txs),
-          do: notify(st, {:mempool_accepted, tx, res, origin})
-
-      unbroadcast =
-        if Keyword.get(opts, :unbroadcast, false) do
-          Enum.reduce(txs, st.unbroadcast, fn tx, acc ->
-            if Pool.exists?(s.pool, tx.txid), do: MapSet.put(acc, tx.txid), else: acc
-          end)
-        else
-          st.unbroadcast
-        end
-
-      {:reply, reply,
-       %{st | state: s, unbroadcast: unbroadcast, tip_hash: chain.tip.hash}
-       |> prune_unbroadcast()
-       |> refresh_soon()}
-    end
+  def handle_call({:submit_package, txs, opts}, {origin, _} = from, st) do
+    call_or_barrier(st, from, {:submit_package, origin, txs, opts})
   end
 
   def handle_call(:txids, _from, st), do: {:reply, Map.keys(st.state.pool.entries), st}
@@ -558,9 +518,7 @@ defmodule Exnode.Mempool do
       {:noreply, %{st | unbroadcast: Enum.reduce(txids, st.unbroadcast, &MapSet.delete(&2, &1))}}
 
   def handle_cast({:submit_package_async, txs, reply_to, tag}, st) do
-    {reply, st} = run_submit_package(st, txs, reply_to)
-    send(reply_to, {tag, reply})
-    {:noreply, st}
+    {:noreply, cast_or_barrier(st, {:send, reply_to, tag}, {:submit_package, reply_to, txs, []})}
   end
 
   @impl true
@@ -648,27 +606,120 @@ defmodule Exnode.Mempool do
     %{st | tip_waiters: waiting}
   end
 
-  defp run_submit_package(st, txs, origin) do
-    chain = chain_context(st, txs)
+  @max_reverify_attempts 2
 
-    if tip_behind_chain?(st, chain) do
-      {tip_changed_package_result(), st}
-    else
-      {reply, s} = Package.accept(st.state, txs, chain)
+  defp call_or_barrier(st, from, op) do
+    cond do
+      map_size(st.jobs) == 0 and :queue.is_empty(st.deferred) ->
+        {reply, st} = run_barrier(st, op)
+        {:reply, reply, st}
 
-      for {:ok, tx, res} <- Package.accepted(reply, txs),
-          do: notify(st, {:mempool_accepted, tx, res, origin})
+      map_size(st.jobs) + :queue.len(st.deferred) >= @max_pending_verifications ->
+        {:reply, barrier_error(op, Accept.err(:reconsiderable, "mempool busy")), st}
 
-      {reply, %{st | state: s, tip_hash: chain.tip.hash} |> prune_unbroadcast() |> refresh_soon()}
+      true ->
+        {:noreply, enqueue_deferred(st, {:barrier, {:call, from}, op})}
     end
   end
 
-  defp tip_changed_package_result, do: %{state: {:reconsiderable, "tip-changed", ""}, txs: %{}}
+  defp cast_or_barrier(st, reply, op) do
+    cond do
+      map_size(st.jobs) == 0 and :queue.is_empty(st.deferred) ->
+        {res, st} = run_barrier(st, op)
+        reply_job(%{reply: reply}, res)
+        st
+
+      map_size(st.jobs) + :queue.len(st.deferred) >= @max_pending_verifications ->
+        reply_job(%{reply: reply}, barrier_error(op, Accept.err(:reconsiderable, "mempool busy")))
+        st
+
+      true ->
+        enqueue_deferred(st, {:barrier, reply, op})
+    end
+  end
+
+  defp barrier_error({:test_accept, [tx]}, err), do: [{:error, tx, err}]
+
+  defp barrier_error(_op, %{result: r, reason: reason}),
+    do: %{state: {r, reason, ""}, txs: %{}}
+
+  defp run_barrier(st, {:test_accept, txs} = op) do
+    reply =
+      try do
+        chain = chain_context(st, txs, check_tip: true)
+
+        cond do
+          tip_behind_chain?(st, chain) ->
+            barrier_error(op, Accept.err(:reconsiderable, "tip-changed"))
+
+          match?([_], txs) ->
+            [tx] = txs
+
+            [
+              single_result(
+                tx,
+                Accept.accept(st.state, tx, chain, mode: :test_single, verify: st.verify)
+              )
+            ]
+
+          true ->
+            Package.test_accept(st.state, txs, chain, verify: st.verify)
+        end
+      catch
+        :throw, {__MODULE__, :tip_changed} ->
+          barrier_error(op, Accept.err(:reconsiderable, "tip-changed"))
+      end
+
+    {reply, st}
+  end
+
+  defp run_barrier(st, {:submit_package, origin, txs, opts} = op) do
+    result =
+      try do
+        chain = chain_context(st, txs, check_tip: true)
+
+        if tip_behind_chain?(st, chain) do
+          :tip_changed
+        else
+          {:ok, chain,
+           Package.accept(st.state, txs, chain,
+             verify: st.verify,
+             max_feerate: Keyword.get(opts, :max_feerate)
+           )}
+        end
+      catch
+        :throw, {__MODULE__, :tip_changed} ->
+          :tip_changed
+      end
+
+    case result do
+      :tip_changed ->
+        {barrier_error(op, Accept.err(:reconsiderable, "tip-changed")), st}
+
+      {:ok, chain, {reply, s}} ->
+        for {:ok, tx, res} <- Package.accepted(reply, txs),
+            do: notify(st, {:mempool_accepted, tx, res, origin})
+
+        unbroadcast =
+          if Keyword.get(opts, :unbroadcast, false) do
+            Enum.reduce(txs, st.unbroadcast, fn tx, acc ->
+              if Pool.exists?(s.pool, tx.txid), do: MapSet.put(acc, tx.txid), else: acc
+            end)
+          else
+            st.unbroadcast
+          end
+
+        {reply,
+         %{st | state: s, unbroadcast: unbroadcast, tip_hash: chain.tip.hash}
+         |> prune_unbroadcast()
+         |> refresh_soon()}
+    end
+  end
 
   defp reply_job(%{reply: {:call, from}}, value), do: GenServer.reply(from, value)
   defp reply_job(%{reply: {:send, pid, tag}}, value), do: send(pid, {tag, value})
 
-  # --- single-tx accept with background script checks ----------------------------
+  # --- single-tx accept with background script checks & synchronous barriers ---
 
   defp enqueue_accept(st, tx, args, reply, origin) do
     {unbroadcast, args} = Keyword.pop(args, :unbroadcast, false)
@@ -688,53 +739,71 @@ defmodule Exnode.Mempool do
   end
 
   # Core: AcceptToMemoryPool, with the scripts on another thread. A tx that
-  # spends a pending tx's inputs or outputs (or is one) waits for it.
+  # spends a pending tx's inputs or outputs (or is one), or arrives behind a
+  # synchronous barrier, waits for it.
   defp start_accept(st, job) do
     if depends_on_pending?(st, job.tx) do
-      %{st | deferred: :queue.in(job, st.deferred)}
+      enqueue_deferred(st, job)
     else
-      chain = lazy_chain_context(st)
-      args = Accept.normalize_args(job.args)
-
-      if tip_behind_chain?(st, chain) do
-        reply_job(job, {:error, Accept.err(:reconsiderable, "tip-changed")})
-        st
-      else
-        case Accept.prepare(st.state, job.tx, chain, args) do
-          {:error, e} ->
-            reply_job(job, {:error, e})
-            st
-
-          {:ok, ws} ->
-            {raw, spent, flags} = Accept.script_input(ws, chain)
-            verify = st.verify
-
-            task =
-              Task.Supervisor.async_nolink(st.verify_sup, fn -> verify.(raw, spent, flags) end)
-
-            job =
-              Map.merge(job, %{
-                ws: ws,
-                chain: chain,
-                spent: spent,
-                flags: flags,
-                tip_hash: chain.tip.hash,
-                # The state prepare/4 judged against (shared, not copied).
-                state: st.state
-              })
-
-            %{
-              st
-              | tip_hash:
-                  if(map_size(st.state.pool.entries) == 0, do: chain.tip.hash, else: st.tip_hash),
-                jobs: Map.put(st.jobs, task.ref, job),
-                pending_spends:
-                  Enum.reduce(inputs(job.tx), st.pending_spends, &Map.put(&2, &1, task.ref)),
-                pending_txids: MapSet.put(st.pending_txids, job.tx.txid)
-            }
-        end
-      end
+      start_accept_now(st, job)
     end
+  end
+
+  defp start_accept_now(st, job) do
+    args = Accept.normalize_args(job.args)
+
+    prepared =
+      try do
+        chain = lazy_chain_context(st)
+
+        if tip_behind_chain?(st, chain) do
+          throw({__MODULE__, :tip_changed})
+        end
+
+        case Accept.prepare(st.state, job.tx, chain, args) do
+          {:ok, ws} -> {:ok, ws, chain}
+          {:error, e} -> {:error, e}
+        end
+      catch
+        :throw, {__MODULE__, :tip_changed} ->
+          {:error, Accept.err(:reconsiderable, "tip-changed")}
+      end
+
+    case prepared do
+      {:error, e} ->
+        reply_job(job, {:error, e})
+        st
+
+      {:ok, ws, chain} ->
+        spawn_verify_job(st, job, ws, chain, 0)
+    end
+  end
+
+  defp spawn_verify_job(st, job, ws, chain, reverify_count) do
+    {raw, spent, flags} = Accept.script_input(ws, chain)
+    verify = st.verify
+    task = Task.Supervisor.async_nolink(st.verify_sup, fn -> verify.(raw, spent, flags) end)
+
+    job =
+      Map.merge(job, %{
+        ws: ws,
+        chain: chain,
+        spent: spent,
+        flags: flags,
+        tip_hash: chain.tip.hash,
+        # The state prepare/4 judged against (shared, not copied).
+        state: st.state,
+        reverify_count: reverify_count
+      })
+
+    %{
+      st
+      | tip_hash: if(map_size(st.state.pool.entries) == 0, do: chain.tip.hash, else: st.tip_hash),
+        jobs: Map.put(st.jobs, task.ref, job),
+        pending_spends:
+          Enum.reduce(inputs(job.tx), st.pending_spends, &Map.put(&2, &1, task.ref)),
+        pending_txids: MapSet.put(st.pending_txids, job.tx.txid)
+    }
   end
 
   defp initial_tip_hash(chain_state) do
@@ -776,11 +845,60 @@ defmodule Exnode.Mempool do
   defp inputs(tx), do: for(i <- tx.inputs, do: {i.prev_hash, i.prev_index})
 
   defp depends_on_pending?(st, tx) do
-    MapSet.member?(st.pending_txids, tx.txid) or
+    st.deferred_barriers > 0 or
+      MapSet.member?(st.pending_txids, tx.txid) or
+      MapSet.member?(st.deferred_txids, tx.txid) or
       Enum.any?(tx.inputs, fn i ->
-        Map.has_key?(st.pending_spends, {i.prev_hash, i.prev_index}) or
-          MapSet.member?(st.pending_txids, i.prev_hash)
+        op = {i.prev_hash, i.prev_index}
+
+        Map.has_key?(st.pending_spends, op) or
+          MapSet.member?(st.pending_txids, i.prev_hash) or
+          MapSet.member?(st.deferred_spends, op) or
+          MapSet.member?(st.deferred_txids, i.prev_hash)
       end)
+  end
+
+  defp enqueue_deferred(st, {:barrier, _, _} = barrier) do
+    %{st | deferred: :queue.in(barrier, st.deferred), deferred_barriers: st.deferred_barriers + 1}
+  end
+
+  defp enqueue_deferred(st, job) do
+    %{
+      st
+      | deferred: :queue.in(job, st.deferred),
+        deferred_txids: MapSet.put(st.deferred_txids, job.tx.txid),
+        deferred_spends: Enum.reduce(inputs(job.tx), st.deferred_spends, &MapSet.put(&2, &1))
+    }
+  end
+
+  defp drain_deferred(st) do
+    waiting = :queue.to_list(st.deferred)
+
+    st = %{
+      st
+      | deferred: :queue.new(),
+        deferred_barriers: 0,
+        deferred_txids: MapSet.new(),
+        deferred_spends: MapSet.new()
+    }
+
+    drain_deferred_list(waiting, st)
+  end
+
+  defp drain_deferred_list([], st), do: st
+
+  defp drain_deferred_list([{:barrier, reply, op} = barrier | rest], st) do
+    if map_size(st.jobs) == 0 and :queue.is_empty(st.deferred) do
+      {res, st} = run_barrier(st, op)
+      reply_job(%{reply: reply}, res)
+      drain_deferred_list(rest, st)
+    else
+      Enum.reduce([barrier | rest], st, &enqueue_deferred(&2, &1))
+    end
+  end
+
+  defp drain_deferred_list([job | rest], st) do
+    drain_deferred_list(rest, start_accept(st, job))
   end
 
   defp end_job(st, ref, kernel_result) do
@@ -794,10 +912,7 @@ defmodule Exnode.Mempool do
     }
 
     st = finish_accept(st, job, kernel_result)
-
-    # The accepts that waited on it, in arrival order.
-    {waiting, deferred} = {:queue.to_list(st.deferred), :queue.new()}
-    Enum.reduce(waiting, %{st | deferred: deferred}, &start_accept(&2, &1))
+    drain_deferred(st)
   end
 
   # The pool (and maybe the tip) changed while the scripts ran: decide on
@@ -816,45 +931,57 @@ defmodule Exnode.Mempool do
       st
     else
       same_tip? = st.tip_hash == job.tip_hash
-
-      chain =
-        if same_tip?,
-          do: cached_chain_context(st, job),
-          else: lazy_chain_context(st)
-
       args = Accept.normalize_args(job.args)
 
-      reply =
-        if (not same_tip? and chain.tip.hash != st.tip_hash) or tip_behind_chain?(st, chain) do
-          {:error, Accept.err(:reconsiderable, "tip-changed")}
-        else
-          # Nothing changed since prepare/4 (same tip, and the very same
-          # state term: `===` is a pointer check then): it would decide the
-          # same, so its workspace stands. An attempt that fails its scripts
-          # then costs one prepare, not two.
-          prepared =
-            if same_tip? and st.state === job.state,
-              do: {:ok, job.ws},
-              else: Accept.prepare(st.state, job.tx, chain, args)
+      outcome =
+        try do
+          chain =
+            if same_tip?,
+              do: cached_chain_context(st, job),
+              else: lazy_chain_context(st)
 
-          case prepared do
-            {:error, e} ->
-              {:error, e}
+          if (not same_tip? and chain.tip.hash != st.tip_hash) or tip_behind_chain?(st, chain) do
+            {:error, Accept.err(:reconsiderable, "tip-changed")}
+          else
+            # Nothing changed since prepare/4 (same tip, and the very same
+            # state term: `===` is a pointer check then): it would decide the
+            # same, so its workspace stands. An attempt that fails its scripts
+            # then costs one prepare, not two.
+            prepared =
+              if same_tip? and st.state === job.state,
+                do: {:ok, job.ws},
+                else: Accept.prepare(st.state, job.tx, chain, args)
 
-            {:ok, ws} ->
-              {raw, spent, flags} = Accept.script_input(ws, chain)
+            case prepared do
+              {:error, e} ->
+                {:error, e}
 
-              kernel_result =
-                if spent == job.spent and flags == job.flags,
-                  do: kernel_result,
-                  else: st.verify.(raw, spent, flags)
+              {:ok, ws} ->
+                {_raw, spent, flags} = Accept.script_input(ws, chain)
 
-              Accept.complete(st.state, ws, kernel_result, chain, args)
+                if spent == job.spent and flags == job.flags do
+                  {:complete, chain, Accept.complete(st.state, ws, kernel_result, chain, args)}
+                else
+                  attempts = Map.get(job, :reverify_count, 0)
+
+                  if attempts < @max_reverify_attempts do
+                    {:reverify, ws, chain, attempts + 1}
+                  else
+                    {:error, Accept.err(:reconsiderable, "tip-changed")}
+                  end
+                end
+            end
           end
+        catch
+          :throw, {__MODULE__, :tip_changed} ->
+            {:error, Accept.err(:reconsiderable, "tip-changed")}
         end
 
-      case reply do
-        {:ok, res, s} ->
+      case outcome do
+        {:reverify, ws, chain, next_attempts} ->
+          spawn_verify_job(st, job, ws, chain, next_attempts)
+
+        {:complete, chain, {:ok, res, s}} ->
           notify(st, {:mempool_accepted, job.tx, res, job.origin})
           reply_job(job, {:ok, res})
 
@@ -863,7 +990,7 @@ defmodule Exnode.Mempool do
 
           %{st | state: s, unbroadcast: unbroadcast, tip_hash: chain.tip.hash}
 
-        {:error, e, s} ->
+        {:complete, _chain, {:error, e, s}} ->
           reply_job(job, {:error, e})
           %{st | state: s}
 
@@ -875,11 +1002,19 @@ defmodule Exnode.Mempool do
   end
 
   # The tip, with coins read on demand (`PreChecks` asks only once it gets to
-  # them).
+  # them). Throws `{__MODULE__, :tip_changed}` if the active tip moves between
+  # reads so prepare never sees a mixed-tip coin set.
   defp lazy_chain_context(st) do
     {tip, _} = ChainState.mempool_view(st.chain_state, [])
     cs = st.chain_state
-    tip_context(st, tip, fn ops -> elem(ChainState.mempool_view(cs, ops), 1) end)
+    tip_hash = tip.hash
+
+    tip_context(st, tip, fn ops ->
+      case ChainState.mempool_view(cs, ops) do
+        {%{hash: ^tip_hash}, coins} -> coins
+        {_other_tip, _coins} -> throw({__MODULE__, :tip_changed})
+      end
+    end)
   end
 
   # The job's context again (same tip), its chain coins remembered.
@@ -891,12 +1026,23 @@ defmodule Exnode.Mempool do
           do: {op, {:ok, c}}
 
     cs = st.chain_state
+    tip_hash = job.chain.tip.hash
 
     %{
       job.chain
       | coins: fn ops ->
           {hit, miss} = Enum.split_with(ops, &Map.has_key?(known, &1))
-          more = if miss == [], do: %{}, else: elem(ChainState.mempool_view(cs, miss), 1)
+
+          more =
+            if miss == [] do
+              %{}
+            else
+              case ChainState.mempool_view(cs, miss) do
+                {%{hash: ^tip_hash}, coins} -> coins
+                {_other_tip, _coins} -> throw({__MODULE__, :tip_changed})
+              end
+            end
+
           Map.merge(Map.take(known, hit), more)
         end,
         now: st.clock.()
@@ -905,7 +1051,12 @@ defmodule Exnode.Mempool do
 
   defp tip_context(st, tip, coins) do
     idx = Headers.index(st.headers)
-    tip_entry = HeaderIndex.lookup(idx, tip.hash)
+
+    tip_entry =
+      case HeaderIndex.lookup(idx, tip.hash) do
+        nil -> throw({__MODULE__, :tip_changed})
+        e -> e
+      end
 
     %{
       tip: %{
@@ -922,7 +1073,9 @@ defmodule Exnode.Mempool do
 
   # --- chain context -------------------------------------------------------------
 
-  defp chain_context(st, txs) do
+  defp chain_context(st, txs, opts \\ []) do
+    check_tip? = Keyword.get(opts, :check_tip, false)
+
     ops =
       for tx <- txs,
           op <-
@@ -933,10 +1086,24 @@ defmodule Exnode.Mempool do
 
     {tip, prefetched} = ChainState.mempool_view(st.chain_state, ops)
     cs = st.chain_state
+    tip_hash = tip.hash
 
     tip_context(st, tip, fn ops ->
       {known, missing} = Enum.split_with(ops, &Map.has_key?(prefetched, &1))
-      more = if missing == [], do: %{}, else: elem(ChainState.mempool_view(cs, missing), 1)
+
+      more =
+        if missing == [] do
+          %{}
+        else
+          case ChainState.mempool_view(cs, missing) do
+            {%{hash: ^tip_hash}, coins} ->
+              coins
+
+            {_other_tip, coins} ->
+              if check_tip?, do: throw({__MODULE__, :tip_changed}), else: coins
+          end
+        end
+
       Map.merge(Map.take(prefetched, known), more)
     end)
   end
@@ -971,7 +1138,7 @@ defmodule Exnode.Mempool do
 
     s =
       Enum.reduce(txs, st.state, fn tx, s ->
-        case Accept.accept(s, tx, chain, bypass_limits: true) do
+        case Accept.accept(s, tx, chain, mode: :reorg_readd, verify: st.verify) do
           {:ok, _, s} ->
             s
 
@@ -1104,229 +1271,6 @@ defmodule Exnode.Mempool do
       _ ->
         {fee, w, _} = Enum.find(Pool.chunks(pool, txid), fn {_, _, ids} -> txid in ids end)
         {fee, w}
-    end
-  end
-
-  @mempool_height 0x7FFFFFFF
-
-  # Core ProcessNewPackage(test_accept = false, client_maxfeerate): preserves
-  # per-subpackage effective feerate/includes and enforces client_maxfeerate.
-  defp submit_package_rpc(state, txs, chain, verify, max_feerate) do
-    cond do
-      (r = Package.well_formed(txs)) != :ok ->
-        {%{state: {:policy, elem(r, 1), nil}, txs: %{}}, state}
-
-      length(txs) > 1 and not Package.child_with_parents?(txs) ->
-        {%{state: {:policy, "package-not-child-with-parents", nil}, txs: %{}}, state}
-
-      true ->
-        {final, nonfinal, quit_early, to_eval, state} =
-          Enum.reduce(txs, {%{}, %{}, false, [], state}, fn tx,
-                                                            {final, nonfinal, quit, eval, state} ->
-            cond do
-              Pool.exists_wtxid?(state.pool, tx.wtxid) ->
-                e = Pool.get(state.pool, tx.txid)
-
-                {Map.put(final, tx.wtxid, {:mempool, %{vsize: e.vsize, fee: e.fee}}), nonfinal,
-                 quit, eval, state}
-
-              Pool.exists?(state.pool, tx.txid) ->
-                e = Pool.get(state.pool, tx.txid)
-
-                {Map.put(final, tx.wtxid, {:different_witness, e.wtxid}), nonfinal, quit, eval,
-                 state}
-
-              true ->
-                case accept_single_in_package(state, tx, chain, verify, max_feerate) do
-                  {:ok, res, state} ->
-                    res =
-                      Map.merge(res, %{
-                        effective_feerate: div(res.fee * 1000, res.vsize),
-                        effective_includes: [tx.wtxid]
-                      })
-
-                    {Map.put(final, tx.wtxid, {:valid, res}), nonfinal, quit, eval, state}
-
-                  {:error, e, state} ->
-                    retry = length(txs) > 1 and e.result in [:reconsiderable, :missing_inputs]
-                    nonfinal = Map.put(nonfinal, tx.wtxid, {:invalid, e})
-
-                    if retry,
-                      do: {final, nonfinal, quit, eval ++ [tx], state},
-                      else: {final, nonfinal, true, eval, state}
-                end
-            end
-          end)
-
-        {multi_res, state} =
-          cond do
-            quit_early ->
-              {%{state: {:tx, "transaction failed", nil}, txs: %{}},
-               Accept.limit_size(state, chain.now)}
-
-            to_eval == [] ->
-              {%{state: :ok, txs: %{}}, Accept.limit_size(state, chain.now)}
-
-            length(to_eval) == 1 ->
-              [only] = to_eval
-
-              case accept_single_in_package(state, only, chain, verify, max_feerate) do
-                {:ok, res, state} ->
-                  res =
-                    Map.merge(res, %{
-                      effective_feerate: div(res.fee * 1000, res.vsize),
-                      effective_includes: [only.wtxid]
-                    })
-
-                  {%{state: :ok, txs: %{only.wtxid => {:valid, res}}},
-                   Accept.limit_size(state, chain.now)}
-
-                {:error, e, state} ->
-                  {%{
-                     state: {:tx, "transaction failed", nil},
-                     txs: %{only.wtxid => {:invalid, e}}
-                   }, Accept.limit_size(state, chain.now)}
-              end
-
-            true ->
-              case precheck_package_max_feerate(state, to_eval, chain, max_feerate) do
-                {:failed, tx, e} ->
-                  {%{state: {:tx, "transaction failed", nil}, txs: %{tx.wtxid => {:invalid, e}}},
-                   Accept.limit_size(state, chain.now)}
-
-                :ok ->
-                  {pkg_res, state} = Package.accept(state, to_eval, chain)
-                  {enrich_multi_effective(pkg_res, to_eval), state}
-              end
-          end
-
-        full = Accept.err(:mempool_policy, "mempool full")
-
-        {pkg_state, results} =
-          Enum.reduce(txs, {multi_res.state, %{}}, fn tx, {ps, acc} ->
-            cond do
-              Map.has_key?(multi_res.txs, tx.wtxid) ->
-                case multi_res.txs[tx.wtxid] do
-                  {:valid, _} = r ->
-                    if Pool.exists_wtxid?(state.pool, tx.wtxid),
-                      do: {ps, Map.put(acc, tx.wtxid, r)},
-                      else:
-                        {{:tx, "transaction failed", nil},
-                         Map.put(acc, tx.wtxid, {:invalid, full})}
-
-                  r ->
-                    {ps, Map.put(acc, tx.wtxid, r)}
-                end
-
-              Map.has_key?(final, tx.wtxid) ->
-                if Pool.exists?(state.pool, tx.txid),
-                  do: {ps, Map.put(acc, tx.wtxid, final[tx.wtxid])},
-                  else:
-                    {{:tx, "transaction failed", nil}, Map.put(acc, tx.wtxid, {:invalid, full})}
-
-              Map.has_key?(nonfinal, tx.wtxid) ->
-                {ps, Map.put(acc, tx.wtxid, nonfinal[tx.wtxid])}
-
-              true ->
-                {ps, acc}
-            end
-          end)
-
-        {%{state: pkg_state, txs: results}, state}
-    end
-  end
-
-  defp accept_single_in_package(state, tx, chain, verify, max_feerate) do
-    args =
-      Accept.normalize_args(
-        test_accept: false,
-        package_submission: true,
-        allow_replacement: true,
-        allow_sibling_eviction: true
-      )
-
-    case Accept.prepare(state, tx, chain, args) do
-      {:error, e} ->
-        {:error, e, state}
-
-      {:ok, ws} ->
-        if max_feerate != nil and max_feerate > 0 and ws.fee * 1000 > max_feerate * ws.vsize do
-          {:error, Accept.err(:mempool_policy, "max feerate exceeded", ""), state}
-        else
-          {raw, spent, flags} = Accept.script_input(ws, chain)
-          Accept.complete(state, ws, verify.(raw, spent, flags), chain, args)
-        end
-    end
-  end
-
-  defp precheck_package_max_feerate(_state, _txs, _chain, max_feerate)
-       when max_feerate in [nil, 0],
-       do: :ok
-
-  defp precheck_package_max_feerate(state, txs, chain, max_feerate) do
-    args =
-      Accept.normalize_args(
-        package_submission: true,
-        package_feerates: true,
-        allow_sibling_eviction: false
-      )
-
-    res =
-      Enum.reduce_while(txs, %{}, fn tx, coins ->
-        case Accept.pre_checks(state, tx, chain, %{args | package_coins: coins}) do
-          {:error, e} ->
-            {:halt, {:failed, tx, e}}
-
-          {:ok, ws} ->
-            if ws.fee * 1000 > max_feerate * ws.vsize do
-              {:halt, {:failed, tx, Accept.err(:mempool_policy, "max feerate exceeded", "")}}
-            else
-              new =
-                for {o, v} <- Enum.with_index(tx.outputs),
-                    into: %{},
-                    do:
-                      {{tx.txid, v},
-                       %{
-                         value: o.value,
-                         script_pubkey: o.script_pubkey,
-                         height: @mempool_height,
-                         coinbase: false
-                       }}
-
-              {:cont, Map.merge(coins, new)}
-            end
-        end
-      end)
-
-    case res do
-      {:failed, _, _} = err -> err
-      _ -> :ok
-    end
-  end
-
-  defp enrich_multi_effective(%{txs: txs_map} = pkg_res, to_eval) do
-    valid_entries =
-      for tx <- to_eval, match?({:valid, _}, txs_map[tx.wtxid]), do: elem(txs_map[tx.wtxid], 1)
-
-    if valid_entries == [] do
-      pkg_res
-    else
-      includes = Enum.map(to_eval, & &1.wtxid)
-      total_fee = Enum.reduce(valid_entries, 0, &(&2 + &1.fee))
-      total_vsize = Enum.reduce(valid_entries, 0, &(&2 + &1.vsize))
-      eff_rate = div(total_fee * 1000, total_vsize)
-
-      enriched =
-        Map.new(txs_map, fn
-          {wtxid, {:valid, r}} ->
-            {wtxid,
-             {:valid, Map.merge(r, %{effective_feerate: eff_rate, effective_includes: includes})}}
-
-          other ->
-            other
-        end)
-
-      %{pkg_res | txs: enriched}
     end
   end
 end

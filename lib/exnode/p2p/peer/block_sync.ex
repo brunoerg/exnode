@@ -8,7 +8,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
   import Bitwise
   require Logger
 
-  alias Exnode.Chain.{HeaderIndex, Headers}
+  alias Exnode.Chain.{HeaderIndex, Headers, Outcome}
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Codec.Block
   alias Exnode.Consensus.Pow
@@ -20,6 +20,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
 
   @max_partials 16
   @max_cmpct_seen 16
+  @max_rebuilt_deferred 256
   @partial_timeout_s 60
 
   @doc "Core `SendMessages` block download request pass."
@@ -193,7 +194,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
           Data.update_proto(data, fn proto ->
             %{
               proto
-              | rebuilt_deferred: Enum.take([hash | proto.rebuilt_deferred], @max_partials)
+              | rebuilt_deferred: record_rebuilt_deferred(data, hash)
             }
           end),
         else: data
@@ -286,21 +287,9 @@ defmodule Exnode.P2P.Peer.BlockSync do
 
   @doc "Core `MaybePunishNodeForBlock`."
   def maybe_punish_for_block(data, result, msg, via_compact \\ false) do
-    case result do
-      r when r in [:crash, :quarantined] ->
-        {:ok, data}
-
-      r when r in [:consensus, :mutated] ->
-        if via_compact, do: {:ok, data}, else: Peer.misbehaving(data, msg)
-
-      r when r in [:invalid_header, :invalid_prev, :missing_prev] ->
-        Peer.misbehaving(data, msg)
-
-      :cached_invalid ->
-        if data.inbound or via_compact, do: {:ok, data}, else: Peer.misbehaving(data, msg)
-
-      _ ->
-        {:ok, data}
+    case Outcome.peer_action(result, data.inbound, via_compact) do
+      :misbehaving -> Peer.misbehaving(data, msg)
+      :ignore -> {:ok, data}
     end
   end
 
@@ -436,23 +425,25 @@ defmodule Exnode.P2P.Peer.BlockSync do
             finish_rebuild(data, c.header.hash, partial, [])
 
           gaps ->
-            mark_in_flight(data, c.header.hash)
+            if mark_in_flight(data, c.header.hash) do
+              data =
+                data
+                |> Peer.push({:getblocktxn, CompactBlock.encode_getblocktxn(c.header.hash, gaps)})
+                |> Data.update_proto(fn p ->
+                  %{
+                    p
+                    | partials:
+                        Map.put(p.partials, c.header.hash, %{
+                          partial: partial,
+                          started: Peer.now(data)
+                        })
+                  }
+                end)
 
-            data =
-              data
-              |> Peer.push({:getblocktxn, CompactBlock.encode_getblocktxn(c.header.hash, gaps)})
-              |> Data.update_proto(fn p ->
-                %{
-                  p
-                  | partials:
-                      Map.put(p.partials, c.header.hash, %{
-                        partial: partial,
-                        started: Peer.now(data)
-                      })
-                }
-              end)
-
-            {:ok, data}
+              {:ok, data}
+            else
+              {:ok, data}
+            end
         end
     end
   end
@@ -487,4 +478,45 @@ defmodule Exnode.P2P.Peer.BlockSync do
   defp mark_in_flight(data, hash) do
     if bd = data.node[:block_download], do: BlockDownload.mark(bd, self(), hash), else: true
   end
+
+  defp record_rebuilt_deferred(%Data{proto: %Proto{rebuilt_deferred: existing}} = data, hash) do
+    list =
+      if hash in existing,
+        do: existing,
+        else: [hash | existing]
+
+    if length(list) > @max_rebuilt_deferred do
+      list = prune_rebuilt_deferred(data, list)
+      Enum.take(list, @max_rebuilt_deferred)
+    else
+      list
+    end
+  end
+
+  defp prune_rebuilt_deferred(%Data{node: %{chain_state: cs}}, list)
+       when is_atom(cs) and cs != nil do
+    case ChainState.view(cs) do
+      nil ->
+        list
+
+      view ->
+        # Only prune blocks that have already been archived (and are no longer
+        # held for deferred validation): a failed block that was unheld while
+        # its {:block_checked, h, {:error, _}} is still in our mailbox is NOT
+        # archived, so it stays tracked in rebuilt_deferred.
+        try do
+          reader = ChainState.view_reader(view)
+
+          Enum.reject(list, fn h ->
+            not :ets.member(view, {:held, h}) and Exnode.Archive.have_block_data?(reader, h)
+          end)
+        rescue
+          ArgumentError -> list
+        catch
+          :exit, _ -> list
+        end
+    end
+  end
+
+  defp prune_rebuilt_deferred(_st, list), do: list
 end

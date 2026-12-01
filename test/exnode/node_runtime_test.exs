@@ -330,4 +330,36 @@ defmodule Exnode.NodeRuntimeTest do
     pid = GenServer.whereis(n.scripthash_index)
     assert Scripthash.history(pid, sh) == expected
   end
+
+  test "transient non-kill exit of Node.Runtime keeps Guard info_tab usable across restart", %{
+    tmp_dir: dir
+  } do
+    %{n: n, name: name} = TestNode.start(dir)
+    rt_before = GenServer.whereis(n.runtime)
+    cs_before = GenServer.whereis(n.chain_state)
+    ref = Process.monitor(rt_before)
+
+    # Trigger terminate/2 with a non-shutdown reason so Runtime restarts under
+    # the live Exnode.Node supervisor reusing the same Guard structs.
+    ExUnit.CaptureLog.capture_log(fn ->
+      try do
+        GenServer.stop(rt_before, :simulated_runtime_crash, 5_000)
+      catch
+        :exit, _ -> :ok
+      end
+
+      assert_receive {:DOWN, ^ref, :process, ^rt_before, :simulated_runtime_crash}, 5_000
+
+      wait_until(fn ->
+        rt = GenServer.whereis(n.runtime)
+        cs = GenServer.whereis(n.chain_state)
+        is_pid(rt) and rt != rt_before and is_pid(cs) and cs != cs_before
+      end)
+    end)
+
+    # Restarted Runtime reattached Guard without ArgumentError; clean stop succeeds.
+    assert State.tip(n.chain_state).height == 0
+    :ok = stop_supervised(name)
+    assert Exnode.Store.Guard.inspect_lock(Path.join(dir, "regtest")) == :clean
+  end
 end

@@ -181,12 +181,25 @@ defmodule Exnode.Chain.Prefetch do
   @doc "Workers started and not yet taken (running or ready)."
   def in_flight(%__MODULE__{tasks: t}), do: :queue.len(t)
 
-  @doc "Kills the workers still running (unlinked first: the owner sees no exit)."
-  def stop(%__MODULE__{workers: workers}) do
-    for {_tag, {pid, mref}} <- workers do
+  @doc "Kills the workers still running (unlinked first: the owner sees no exit). Pass `wait?: true` on shutdown."
+  def stop(%__MODULE__{workers: workers}, opts \\ []) do
+    wait? = Keyword.get(opts, :wait?, false)
+
+    for {_tag, {pid, _mref}} <- workers do
       Process.unlink(pid)
       Process.exit(pid, :kill)
-      Process.demonitor(mref, [:flush])
+    end
+
+    if wait? do
+      for {_tag, {_pid, mref}} <- workers do
+        receive do
+          {:DOWN, ^mref, :process, _, _} -> :ok
+        after
+          5_000 -> Process.demonitor(mref, [:flush])
+        end
+      end
+    else
+      for {_tag, {_pid, mref}} <- workers, do: Process.demonitor(mref, [:flush])
     end
 
     :ok

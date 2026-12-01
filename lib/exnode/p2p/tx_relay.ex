@@ -846,20 +846,14 @@ defmodule Exnode.P2P.TxRelay do
         st
 
       {:decisive, st} ->
-        advance_orphan_work(st)
+        st =
+          if recheck? and match?({:error, %{result: :missing_inputs}}, result),
+            do: requeue_orphan(st, w, peer),
+            else: st
 
-      {:continue, st} ->
-        st = if recheck?, do: requeue_orphan(st, w, peer), else: st
-
-        case process_peer_orphan_work(st, peer) do
-          {:busy, st} ->
-            update_orphanage(st, &Orphanage.requeue_work_peer(&1, peer))
-
-          {:ok, st} ->
-            st
-            |> update_orphanage(&Orphanage.requeue_work_peer(&1, peer))
-            |> advance_orphan_work()
-        end
+        st
+        |> update_orphanage(&Orphanage.requeue_work_peer(&1, peer))
+        |> advance_orphan_work()
     end
   end
 
@@ -870,8 +864,9 @@ defmodule Exnode.P2P.TxRelay do
 
       {:error, %{result: :missing_inputs}} ->
         # Orphan stayed in the orphanage if still valid (or was erased by a
-        # concurrent block conflict / peer disconnect while in flight).
-        {:continue, st}
+        # concurrent block conflict / peer disconnect while in flight). Yield
+        # after one Mempool.accept call so a peer's long queue cannot starve TxRelay.
+        {:decisive, st}
 
       {:error, e} when e.result == :reconsiderable and e.reason in @transient ->
         {:busy, requeue_orphan(st, w, peer)}
@@ -1188,7 +1183,16 @@ defmodule Exnode.P2P.TxRelay do
           inbound = Map.get(p, :inbound, false)
           txids = if inbound, do: for_in, else: for_out
           txids = Enum.reject(txids, &(st.inv_source[&1] == pid))
-          p = if p.relay_txs, do: %{p | to_send: Enum.reverse(txids) ++ p.to_send}, else: p
+
+          p =
+            if p.relay_txs do
+              # Keep to_send bounded if a peer stays send-paused for an extended window.
+              to_send = Enum.take(Enum.reverse(txids) ++ p.to_send, @max_inv_sz)
+              %{p | to_send: to_send}
+            else
+              p
+            end
+
           {Map.put(acc, pid, p), any_in or inbound, any_out or not inbound}
         end)
 
@@ -1208,21 +1212,31 @@ defmodule Exnode.P2P.TxRelay do
   defp inv_delay(_), do: exp_delay(@outbound_interval_ms)
   defp exp_delay(mean), do: round(-mean * :math.log(1.0 - :rand.uniform()))
 
+  defp peer_paused?(%{paused_flag: ref}) when ref != nil, do: :atomics.get(ref, 1) == 1
+  defp peer_paused?(_p), do: false
+
   defp trickle(st, now) do
     seq =
-      if Enum.any?(st.peers, fn {_, p} -> p.next_inv_at <= now and p.to_send != [] end),
-        do: Mempool.sequence(st.mempool)
+      if Enum.any?(st.peers, fn {_, p} ->
+           p.next_inv_at <= now and p.to_send != [] and not peer_paused?(p)
+         end),
+         do: Mempool.sequence(st.mempool)
 
     peers =
       Map.new(st.peers, fn {pid, p} ->
-        if p.next_inv_at <= now and p.to_send != [] do
-          {items, known} = inventory(st, p)
-          items |> Enum.chunk_every(@max_inv_sz) |> Enum.each(&send(pid, {:send, {:inv, &1}}))
+        cond do
+          p.next_inv_at <= now and p.to_send != [] and not peer_paused?(p) ->
+            {items, known} = inventory(st, p)
+            items |> Enum.chunk_every(@max_inv_sz) |> Enum.each(&send(pid, {:send, {:inv, &1}}))
 
-          {pid,
-           %{p | to_send: [], known: known, next_inv_at: now + inv_delay(p), last_inv_seq: seq}}
-        else
-          {pid, if(p.next_inv_at <= now, do: %{p | next_inv_at: now + inv_delay(p)}, else: p)}
+            {pid,
+             %{p | to_send: [], known: known, next_inv_at: now + inv_delay(p), last_inv_seq: seq}}
+
+          p.next_inv_at <= now ->
+            {pid, %{p | next_inv_at: now + inv_delay(p)}}
+
+          true ->
+            {pid, p}
         end
       end)
 

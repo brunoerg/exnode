@@ -215,11 +215,17 @@ defmodule Exnode.Node.Runtime do
       Guard.set_on_fault(g, fn info -> send(owner, {:storage_fault, g.name, info}) end)
     end
 
+    first_boot? =
+      case Keyword.get(opts, :boot_open) do
+        nil -> true
+        ref -> :atomics.compare_exchange(ref, 1, 0, 1) == :ok
+      end
+
     store_entries =
       case Keyword.fetch(opts, :stores) do
         {:ok, specs} ->
           for k <- cleanup_keys, do: delete_handle(k)
-          open_stores!(specs, guards)
+          open_stores!(specs, guards, first_boot?)
 
         :error ->
           case Keyword.fetch(opts, :kv) do
@@ -261,6 +267,7 @@ defmodule Exnode.Node.Runtime do
        kv: Map.fetch!(store_map, :kv),
        kvs: kvs,
        guards: guards,
+       canonical_guard: Map.fetch!(store_map, :kv).guard,
        node_name: node_name,
        node_pid: Keyword.get(opts, :node_pid),
        staging_kv: Map.get(store_map, :staging_kv),
@@ -300,17 +307,23 @@ defmodule Exnode.Node.Runtime do
   def terminate(reason, st) do
     for k <- st.cleanup_keys, do: delete_handle(k)
 
-    if st.node_name do
+    # Clear the stopping flag only on an orderly node stop, never on an
+    # in-process Runtime crash/restart (Node.RuntimeTest verifies stopping?
+    # survives a Runtime restart).
+    permanent_stop? =
+      reason in [:normal, :shutdown] or match?({:shutdown, _}, reason) or
+        (st.node_name != nil and stopping?(st.node_name))
+
+    if st.node_name != nil and permanent_stop? do
       delete_handle({:stopping, st.node_name})
     end
 
-    clean_stop? = reason in [:normal, :shutdown] and not st.fault_triggered
+    orderly_stop? = reason in [:normal, :shutdown, {:shutdown, :storage_fault}]
 
-    # Make `staging/` durable (fsync WAL + dir) BEFORE closing and removing
-    # `flush.lock`, so a power loss after a clean shutdown never leaves an
-    # unsynced staging WAL behind a missing lock.
+    # Make `staging/` durable (fsync WAL + dir) BEFORE closing and removing the
+    # canonical `flush.lock`, provided canonical itself is healthy.
     staging_synced? =
-      if clean_stop? and st.staging_kv != nil do
+      if orderly_stop? and st.staging_kv != nil and not Guard.faulted?(st.canonical_guard) do
         try do
           :ok = KV.sync_wal!(st.staging_kv)
           true
@@ -323,26 +336,40 @@ defmodule Exnode.Node.Runtime do
             false
         end
       else
-        true
+        not Guard.faulted?(st.canonical_guard)
       end
 
-    close_ok? =
-      Enum.reduce(st.kvs, true, fn kv, ok ->
-        ok and KV.close(kv) == :ok
+    # Always close EVERY KV handle (never short-circuit on an earlier error)
+    # and track close success per guard so one failing derived store does not
+    # collaterally dirty an unrelated healthy store.
+    close_ok_by_guard =
+      Enum.reduce(st.kvs, %{}, fn kv, acc ->
+        ok? = KV.close(kv) == :ok
+        Map.update(acc, kv.guard, ok?, &(&1 and ok?))
       end)
 
     for g <- st.guards, g != nil do
-      if clean_stop? and staging_synced? and close_ok? do
-        _ = Guard.release_clean!(g)
-      else
-        Guard.abandon(g)
+      guard_close_ok? = Map.get(close_ok_by_guard, g, true)
+      staging_ok? = g != st.canonical_guard or staging_synced?
+
+      cond do
+        orderly_stop? and not Guard.faulted?(g) and staging_ok? and guard_close_ok? ->
+          _ = Guard.release_clean!(g)
+
+        permanent_stop? ->
+          Guard.abandon(g)
+
+        true ->
+          # Transient Runtime restart under a live Exnode.Node supervisor: keep
+          # the guard's info_tab intact so the restarted Runtime can reattach.
+          Guard.detach_on_fault(g)
       end
     end
 
     :ok
   end
 
-  defp open_stores!(specs, guards) do
+  defp open_stores!(specs, guards, first_boot?) do
     specs
     |> Enum.reduce([], fn {key, path, kv_opts}, opened ->
       case KV.open(path, kv_opts) do
@@ -353,11 +380,17 @@ defmodule Exnode.Node.Runtime do
           for {_, kv} <- opened, do: KV.close(kv)
           failed_guard = Keyword.get(kv_opts, :guard)
 
-          # Cleanly release independent guards that did not fail so a corrupt
-          # derived store does not collaterally dirty the canonical store.
+          # Only on initial node boot (before any writer has started) is it
+          # safe to release untouched independent guards cleanly. On a
+          # transient Runtime restart, another store may still have dirty
+          # state, so retain its lock and keep info_tab intact for retries.
           for g <- guards, g != nil and g != failed_guard do
-            Guard.mark_clean_close!(g)
-            Guard.release_clean!(g)
+            if first_boot? do
+              Guard.mark_clean_close!(g)
+              Guard.release_clean!(g)
+            else
+              Guard.detach_on_fault(g)
+            end
           end
 
           if failed_guard != nil do
@@ -368,7 +401,9 @@ defmodule Exnode.Node.Runtime do
               "cannot open store #{path}: #{inspect(reason)}"
             )
 
-            Guard.abandon(failed_guard)
+            if first_boot?,
+              do: Guard.abandon(failed_guard),
+              else: Guard.detach_on_fault(failed_guard)
           end
 
           raise Exnode.StorageError,

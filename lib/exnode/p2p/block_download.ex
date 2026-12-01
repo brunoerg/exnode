@@ -112,12 +112,32 @@ defmodule Exnode.P2P.BlockDownload do
 
   @doc """
   A block `peer` rebuilt from a compact block (Core ProcessCompactBlockTxns:
-  `RemoveBlockRequest(hash, nullopt)`): whoever held the request, it becomes
-  `peer`'s checking reservation until `checked/4`, so the block is not
-  downloaded again while it is processed. Returns true.
+  `RemoveBlockRequest(hash, nullopt)`): if nobody else already holds a
+  `:checking` reservation for `hash`, it becomes `peer`'s `:checking`
+  reservation until `checked/4` and returns `true`. If another peer is already
+  checking `hash`, leaves that reservation untouched and returns `false`.
   """
   def rebuilt(server, peer, hash, bytes),
     do: GenServer.call(server, {:rebuilt, peer, hash, bytes}, :infinity)
+
+  @doc """
+  Pure decision function for marking a peer as stalling (Core
+  `FindNextBlocksToDownload` + `SendMessages`).
+
+  Marks `staller` when the requester picked nothing (`picked? == false`),
+  the window stopped below the peer's best header (`window_exhausted? == true`),
+  the requester has no blocks in flight (`peer_idle? == true`), and `staller`
+  is a different peer. Intentionally fires under byte-budget exhaustion too so
+  malicious peers holding the byte budget cannot disable stall detection.
+  """
+  @spec stall_decision(boolean(), boolean(), boolean(), term(), term()) ::
+          {:mark, term()} | :none
+  def stall_decision(false, true, true, staller, peer)
+      when staller != nil and staller != peer,
+      do: {:mark, staller}
+
+  def stall_decision(_picked?, _window_exhausted?, _peer_idle?, _staller, _peer),
+    do: :none
 
   @doc """
   Registers `hash` as in flight from `peer` for a compact-block
@@ -290,35 +310,54 @@ defmodule Exnode.P2P.BlockDownload do
   end
 
   def handle_call({:rebuilt, peer, hash, bytes}, _from, st) do
-    # Whoever held it (this peer's partial, another peer's full request) or
-    # nobody: it is now this peer's checking reservation.
-    st = release(st, hash)
-    now = now_ms(st)
+    case st.in_flight do
+      %{^hash => %{state: :checking, peer: other}} when other != peer ->
+        # Another peer is already actively validating this block: never steal
+        # its checking reservation or corrupt its byte accounting.
+        {:reply, false, count(st, %{rebuilt_already_checking: 1})}
 
-    height =
-      case HeaderIndex.lookup(Headers.index(st.headers), hash) do
-        %{height: h} -> h
-        nil -> nil
-      end
+      _ ->
+        prev_owner =
+          case st.in_flight do
+            %{^hash => %{state: :requested, peer: owner}} -> owner
+            _ -> nil
+          end
 
-    st = monitor(st, peer)
+        # Whoever held a `:requested` slot (this peer's partial, another peer's
+        # full request) or nobody: it is now this peer's checking reservation.
+        st = release(st, hash)
+        now = now_ms(st)
 
-    st = %{
-      st
-      | in_flight:
-          Map.put(st.in_flight, hash, %{
-            peer: peer,
-            since: now,
-            height: height,
-            state: :checking,
-            bytes: bytes
-          }),
-        checking: Map.update(st.checking, peer, MapSet.new([hash]), &MapSet.put(&1, hash)),
-        stalling_since: Map.delete(st.stalling_since, peer),
-        bytes: st.bytes + bytes
-    }
+        height =
+          case HeaderIndex.lookup(Headers.index(st.headers), hash) do
+            %{height: h} -> h
+            nil -> nil
+          end
 
-    {:reply, true, st |> count(%{rebuilt: 1}) |> maybe_wake()}
+        st = monitor(st, peer)
+
+        stalling_since =
+          st.stalling_since
+          |> Map.delete(peer)
+          |> then(&if(prev_owner, do: Map.delete(&1, prev_owner), else: &1))
+
+        st = %{
+          st
+          | in_flight:
+              Map.put(st.in_flight, hash, %{
+                peer: peer,
+                since: now,
+                height: height,
+                state: :checking,
+                bytes: bytes
+              }),
+            checking: Map.update(st.checking, peer, MapSet.new([hash]), &MapSet.put(&1, hash)),
+            stalling_since: stalling_since,
+            bytes: st.bytes + bytes
+        }
+
+        {:reply, true, st |> count(%{rebuilt: 1}) |> maybe_wake()}
+    end
   end
 
   def handle_call({:request, peer, best_hash, preferred?, ibd?}, _from, st) do
@@ -552,17 +591,17 @@ defmodule Exnode.P2P.BlockDownload do
 
     per_peer = Map.put(st.per_peer, peer, Enum.reduce(pick, mine, &MapSet.put(&2, &1.hash)))
 
-    # Core FindNextBlocksToDownload + SendMessages: the window is exhausted
-    # (nothing to pick, though there would be with a larger window), this
-    # peer has nothing in flight, and the window's first in-flight block is
-    # held by another peer: that peer is stalling the download, from now.
-    staller = acc.waiting_for
-
     stalling_since =
-      if pick == [] and window_end < best.height and MapSet.size(mine) == 0 and staller != nil and
-           staller != peer,
-         do: Map.put_new(st.stalling_since, staller, now),
-         else: st.stalling_since
+      case stall_decision(
+             pick != [],
+             window_end < best.height,
+             MapSet.size(mine) == 0,
+             acc.waiting_for,
+             peer
+           ) do
+        {:mark, staller} -> Map.put_new(st.stalling_since, staller, now)
+        :none -> st.stalling_since
+      end
 
     # Nothing (or less than it could take) to request now: wake it when that changes.
     waiting =
@@ -595,8 +634,11 @@ defmodule Exnode.P2P.BlockDownload do
   # in chunks the size of what can be picked.
   defp walk_chunks(_st, _idx, _best, from, to, _free, acc) when from > to, do: acc
 
-  defp walk_chunks(_st, _idx, _best, _from, _to, free, acc) when length(acc.picks) >= free,
-    do: acc
+  defp walk_chunks(_st, _idx, _best, _from, _to, free, acc)
+       when length(acc.picks) >= free or
+              (acc.gated > 0 and
+                 (acc.waiting_for != nil or acc.picks != [] or not acc.saw_in_flight)),
+       do: acc
 
   defp walk_chunks(st, idx, best, from, to, free, acc) do
     last = min(to, from + free - 1)
@@ -643,7 +685,11 @@ defmodule Exnode.P2P.BlockDownload do
             exempt = e.height == first and not acc.saw_in_flight
 
             if not exempt and acc.bytes + st.estimate > st.max_bytes do
-              {:cont, %{acc | gated: acc.gated + 1}}
+              next_acc = %{acc | gated: acc.gated + 1}
+
+              if next_acc.waiting_for != nil or next_acc.picks != [] or not next_acc.saw_in_flight,
+                do: {:halt, next_acc},
+                else: {:cont, next_acc}
             else
               {:cont, %{acc | picks: [e | acc.picks], bytes: acc.bytes + st.estimate}}
             end

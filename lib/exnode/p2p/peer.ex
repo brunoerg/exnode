@@ -155,6 +155,7 @@ defmodule Exnode.P2P.Peer do
       target: args[:target],
       conn: Conn.new(conn_opts),
       handshake: %Handshake{local_nonce: rand64()},
+      paused_flag: :atomics.new(1, signed: false),
       proto: nil
     }
 
@@ -193,13 +194,19 @@ defmodule Exnode.P2P.Peer do
 
   def handle_event(:info, {:socket_ready, sock}, :awaiting_socket, %Data{} = data) do
     t = now(data)
-    conn = Conn.attach(data.conn, sock, t)
 
-    data =
-      %{data | conn: conn}
-      |> Data.update_handshake(&%{&1 | connected_at: t})
+    case Conn.try_attach(data.conn, sock, t) do
+      {:ok, conn} ->
+        data =
+          %{data | conn: conn}
+          |> Data.update_handshake(&%{&1 | connected_at: t})
 
-    {:next_state, :awaiting_version, data, tick_actions(data)}
+        {:next_state, :awaiting_version, data, tick_actions(data)}
+
+      {:error, reason} ->
+        :gen_tcp.close(sock)
+        {:stop, {:shutdown, {:socket_error, reason}}, data}
+    end
   end
 
   def handle_event(:state_timeout, :socket_timeout, :awaiting_socket, %Data{} = data) do
@@ -485,10 +492,30 @@ defmodule Exnode.P2P.Peer do
     {:stop, reason, data}
   end
 
-  defp transition(state, state, data, []), do: {:keep_state, data}
-  defp transition(state, state, data, actions), do: {:keep_state, data, actions}
-  defp transition(_old, next, data, []), do: {:next_state, next, data}
-  defp transition(_old, next, data, actions), do: {:next_state, next, data, actions}
+  defp transition(state, state, data, []) do
+    sync_paused_flag(data)
+    {:keep_state, data}
+  end
+
+  defp transition(state, state, data, actions) do
+    sync_paused_flag(data)
+    {:keep_state, data, actions}
+  end
+
+  defp transition(_old, next, data, []) do
+    sync_paused_flag(data)
+    {:next_state, next, data}
+  end
+
+  defp transition(_old, next, data, actions) do
+    sync_paused_flag(data)
+    {:next_state, next, data, actions}
+  end
+
+  defp sync_paused_flag(%Data{paused_flag: nil}), do: :ok
+
+  defp sync_paused_flag(%Data{paused_flag: flag} = data),
+    do: :atomics.put(flag, 1, if(paused?(data), do: 1, else: 0))
 
   defp flow_state({:ready, _}, data) do
     cond do
@@ -541,6 +568,19 @@ defmodule Exnode.P2P.Peer do
 
   defp blocked?(data), do: getdata_pending?(data) or paused?(data)
 
+  # Gate pre-handshake commands BEFORE DecodeBudget and Message.decode so an
+  # unauthenticated peer cannot exhaust DecodeBudget or CPU with 4 MB frames.
+  defp process_message(:awaiting_version, data, cmd, _payload) when cmd != "version" do
+    Logger.debug("peer #{inspect(data.target)}: #{cmd} before the handshake, ignored")
+    {:ok, :awaiting_version, Data.trace(data, {:in, cmd})}
+  end
+
+  defp process_message(:awaiting_verack, data, cmd, _payload)
+       when cmd not in ["verack", "wtxidrelay", "sendaddrv2"] do
+    Logger.debug("peer #{inspect(data.target)}: #{cmd} before the handshake, ignored")
+    {:ok, :awaiting_verack, Data.trace(data, {:in, cmd})}
+  end
+
   defp process_message({:ready, _} = state, data, "block", payload) do
     data = Data.trace(data, {:in, "block"})
     wrap_ready(state, BlockSync.received_block_payload(data, payload))
@@ -563,12 +603,6 @@ defmodule Exnode.P2P.Peer do
         handle_msg(state, msg, data)
 
       {:unknown, _} ->
-        {:ok, state, data}
-
-      {:error, {kind, _}}
-      when kind in [:too_many_headers, :inv_too_large, :addr_too_large, :locator_too_large] and
-             state in [:awaiting_version, :awaiting_verack] ->
-        Logger.debug("peer #{inspect(data.target)}: #{cmd} before the handshake, ignored")
         {:ok, state, data}
 
       {:error, {:locator_too_large, _n}} ->
@@ -616,8 +650,7 @@ defmodule Exnode.P2P.Peer do
         {:stop, {:shutdown, :connected_to_self}, data}
 
       data.conn_type == :feeler ->
-        if data.node[:connman],
-          do: send(data.node.connman, {:peer_ready, self(), data.target, :feeler, v.services})
+        notify_connman(data, {:peer_ready, self(), data.target, :feeler, v.services})
 
         data = Data.update_handshake(data, &%{&1 | version: v})
         {:stop, {:shutdown, :feeler_done}, data}
@@ -692,12 +725,10 @@ defmodule Exnode.P2P.Peer do
         data
       end
 
-    if data.node[:connman],
-      do:
-        send(
-          data.node.connman,
-          {:peer_ready, self(), data.target, data.conn_type, data.handshake.version.services}
-        )
+    notify_connman(
+      data,
+      {:peer_ready, self(), data.target, data.conn_type, data.handshake.version.services}
+    )
 
     tx_relay_connected(data)
     {:ok, flow_state({:ready, :active}, data), data}
@@ -766,7 +797,7 @@ defmodule Exnode.P2P.Peer do
          %Data{proto: %Proto{ping_nonce: nonce} = proto} = data
        )
        when nonce != nil do
-    rtt = :erlang.monotonic_time(:millisecond) - proto.ping_sent_mono
+    rtt = Clock.mono(data.node[:clock], :millisecond) - proto.ping_sent_mono
     min_ping = min(proto.min_ping_us || :infinity, rtt * 1000)
 
     data =
@@ -968,7 +999,8 @@ defmodule Exnode.P2P.Peer do
         wtxid_relay: data.handshake.wtxid_relay,
         preferred: not data.inbound,
         relay_txs: data.handshake.version.relay,
-        inbound: data.inbound
+        inbound: data.inbound,
+        paused_flag: data.paused_flag
       })
 
       if (proto.feefilter || 0) > 0,
@@ -1002,9 +1034,15 @@ defmodule Exnode.P2P.Peer do
 
   @doc false
   def report_stats(%Data{} = data, stats) do
-    if data.node[:connman], do: send(data.node.connman, {:peer_stats, self(), stats})
+    notify_connman(data, {:peer_stats, self(), stats})
     data
   end
+
+  defp notify_connman(%Data{node: %{connman: c}}, msg) when c != nil do
+    if pid = GenServer.whereis(c), do: send(pid, msg)
+  end
+
+  defp notify_connman(_data, _msg), do: :ok
 
   @doc false
   def misbehaving(%Data{conn_type: :manual} = data, why) do
@@ -1024,7 +1062,9 @@ defmodule Exnode.P2P.Peer do
   def push(%Data{} = data, msg) do
     {cmd, payload} = Message.encode(msg)
     conn = Conn.send_msg(data.conn, cmd, payload, now(data))
-    Data.trace(%{data | conn: conn}, {:out, cmd})
+    data = Data.trace(%{data | conn: conn}, {:out, cmd})
+    sync_paused_flag(data)
+    data
   end
 
   # --- Tick & info helpers ---------------------------------------------------
@@ -1086,7 +1126,7 @@ defmodule Exnode.P2P.Peer do
           proto
           | ping_nonce: nonce,
             ping_sent_at: t,
-            ping_sent_mono: :erlang.monotonic_time(:millisecond),
+            ping_sent_mono: Clock.mono(data.node[:clock], :millisecond),
             next_ping_at: t + @ping_interval_s
         }
     }

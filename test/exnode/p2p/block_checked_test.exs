@@ -20,7 +20,7 @@ defmodule Exnode.P2P.BlockCheckedTest do
     %{n: n} = TestNode.start(dir)
 
     bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, bs)
     # The tip is over 24 h old: the node is in IBD, so the peer defers.
     assert List.last(bs).header.time < System.os_time(:second) - 24 * 3600
 

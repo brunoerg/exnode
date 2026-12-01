@@ -52,7 +52,7 @@ defmodule Exnode.RPC.MethodsTest do
     )
 
     {bs, _} = SpendChain.build(@p.genesis.header, 120)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(cs, b)
+    Exnode.Test.Node.load_chain(hs, cs, bs)
     State.commit_now(cs)
 
     start_supervised!({Mempool, name: mp, chain_state: cs, headers: hs, params: @p}, id: mp)
@@ -143,7 +143,7 @@ defmodule Exnode.RPC.MethodsTest do
     )
 
     bs = for raw <- BlockBuilder.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(cs, b)
+    Exnode.Test.Node.load_chain(hs, cs, bs)
     State.commit_now(cs)
     start_supervised!({Mempool, name: mp, chain_state: cs, headers: hs, params: @p}, id: mp)
     ctx = %{chain_state: cs, headers: hs, mempool: mp, params: @p}

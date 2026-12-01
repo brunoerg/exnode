@@ -32,7 +32,7 @@ defmodule Exnode.REST.DisabledIndexTest do
     )
 
     {bs, _} = SpendChain.build(@p.genesis.header, 111)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(cs, b)
+    Exnode.Test.Node.load_chain(hs, cs, bs)
     State.commit_now(cs)
     start_supervised!({Mempool, name: mp, chain_state: cs, headers: hs, params: @p}, id: mp)
 

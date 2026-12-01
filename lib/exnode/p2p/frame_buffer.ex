@@ -67,7 +67,7 @@ defmodule Exnode.P2P.FrameBuffer do
 
         case Frame.decode(magic, bin) do
           {:ok, cmd, payload, rest} ->
-            {:ok, cmd, own_payload(payload, bin), rest_buffer(rest, bin)}
+            {:ok, cmd, own_payload(payload), rest_buffer(rest, bin)}
 
           {:reject, cmd, rest} ->
             {:reject, cmd, rest_buffer(rest, bin)}
@@ -78,8 +78,8 @@ defmodule Exnode.P2P.FrameBuffer do
     end
   end
 
-  defp own_payload(payload, parent) do
-    if byte_size(parent) - byte_size(payload) >= @copy_below,
+  defp own_payload(payload) do
+    if :binary.referenced_byte_size(payload) - byte_size(payload) >= @copy_below,
       do: :binary.copy(payload),
       else: payload
   end

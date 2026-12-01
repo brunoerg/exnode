@@ -102,8 +102,8 @@ defmodule Exnode.RPC.RawTx do
         if block_hash != nil do
           chain_tx_in_block(ctx, txid, block_hash, v >= 2)
         else
-          case Mempool.get_tx(ctx.mempool, txid) do
-            %Tx{} = tx -> {:mempool, tx}
+          case Mempool.entry(ctx.mempool, txid) do
+            %{tx: %Tx{} = tx} = entry -> {:mempool, tx, entry}
             nil -> chain_tx(ctx, txid, v >= 2)
           end
         end
@@ -116,15 +116,13 @@ defmodule Exnode.RPC.RawTx do
           {:error, @rpc_invalid_address_or_key,
            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."}
 
-        {:mempool, tx} when v <= 0 ->
+        {:mempool, tx, _entry} when v <= 0 ->
           {:ok, hex(tx.raw)}
 
         {:block, tx, _, _, _} when v <= 0 ->
           {:ok, hex(tx.raw)}
 
-        {:mempool, tx} ->
-          e = Mempool.entry(ctx.mempool, tx.txid)
-
+        {:mempool, tx, e} ->
           {:ok,
            obj([
              {"vsize_adjusted", e.vsize}

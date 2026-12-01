@@ -20,7 +20,7 @@ defmodule Exnode.P2P.RequestedBlockTest do
        %{tmp_dir: dir} do
     %{n: n} = TestNode.start(dir)
     bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+    TestNode.load_chain(n, bs)
 
     {more, _} =
       Enum.map_reduce(151..470, List.last(bs).header, fn h, prev ->

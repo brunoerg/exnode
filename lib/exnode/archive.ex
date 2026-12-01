@@ -233,7 +233,10 @@ defmodule Exnode.Archive do
           | segs: segs,
             next: next,
             wpruned: wpruned,
-            wpruned_deleted: wpruned,
+            # With deferred snapshot pruning, witness segments <= wpruned may
+            # still be present on disk (retained for secondary snapshot) across
+            # an in-process restart; Segments.remove/2 ignores :enoent.
+            wpruned_deleted: if(defer_prune?, do: -1, else: wpruned),
             wseg_max: Map.get(meta, :wseg_max, %{}),
             overwritten: MapSet.new(Map.get(meta, :overwritten, []))
         }
@@ -278,7 +281,7 @@ defmodule Exnode.Archive do
     sum_chain_tx(a, rec.height)
     tip = %{id: tip_id, height: rec.height, hash: rec.hash}
     :atomics.put(a.committed_live, 1, tip.height)
-    %{a | tip: tip, committed: tip}
+    %{a | tip: tip, committed: tip, committed_next: a.next}
   end
 
   # From the tip down; each `chain` row first holds its block's tx count.
@@ -327,8 +330,19 @@ defmodule Exnode.Archive do
 
       _ ->
         case KV.get(kv, :blockhash, hash) do
-          {:ok, <<id::32>>} -> id
-          :not_found -> nil
+          {:ok, <<id::32>>} ->
+            id
+
+          {:ok, bad} ->
+            StorageError.raise_and_latch!(
+              kv.guard,
+              :archive,
+              {:corrupt_blockhash, byte_size(bad)},
+              "corrupt blockhash row (#{byte_size(bad)} bytes)"
+            )
+
+          :not_found ->
+            nil
         end
     end
   end
@@ -406,6 +420,14 @@ defmodule Exnode.Archive do
     case KV.get(a.kv, :meta, "ntx" <> hash) do
       {:ok, <<n::32>>} ->
         n
+
+      {:ok, bad} ->
+        StorageError.raise_and_latch!(
+          a.kv.guard,
+          :archive,
+          {:corrupt_ntx, byte_size(bad)},
+          "corrupt block tx count metadata (#{byte_size(bad)} bytes)"
+        )
 
       :not_found ->
         # Compatible with archives written before the small count record.
@@ -850,7 +872,7 @@ defmodule Exnode.Archive do
 
   defp newest_on_chain_with_height(a, {:ok, bin}) do
     on =
-      for {b, _, _, _, _} = e <- Codec.decode_txindex(bin),
+      for {b, _, _, _, _} = e <- decode_txindex!(a.kv.guard, bin),
           {:ok, h} <- [chain_height(a, b)],
           do: {h, e}
 
@@ -873,6 +895,14 @@ defmodule Exnode.Archive do
     |> Enum.reduce(base, fn
       {id, {:ok, <<b::32, _::64>>}}, acc ->
         if on_chain?(a, b), do: MapSet.put(acc, id), else: acc
+
+      {id, {:ok, bad}}, _acc ->
+        StorageError.raise_and_latch!(
+          a.kv.guard,
+          :archive,
+          {:corrupt_spend_row, id, byte_size(bad)},
+          "corrupt spend row for output #{id} (#{byte_size(bad)} bytes)"
+        )
 
       {_, :not_found}, acc ->
         acc
@@ -940,14 +970,9 @@ defmodule Exnode.Archive do
         :missing
 
       {:ok, bin} ->
-        on =
-          for {b, _, _, _, _} = e <- Codec.decode_txindex(bin),
-              {:ok, h} <- [chain_height(a, b)],
-              do: {h, e}
-
-        case on do
-          [] -> :missing
-          _ -> {:ok, on |> Enum.max_by(&elem(&1, 0)) |> elem(1)}
+        case newest_on_chain_with_height(a, {:ok, bin}) do
+          nil -> :missing
+          {_h, e} -> {:ok, e}
         end
     end
   end
@@ -956,8 +981,19 @@ defmodule Exnode.Archive do
   def spent_on_chain?(a, out_id) do
     MapSet.member?(a.overwritten, out_id) or
       case KV.get(a.kv, :spends, <<out_id::64>>) do
-        {:ok, <<b::32, _::64>>} -> on_chain?(a, b)
-        :not_found -> false
+        {:ok, <<b::32, _::64>>} ->
+          on_chain?(a, b)
+
+        {:ok, bad} ->
+          StorageError.raise_and_latch!(
+            a.kv.guard,
+            :archive,
+            {:corrupt_spend_row, out_id, byte_size(bad)},
+            "corrupt spend row for output #{out_id} (#{byte_size(bad)} bytes)"
+          )
+
+        :not_found ->
+          false
       end
   end
 
@@ -1003,6 +1039,15 @@ defmodule Exnode.Archive do
 
   defp unpack_loc!(guard, bin) do
     Codec.unpack_loc(bin)
+  rescue
+    e in StorageError ->
+      Exnode.Store.Guard.latch_fault(guard, e.source || :archive, e.reason, Exception.message(e))
+      reraise e, __STACKTRACE__
+  end
+
+  @doc false
+  def decode_txindex!(guard, bin) do
+    Codec.decode_txindex(bin)
   rescue
     e in StorageError ->
       Exnode.Store.Guard.latch_fault(guard, e.source || :archive, e.reason, Exception.message(e))
@@ -1263,7 +1308,7 @@ defmodule Exnode.Archive do
       {:ok, block} = Query.read_block_txs(a, a.tip.id)
       cb = hd(block.txs)
       {:ok, bin} = KV.get(a.kv, :txindex, cb.txid)
-      previous = Codec.decode_txindex(bin) |> Enum.reject(&(elem(&1, 0) == a.tip.id))
+      previous = decode_txindex!(a.kv.guard, bin) |> Enum.reject(&(elem(&1, 0) == a.tip.id))
 
       case newest_on_chain(a, {:ok, Codec.encode_txindex(previous)}) do
         nil ->
@@ -1566,7 +1611,7 @@ defmodule Exnode.Archive do
 
           _ ->
             case Map.fetch!(rows, t) do
-              {:ok, bin} -> Codec.decode_txindex(bin)
+              {:ok, bin} -> decode_txindex!(a.kv.guard, bin)
               :not_found -> []
             end
         end
@@ -1618,14 +1663,24 @@ defmodule Exnode.Archive do
         true -> nil
       end
 
-    # Remove heights above the new tip (disconnect), then set the tip entry.
+    # Remove heights strictly above the new tip (disconnect). Never delete
+    # `tip.height` when it already holds `tip.id`, so concurrent lock-free
+    # readers never see an intact ancestor transiently vanish during a disconnect.
     old = a.tip
 
-    if old && old.height >= tip.height do
-      for h <- tip.height..old.height//1, id = id_at(a, h), id != nil do
+    if old && old.height > tip.height do
+      for h <- (tip.height + 1)..old.height//1, id = id_at(a, h), id != nil do
         :ets.delete(a.onchain, id)
         :ets.delete(a.chain, h)
       end
+    end
+
+    case id_at(a, tip.height) do
+      prev_id when prev_id != nil and prev_id != tip.id ->
+        :ets.delete(a.onchain, prev_id)
+
+      _ ->
+        :ok
     end
 
     :ets.insert(a.chain, {tip.height, tip.id, total})

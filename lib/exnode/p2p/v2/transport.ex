@@ -262,14 +262,12 @@ defmodule Exnode.P2P.V2.Transport do
     {:ok, %{t | buf: Exnode.P2P.FrameBuffer.own_rest(t.buf)}, out, Enum.reverse(msgs)}
   end
 
-  # Core GetMessageType.
+  # Core GetMessageType (shares command validation with v1 `Frame.parse_command/1`).
   defp message(<<0, type::binary-size(@message_type_size), payload::binary>>) do
-    [name | pad] = :binary.split(type, <<0>>)
-    pad = Enum.join(pad, <<0>>)
-
-    if printable?(name) and pad == :binary.copy(<<0>>, byte_size(pad)),
-      do: {:msg, name, payload},
-      else: :reject
+    case Exnode.P2P.Frame.parse_command(type) do
+      {:ok, name} -> {:msg, name, payload}
+      :error -> :reject
+    end
   end
 
   defp message(<<id, payload::binary>>) when id != 0 do
@@ -280,8 +278,6 @@ defmodule Exnode.P2P.V2.Transport do
   end
 
   defp message(_), do: :reject
-
-  defp printable?(s), do: s |> :binary.bin_to_list() |> Enum.all?(&(&1 >= 0x20 and &1 <= 0x7E))
 
   # --- send ----------------------------------------------------------------
 

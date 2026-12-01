@@ -374,4 +374,128 @@ defmodule Exnode.Store.SnapshotTest do
 
     assert Guard.inspect_lock(filters_dir) == :clean
   end
+
+  test "restore_decision/5 pure decision table covers clean, dirty, faulted, and force flags" do
+    assert Snapshot.restore_decision(:clean, false, false, false, false) == :already_clean
+    assert Snapshot.restore_decision(:clean, false, true, false, false) == :restore_derived_only
+    assert Snapshot.restore_decision(:clean, true, true, false, false) == :refuse_faulted
+    assert Snapshot.restore_decision(:clean, true, true, true, false) == :restore_derived_only
+    assert Snapshot.restore_decision(:clean, false, false, false, true) == :restore_canonical
+    assert Snapshot.restore_decision(:dirty, false, false, false, false) == :restore_canonical
+    assert Snapshot.restore_decision(:faulted, false, false, false, false) == :refuse_faulted
+    assert Snapshot.restore_decision(:faulted, false, false, true, false) == :restore_canonical
+
+    assert Snapshot.restore_decision(:corrupt_lock, false, false, false, false) ==
+             :restore_canonical
+  end
+
+  test "canonical restore behind a clean derived store wipes the ahead derived store", %{
+    tmp_dir: dir
+  } do
+    chain_dir = Path.join(dir, "regtest")
+    sh_dir = Path.join([chain_dir, "derived", "scripthash"])
+    [b1, b2] = blocks(2)
+
+    # Canonical snapshot at height 1, then advance live canonical to height 2 and crash.
+    {g, kv, a} = open_canonical(chain_dir)
+    a = Archive.connect(a, b1, 1, []) |> Archive.flush()
+    {:ok, -1} = take_snap!(a, chain_dir)
+    a = Archive.connect(a, b2, 2, []) |> Archive.flush()
+    simulate_crash(g, kv, a)
+
+    # Clean derived scripthash store whose tip is at height 2 (ahead of canonical snapshot tip 1).
+    File.mkdir_p!(sh_dir)
+    gd = Guard.acquire!(sh_dir, name: "derived:scripthash", require_clean_mark: false)
+
+    {:ok, dkv} =
+      KV.open(Path.join(sh_dir, "index"),
+        mode: :derived,
+        column_families: [:scripthash],
+        guard: gd
+      )
+
+    :ok =
+      KV.write(
+        dkv,
+        [
+          {:put, :scripthash, "tip", <<2::32, b2.header.hash::binary>>},
+          {:put, :scripthash, <<"h", 2::32>>, b2.header.hash}
+        ],
+        sync: true
+      )
+
+    :ok = Snapshot.take_derived!(dkv, sh_dir, %{cf: :scripthash, tip: {2, b2.header.hash}})
+    KV.close(dkv)
+    :ok = Guard.release_clean!(gd)
+    assert Guard.inspect_lock(sh_dir) == :clean
+
+    # Restoring canonical to height 1 must detect and wipe the ahead derived store.
+    {:ok, restored} = Snapshot.restore!(chain_dir)
+    assert restored.tip.height == 1
+    assert restored.derived["scripthash"] == :wiped
+    refute File.exists?(sh_dir)
+  end
+
+  test "canonical restore falls back to derived :secondary when :primary is ahead of restored canonical",
+       %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    sh_dir = Path.join([chain_dir, "derived", "scripthash"])
+    [b1, b2] = blocks(2)
+
+    # Canonical snapshot at height 1, then advance live canonical to height 2 and crash.
+    {g, kv, a} = open_canonical(chain_dir)
+    a = Archive.connect(a, b1, 1, []) |> Archive.flush()
+    {:ok, -1} = take_snap!(a, chain_dir)
+    a = Archive.connect(a, b2, 2, []) |> Archive.flush()
+    simulate_crash(g, kv, a)
+
+    # Derived scripthash has :secondary at height 1 (consistent) and :primary at height 2 (ahead).
+    File.mkdir_p!(sh_dir)
+    gd = Guard.acquire!(sh_dir, name: "derived:scripthash", require_clean_mark: false)
+
+    {:ok, dkv} =
+      KV.open(Path.join(sh_dir, "index"),
+        mode: :derived,
+        column_families: [:scripthash],
+        guard: gd
+      )
+
+    :ok =
+      KV.write(
+        dkv,
+        [
+          {:put, :scripthash, "tip", <<1::32, b1.header.hash::binary>>},
+          {:put, :scripthash, <<"h", 1::32>>, b1.header.hash}
+        ],
+        sync: true
+      )
+
+    :ok = Snapshot.take_derived!(dkv, sh_dir, %{cf: :scripthash, tip: {1, b1.header.hash}})
+
+    :ok =
+      KV.write(
+        dkv,
+        [
+          {:put, :scripthash, "tip", <<2::32, b2.header.hash::binary>>},
+          {:put, :scripthash, <<"h", 2::32>>, b2.header.hash}
+        ],
+        sync: true
+      )
+
+    :ok = Snapshot.take_derived!(dkv, sh_dir, %{cf: :scripthash, tip: {2, b2.header.hash}})
+    KV.close(dkv)
+    Guard.abandon(gd)
+
+    # Restoring canonical to height 1 must pick derived :secondary instead of wiping!
+    {:ok, restored} = Snapshot.restore!(chain_dir)
+    assert restored.tip.height == 1
+    assert restored.derived["scripthash"] == {:restored, :secondary}
+    assert Guard.inspect_lock(sh_dir) == :clean
+
+    {:ok, dkv2} =
+      KV.open(Path.join(sh_dir, "index"), mode: :derived, column_families: [:scripthash])
+
+    assert KV.get(dkv2, :scripthash, "tip") == {:ok, <<1::32, b1.header.hash::binary>>}
+    KV.close(dkv2)
+  end
 end

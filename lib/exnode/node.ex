@@ -483,14 +483,18 @@ defmodule Exnode.Node do
       {Exnode.Chain.Headers, n.headers},
       {Exnode.Chain.State, n.chain_state},
       {Exnode.Index.BlockFilter, n.filter_index},
-      {Exnode.Index.Scripthash, n.scripthash_index}
+      {Exnode.Index.Scripthash, n.scripthash_index},
+      {Exnode.Index.Scripthash, :seq, n.scripthash_index}
     ]
+
+    runtime_boot_open = :atomics.new(1, [])
 
     runtime_spec =
       {Runtime,
        name: n.runtime,
        node_name: name,
        node_pid: self(),
+       boot_open: runtime_boot_open,
        stores: stores,
        guards: Enum.reject([canonical_guard, filters_guard, scripthash_guard], &is_nil/1),
        cleanup_keys: cleanup_keys}

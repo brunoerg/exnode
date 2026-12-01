@@ -20,6 +20,7 @@ defmodule Exnode.Index.Follower do
   """
   alias Exnode.Archive
   alias Exnode.Chain.State, as: ChainState
+  alias Exnode.StorageError
   alias Exnode.Store.KV
 
   @batch 200
@@ -40,11 +41,11 @@ defmodule Exnode.Index.Follower do
   end
 
   @doc "Advances (or rewinds) the index; returns `:done` when at the committed tip, else `:more`."
-  def sync(kv, cf, chain_state, connect, disconnect) do
+  def sync(kv, cf, chain_state, connect, disconnect, write_seq \\ nil) do
     view = ChainState.view(chain_state)
     reader = ChainState.view_reader(view)
     committed = ChainState.view_committed(view)
-    {h, hash} = rewind(kv, cf, reader, disconnect)
+    {h, hash} = rewind(kv, cf, reader, disconnect, write_seq)
 
     if h >= committed do
       :done
@@ -78,8 +79,12 @@ defmodule Exnode.Index.Follower do
         ops = ops |> Enum.reverse() |> Enum.concat()
         t1 = System.monotonic_time(:microsecond)
 
-        :ok =
-          KV.write(kv, ops ++ [{:put, cf, "tip", <<last_h::32, last_hash::binary>>}], sync: false)
+        write_bracketed(write_seq, fn ->
+          :ok =
+            KV.write(kv, ops ++ [{:put, cf, "tip", <<last_h::32, last_hash::binary>>}],
+              sync: false
+            )
+        end)
 
         bump(:ix_blocks, last_h - h)
         bump(:ix_connect_us, t1 - t0)
@@ -98,7 +103,7 @@ defmodule Exnode.Index.Follower do
   defp linked?(_rec, _height, _prev), do: false
 
   # While the indexed block at the tip is no longer on the active chain, undo it.
-  defp rewind(kv, cf, reader, disconnect) do
+  defp rewind(kv, cf, reader, disconnect, write_seq) do
     case tip(kv, cf) do
       {-1, nil} = t ->
         t
@@ -111,6 +116,16 @@ defmodule Exnode.Index.Follower do
           {h, hash}
         else
           prev = hash_at(kv, cf, h - 1)
+
+          if h > 0 and not is_binary(prev) do
+            StorageError.raise_and_latch!(
+              kv.guard,
+              cf,
+              {:missing_index_height, h - 1},
+              "#{cf} index missing height #{h - 1} hash during rewind from #{h}"
+            )
+          end
+
           ops = disconnect.(h, hash, reader) ++ [{:delete, cf, <<"h", h::32>>}]
 
           tip_op =
@@ -118,10 +133,28 @@ defmodule Exnode.Index.Follower do
               do: {:put, cf, "tip", <<h - 1::32, prev::binary>>},
               else: {:delete, cf, "tip"}
 
-          :ok = KV.write(kv, ops ++ [tip_op], sync: false)
+          write_bracketed(write_seq, fn ->
+            :ok = KV.write(kv, ops ++ [tip_op], sync: false)
+          end)
+
           bump(:ix_rewinds, 1)
-          rewind(kv, cf, reader, disconnect)
+          rewind(kv, cf, reader, disconnect, write_seq)
         end
+    end
+  end
+
+  # Brackets a derived KV write with odd/even seqlock transitions so concurrent
+  # lock-free readers (e.g. Scripthash.history/2) detect any intervening reorg,
+  # including A -> B -> A transitions that restore the same tip hash.
+  defp write_bracketed(nil, fun), do: fun.()
+
+  defp write_bracketed(seq, fun) do
+    :atomics.add(seq, 1, 1)
+
+    try do
+      fun.()
+    after
+      :atomics.add(seq, 1, 1)
     end
   end
 

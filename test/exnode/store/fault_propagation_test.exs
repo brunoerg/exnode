@@ -457,4 +457,29 @@ defmodule Exnode.Store.FaultPropagationTest do
     assert {:ok, :primary, _, %{tip: %{height: 4}}} =
              Snapshot.latest_valid(Snapshot.snapshots_dir(chain_dir))
   end
+
+  test "derived store storage fault halts Exnode.Node while leaving healthy canonical store clean",
+       %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    sh_dir = Path.join([chain_dir, "derived", "scripthash"])
+    [b1] = blocks(1)
+
+    {root, name, n} = start_unlinked_node(dir, index_scripthash: true)
+    ref = Process.monitor(root)
+    assert {:ok, :connected} = State.submit_block(n.chain_state, b1)
+    :ok = Scripthash.sync_to(n.scripthash_index, b1.header.hash)
+
+    sh_kv = Exnode.Node.Runtime.scripthash_kv(name)
+
+    log =
+      capture_log(fn ->
+        Guard.latch_fault(sh_kv.guard, :kv, :eio, "injected derived fault")
+        assert_receive {:DOWN, ^ref, :process, ^root, {:shutdown, :storage_fault}}, 5_000
+      end)
+
+    assert log =~ "STORAGE FAULT LATCHED"
+    assert {:faulted, %{source: :kv}} = Guard.inspect_lock(sh_dir)
+    # Healthy canonical store was NOT collaterally dirtied!
+    assert Guard.inspect_lock(chain_dir) == :clean
+  end
 end

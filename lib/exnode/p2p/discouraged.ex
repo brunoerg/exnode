@@ -57,13 +57,9 @@ defmodule Exnode.P2P.Discouraged do
   @doc """
   Core `CNetAddr::IsLocal` on a key: IPv4 127.0.0.0/8 or 0.0.0.0/8, or IPv6
   `::1` (IPv4-mapped addresses are already folded into IPv4 by `key/1`).
-  Core `MaybeDiscourageAndDisconnect` disconnects such a peer but does not
-  discourage it, since that would discourage every peer on the same local
-  address.
+  Delegated to `Exnode.P2P.NetAddr.local?/1` as the single source of truth.
   """
-  def local?({:ipv4, <<a, _::24>>}) when a in [0, 127], do: true
-  def local?({:ipv6, <<1::128>>}), do: true
-  def local?(_), do: false
+  defdelegate local?(key), to: Exnode.P2P.NetAddr
 
   @doc "Core `IsDiscouraged`: present and not expired at `now`."
   def member?(_t, nil, _now), do: false

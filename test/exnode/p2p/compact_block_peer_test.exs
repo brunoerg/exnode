@@ -63,7 +63,7 @@ defmodule Exnode.P2P.CompactBlockPeerTest do
 
   setup %{tmp_dir: dir, bs: bs} do
     node = TestNode.start(dir, listen: 0)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(node.n.chain_state, b)
+    TestNode.load_chain(node, bs)
     %{n: node.n, port: node.port}
   end
 

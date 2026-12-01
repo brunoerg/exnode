@@ -145,6 +145,7 @@ defmodule Exnode.P2P.Connman do
     st = %{
       anchors_path: anchors_path,
       node_name: node_name,
+      connman_name: Keyword.get(opts, :name),
       magic: magic,
       anchors: read_anchors(anchors_path, magic),
       next_feeler: Clock.mono(clock, :second) + exp_delay(@feeler_interval_s),
@@ -156,7 +157,7 @@ defmodule Exnode.P2P.Connman do
       max_conn:
         fit_fds(
           Keyword.get(opts, :max_connections, @default_max_connections),
-          Keyword.get(opts, :max_fds, max_fds())
+          Keyword.get_lazy(opts, :max_fds, &Exnode.FdBudget.soft_limit/0)
         ),
       evict_grace_ms: Keyword.get(opts, :evict_grace_ms, @evict_grace_ms),
       peers: %{},
@@ -180,7 +181,8 @@ defmodule Exnode.P2P.Connman do
       dns: :idle,
       dns_last: nil,
       add_fixed_seeds: true,
-      seed_fun: Keyword.get(opts, :seed_fun, &AddrMan.seed_from_dns/3),
+      seed_fun: Keyword.get(opts, :seed_fun, &AddrMan.seed_from_dns/4),
+      addr_call_timeout_ms: Keyword.get(opts, :addr_call_timeout_ms, 5_000),
       # Core nKeyedNetGroup: netgroups hashed with a secret, so which groups
       # eviction protects cannot be predicted.
       netgroup_key: :crypto.strong_rand_bytes(32)
@@ -424,8 +426,15 @@ defmodule Exnode.P2P.Connman do
         st
 
       true ->
-        {addrman, fun} = {st.node.addrman, st.seed_fun}
-        {_pid, ref} = spawn_monitor(fn -> fun.(addrman, p.dns_seeds, p.default_port) end)
+        {addrman, fun, clock} = {st.node.addrman, st.seed_fun, st.clock}
+
+        {_pid, ref} =
+          spawn_monitor(fn ->
+            if is_function(fun, 4),
+              do: fun.(addrman, p.dns_seeds, p.default_port, clock),
+              else: fun.(addrman, p.dns_seeds, p.default_port)
+          end)
+
         if st.dns_last, do: Logger.info("address book still empty; querying DNS seeds again")
         %{st | dns: {:running, ref}, dns_last: now}
     end
@@ -628,8 +637,12 @@ defmodule Exnode.P2P.Connman do
     :exit, _ -> default
   end
 
-  defp book_size(st), do: book(fn -> AddrMan.size(st.node.addrman) end, nil)
-  defp book_size(st, net), do: book(fn -> AddrMan.size(st.node.addrman, net) end, nil)
+  defp book_size(st),
+    do: book(fn -> AddrMan.size(st.node.addrman, :all, st.addr_call_timeout_ms) end, nil)
+
+  defp book_size(st, net),
+    do: book(fn -> AddrMan.size(st.node.addrman, net, st.addr_call_timeout_ms) end, nil)
+
   defp book_select(st, opts \\ []), do: book(fn -> AddrMan.select(st.node.addrman, opts) end, nil)
 
   # Core fCountFailure: only while at least 2 outbound groups are connected.
@@ -769,9 +782,11 @@ defmodule Exnode.P2P.Connman do
   end
 
   defp start_outbound(st, target, type, v2) do
+    connman_ref = st.connman_name || st.node[:connman] || self()
+
     spec =
       {Peer,
-       %{node: Map.put(st.node, :connman, self()), conn_type: type, connect: target, v2: v2}}
+       %{node: Map.put(st.node, :connman, connman_ref), conn_type: type, connect: target, v2: v2}}
 
     case DynamicSupervisor.start_child(st.sup, spec) do
       {:ok, pid} -> track(st, pid, type, target, v2)
@@ -807,22 +822,11 @@ defmodule Exnode.P2P.Connman do
 
   defp max_inbound(st), do: st.max_conn - (st.max_full + st.max_block + 1)
 
-  # The VM's fd limit (RLIMIT_NOFILE when it started), from its poll set.
-  defp max_fds do
-    :erlang.system_info(:check_io)
-    |> List.wrap()
-    |> List.flatten()
-    |> Enum.find_value(fn
-      {:max_fds, n} when is_integer(n) -> n
-      _ -> nil
-    end)
-  end
-
   # Core init: trim the requested connections to the fds left after the reserve.
   @doc false
-  def fit_fds(requested, nil), do: requested
+  def fit_fds(requested, limit) when limit in [nil, :unknown, :infinity], do: requested
 
-  def fit_fds(requested, max_fds) do
+  def fit_fds(requested, max_fds) when is_integer(max_fds) do
     n = max(0, min(requested, max_fds - @reserved_fds))
 
     if n < requested,

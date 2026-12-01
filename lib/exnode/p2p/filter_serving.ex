@@ -36,10 +36,9 @@ defmodule Exnode.P2P.FilterServing do
       # the previous header in the same RocksDB multi_get.
       blocks = for h <- max(start - 1, 0)..stop.height//1, do: HeaderIndex.ancestor(idx, stop, h)
 
-      results =
-        BlockFilter.get_headers(st.node.filter_index, Enum.map(blocks, & &1.hash))
+      results = fetch_headers(st.node.filter_index, Enum.map(blocks, & &1.hash))
 
-      case if(:not_found in results, do: :not_indexed, else: results) do
+      case if(results == :unavailable or :not_found in results, do: :not_indexed, else: results) do
         pairs when is_list(pairs) ->
           {prev_header, pairs} =
             if start == 0,
@@ -73,18 +72,26 @@ defmodule Exnode.P2P.FilterServing do
 
       hashes = for i <- 1..n//1, do: HeaderIndex.ancestor(idx, stop, i * @cfcheckpt_interval).hash
 
-      headers =
-        BlockFilter.get_headers(st.node.filter_index, hashes)
-        |> Enum.map(fn
-          {:ok, _, h} -> h
-          :not_found -> nil
-        end)
+      case fetch_headers(st.node.filter_index, hashes) do
+        :unavailable ->
+          {:ok, st}
 
-      if Enum.any?(headers, &is_nil/1),
-        do: {:ok, st},
-        else:
-          {:ok,
-           Peer.push(st, {:cfcheckpt, %{filter_type: 0, stop_hash: stop.hash, headers: headers}})}
+        results ->
+          headers =
+            Enum.map(results, fn
+              {:ok, _, h} -> h
+              :not_found -> nil
+            end)
+
+          if Enum.any?(headers, &is_nil/1),
+            do: {:ok, st},
+            else:
+              {:ok,
+               Peer.push(
+                 st,
+                 {:cfcheckpt, %{filter_type: 0, stop_hash: stop.hash, headers: headers}}
+               )}
+      end
     end
   end
 
@@ -116,7 +123,27 @@ defmodule Exnode.P2P.FilterServing do
 
   defp filters_for(st, idx, stop, start) do
     blocks = for h <- start..stop.height//1, do: HeaderIndex.ancestor(idx, stop, h)
-    results = BlockFilter.get_many(st.node.filter_index, Enum.map(blocks, & &1.hash))
-    if Enum.any?(results, &(&1 == :not_found)), do: :not_indexed, else: Enum.zip(blocks, results)
+
+    case fetch_filters(st.node.filter_index, Enum.map(blocks, & &1.hash)) do
+      :unavailable ->
+        :not_indexed
+
+      results ->
+        if Enum.any?(results, &(&1 == :not_found)),
+          do: :not_indexed,
+          else: Enum.zip(blocks, results)
+    end
+  end
+
+  defp fetch_filters(filter_index, hashes) do
+    BlockFilter.get_many(filter_index, hashes)
+  catch
+    :exit, _ -> :unavailable
+  end
+
+  defp fetch_headers(filter_index, hashes) do
+    BlockFilter.get_headers(filter_index, hashes)
+  catch
+    :exit, _ -> :unavailable
   end
 end

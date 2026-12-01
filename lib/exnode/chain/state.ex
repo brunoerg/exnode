@@ -34,7 +34,18 @@ defmodule Exnode.Chain.State do
   require Logger
 
   alias Exnode.Archive
-  alias Exnode.Chain.{GcProbe, HeaderIndex, Headers, Prefetch, Quarantine, Telemetry, View}
+
+  alias Exnode.Chain.{
+    GcProbe,
+    HeaderIndex,
+    Headers,
+    Outcome,
+    Prefetch,
+    Quarantine,
+    Telemetry,
+    View
+  }
+
   alias Exnode.Codec.Block
   alias Exnode.Consensus.Pow
   alias Exnode.Crypto.Hash
@@ -65,6 +76,7 @@ defmodule Exnode.Chain.State do
     :staging_kv,
     :guard,
     :chain_dir,
+    :durable_epoch,
     :view,
     :exec,
     :exec_private,
@@ -296,6 +308,8 @@ defmodule Exnode.Chain.State do
         ref -> :atomics.compare_exchange(ref, 1, 0, 1) == :ok
       end
 
+    durable_epoch = :atomics.new(1, signed: false)
+
     a =
       Archive.open(
         kv,
@@ -312,7 +326,7 @@ defmodule Exnode.Chain.State do
         ]
         |> Enum.reject(&is_nil(elem(&1, 1)))
       )
-      |> note_durable()
+      |> note_durable(durable_epoch)
 
     canonical_headers_count =
       case KV.get(kv, :meta, Headers.headers_count_key()) do
@@ -359,6 +373,7 @@ defmodule Exnode.Chain.State do
       staging_kv: staging_kv,
       guard: guard,
       chain_dir: chain_dir,
+      durable_epoch: durable_epoch,
       canonical_headers_count: canonical_headers_count,
       view: view,
       exec: exec,
@@ -473,8 +488,9 @@ defmodule Exnode.Chain.State do
 
     {extra_ops, new_headers_count} =
       if split_store?(st) do
-        # Commit canonical headers for newly archived blocks atomically in the
-        # same synced canonical WriteBatch as the archive records and meta.
+        # Commit canonical headers for newly archived blocks (plus any missing
+        # ancestors back to canonical :headers) atomically in the same synced
+        # canonical WriteBatch as the archive records and meta.
         idx = Headers.index(st.headers)
         new_hashes = Map.keys(st.a.batch.blockhash)
 
@@ -484,13 +500,7 @@ defmodule Exnode.Chain.State do
               e != nil,
               do: e
 
-        cnt = st.canonical_headers_count + length(new_entries)
-
-        ops =
-          Headers.canonical_ops(new_entries) ++
-            [{:put, :meta, Headers.headers_count_key(), <<cnt::32>>}]
-
-        {ops, cnt}
+        canonical_header_ops(st, idx, new_entries)
       else
         :ok = Headers.flush(st.headers)
         {for(h <- hashes, do: {:delete, :pending, h}), st.canonical_headers_count}
@@ -507,7 +517,7 @@ defmodule Exnode.Chain.State do
           end)
         end
       )
-      |> note_durable()
+      |> note_durable(st.durable_epoch)
 
     st = maybe_snapshot_after_commit(st, a)
 
@@ -561,24 +571,16 @@ defmodule Exnode.Chain.State do
     |> hwm(:snap_max_us, us)
   end
 
-  defp take_canonical_snapshot!(a, chain_dir) do
-    {:ok, bin} = KV.get(a.kv, :meta, "archive")
-    meta = :erlang.binary_to_term(bin)
-    tip = Archive.committed_tip(a)
+  defp take_canonical_snapshot!(a, chain_dir),
+    do: Snapshot.take_canonical_from_kv!(a.kv, chain_dir)
 
-    Snapshot.take_canonical!(a.kv, chain_dir, %{
-      tip: %{id: meta.tip, height: tip.height, hash: tip.hash},
-      ends: meta.ends,
-      wpruned: Map.get(meta, :wpruned, -1)
-    })
-  end
-
-  defp note_durable(a) do
-    Process.put({__MODULE__, :durable_epoch}, Archive.epoch(a))
+  defp note_durable(a, epoch_ref) do
+    :atomics.put(epoch_ref, 1, Archive.epoch(a))
     a
   end
 
-  defp durable_current?(a), do: Archive.epoch(a) == Process.get({__MODULE__, :durable_epoch})
+  defp durable_current?(%__MODULE__{a: a, durable_epoch: epoch_ref}),
+    do: Archive.epoch(a) == :atomics.get(epoch_ref, 1)
 
   defp maybe_commit(%__MODULE__{uncommitted: []} = st), do: st
 
@@ -806,11 +808,6 @@ defmodule Exnode.Chain.State do
 
     st =
       case reply do
-        {:error, r} ->
-          if Enum.any?(st.round_rejected, &(elem(&1, 0) == b.header.hash)),
-            do: st,
-            else: %{st | round_rejected: [{b.header.hash, b.raw, r} | st.round_rejected]}
-
         :connect ->
           %{
             st
@@ -823,7 +820,7 @@ defmodule Exnode.Chain.State do
           st
       end
 
-    st = st |> flush_round() |> flush_mempool()
+    st = st |> flush_round() |> flush_mempool() |> maybe_clear_reorg_work()
     us = System.monotonic_time(:microsecond) - t0
     st = st |> update_pstats(%{submits: 1, submit_us: us}) |> hwm(:submit_max_us, us)
     gc = st.gc_bytes + byte_size(b.raw || <<>>)
@@ -926,10 +923,14 @@ defmodule Exnode.Chain.State do
 
   @impl true
   def terminate(reason, st) do
-    st = cancel_plan(st)
-    clean_reason? = reason in [:normal, :shutdown]
+    st = cancel_plan(st, wait?: true)
 
-    if clean_reason? and durable_current?(st.a) and not Guard.faulted?(st.guard) do
+    # An orderly node stop (including `{:shutdown, :storage_fault}` caused by
+    # an unrelated derived index store when canonical `st.guard` itself is
+    # healthy) flushes, snapshots, and marks canonical clean close.
+    clean_reason? = reason in [:normal, :shutdown, {:shutdown, :storage_fault}]
+
+    if clean_reason? and durable_current?(st) and not Guard.faulted?(st.guard) do
       try do
         st = commit(st)
         # On clean shutdown with snapshots enabled, ensure any deferred IBD
@@ -954,7 +955,7 @@ defmodule Exnode.Chain.State do
     else
       Logger.warning(
         "chain state stopped without committing (reason=#{inspect(reason)}, " <>
-          "durable_current=#{durable_current?(st.a)}, faulted=#{Guard.faulted?(st.guard)})"
+          "durable_current=#{durable_current?(st)}, faulted=#{Guard.faulted?(st.guard)})"
       )
     end
 
@@ -992,23 +993,48 @@ defmodule Exnode.Chain.State do
   defp ack_halt(%__MODULE__{monitor: nil}), do: :ok
   defp ack_halt(st), do: Exnode.Shadow.Monitor.halt_ack(st.monitor)
 
-  defp flush_mempool(%__MODULE__{mempool_events: []} = st), do: st
+  defp activation_pending?(%__MODULE__{plan: plan, retarget: retarget, drive_queued: dq}),
+    do: plan != nil or retarget or dq
 
-  defp flush_mempool(%__MODULE__{reorg_work: w, plan: plan} = st) when w != nil and plan != nil do
-    tip = HeaderIndex.lookup(Headers.index(st.headers), Archive.tip(st.a).hash)
-    if tip.chain_work > w, do: flush_mempool(%{st | reorg_work: nil}), else: st
+  defp mid_reorg?(%__MODULE__{reorg_work: nil}, _tip_hash), do: false
+
+  defp mid_reorg?(%__MODULE__{reorg_work: w} = st, tip_hash) do
+    if activation_pending?(st) do
+      tip = HeaderIndex.lookup(Headers.index(st.headers), tip_hash)
+      tip == nil or tip.chain_work <= w
+    else
+      false
+    end
   end
 
-  defp flush_mempool(st) do
-    case st.mempool && GenServer.whereis(st.mempool) do
-      pid when is_pid(pid) ->
-        send(pid, {:mempool_update, Archive.tip(st.a).hash, Enum.reverse(st.mempool_events)})
+  defp maybe_clear_reorg_work(%__MODULE__{reorg_work: nil} = st), do: st
 
-      _ ->
-        :ok
+  defp maybe_clear_reorg_work(st) do
+    if not activation_pending?(st) and st.round_connected == [] and st.mempool_events == [] do
+      %{st | reorg_work: nil}
+    else
+      st
     end
+  end
 
-    %{st | mempool_events: [], reorg_work: nil}
+  defp flush_mempool(%__MODULE__{mempool_events: []} = st), do: st
+
+  defp flush_mempool(st) do
+    tip_hash = Archive.tip(st.a).hash
+
+    if mid_reorg?(st, tip_hash) do
+      st
+    else
+      case st.mempool && GenServer.whereis(st.mempool) do
+        pid when is_pid(pid) ->
+          send(pid, {:mempool_update, tip_hash, Enum.reverse(st.mempool_events)})
+
+        _ ->
+          :ok
+      end
+
+      %{st | mempool_events: []}
+    end
   end
 
   defp mempool_event(%__MODULE__{mempool: nil} = st, _ev), do: st
@@ -1020,52 +1046,97 @@ defmodule Exnode.Chain.State do
     do: %{st | round_connected: [], round_rejected: []}
 
   defp flush_round(st) do
-    Exnode.Shadow.Monitor.round(
-      st.monitor,
-      Enum.reverse(st.round_connected),
-      Enum.reverse(st.round_rejected),
-      Archive.committed_tip(st.a).hash
-    )
+    # If a reorg just finished with its winning tip still uncommitted (while
+    # committed_tip still has work <= reorg_work), commit now so Shadow.Monitor
+    # compares against the winning tip rather than an equal-work tie.
+    st =
+      if st.reorg_work != nil and not activation_pending?(st) and
+           Archive.committed_tip(st.a).hash != Archive.tip(st.a).hash do
+        commit(st)
+      else
+        st
+      end
 
-    %{st | round_connected: [], round_rejected: []}
+    tip_hash = Archive.committed_tip(st.a).hash
+
+    if mid_reorg?(st, tip_hash) do
+      st
+    else
+      Exnode.Shadow.Monitor.round(
+        st.monitor,
+        Enum.reverse(st.round_connected),
+        Enum.reverse(st.round_rejected),
+        tip_hash
+      )
+
+      %{st | round_connected: [], round_rejected: []}
+    end
   end
+
+  defp add_round_rejected(st, hash, raw, {kind, _} = r, duplicate?) do
+    if Outcome.shadow_reportable_rejection?(kind, duplicate?) and
+         not Enum.any?(st.round_rejected, &(elem(&1, 0) == hash)) do
+      %{st | round_rejected: [{hash, raw, r} | st.round_rejected]}
+    else
+      st
+    end
+  end
+
+  defp add_round_rejected(st, _hash, _raw, _r, _duplicate?), do: st
 
   defp do_submit(st, %Block{} = b, %{checked: checked} = opts) do
     hash = b.header.hash
 
     case submission_entry(st, b.header, opts.requested) do
       {:ok, entry, idx} ->
-        with :ok <- check_block_result(checked || check_block(b, st.p)),
-             :ok <- BlockRules.contextual_check_block(b, HeaderIndex.prev(idx, entry), st.p, idx) do
-          st = hold(st, hash, b)
-          st = %{st | checked: MapSet.put(st.checked, hash)}
+        case run_submit_checks(b, entry, idx, checked, st.p) do
+          :ok ->
+            st = hold(st, hash, b)
+            st = %{st | checked: MapSet.put(st.checked, hash)}
 
-          if opts.defer do
-            st =
-              if is_pid(opts.source),
-                do: %{st | sources: Map.put(st.sources, hash, opts.source)},
-                else: st
+            if opts.defer do
+              st =
+                if is_pid(opts.source),
+                  do: %{st | sources: Map.put(st.sources, hash, opts.source)},
+                  else: st
 
-            {{:ok, :stored}, queue_drive(st)}
-          else
-            {:connect, st}
-          end
-        else
-          {:check_block, reason} ->
-            {{:error, reason}, st}
+              {{:ok, :stored}, queue_drive(st)}
+            else
+              {:connect, st}
+            end
 
-          {:error, {:mutated, _} = reason} ->
-            {{:error, reason}, st}
+          {:error, stage, {kind, _} = reason} ->
+            cond do
+              Outcome.quarantine?(kind) ->
+                crash = {:crash, {:error, %Scripts.LocalError{reason: reason}}, []}
+                # Durably persist the `:poisoned` mark before staging raw bytes in `:pending`,
+                # so a fault/crash cannot leave an unchecked block in `:pending` without quarantine.
+                st = quarantine_block(st, entry, b, crash)
 
-          {:error, {_result, _r} = reason} ->
-            fail_submitted(st, hash, reason)
+                if is_binary(b.raw),
+                  do: :ok = KV.write(st.staging_kv, [{:put, :pending, hash, b.raw}], sync: false)
+
+                {{:error, reason}, st}
+
+              Outcome.header_invalidation?(stage, kind) ->
+                fail_submitted(st, hash, b.raw, reason)
+
+              true ->
+                {{:error, reason}, add_round_rejected(st, hash, b.raw, reason, false)}
+            end
         end
 
       {:ok, :duplicate} = reply ->
+        # A mutated duplicate (e.g. a peer re-sending the current tip with
+        # corrupted txs) is rejected back to the caller, never invalidated and
+        # never sent to Shadow.Monitor as a consensus rejection.
         case checked || check_block(b, st.p) do
           :ok -> {reply, st}
           {:error, reason} -> {{:error, reason}, st}
         end
+
+      {:error, reason} = reply ->
+        {reply, add_round_rejected(st, hash, b.raw, reason, false)}
 
       reply ->
         {reply, st}
@@ -1101,9 +1172,6 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp check_block_result(:ok), do: :ok
-  defp check_block_result({:error, reason}), do: {:check_block, reason}
-
   defp min_pow_checked?(idx, header, tip_entry, p) do
     case HeaderIndex.lookup(idx, header.prev_hash) do
       nil ->
@@ -1130,29 +1198,124 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp fail_submitted(st, hash, reason) do
-    st = invalidate_headers(st, hash)
-    {{:error, reason}, unhold_failed(st)}
+  defp run_submit_checks(b, entry, idx, checked, p) do
+    case checked || check_block(b, p) do
+      :ok ->
+        case BlockRules.contextual_check_block(b, HeaderIndex.prev(idx, entry), p, idx) do
+          :ok -> :ok
+          {:error, reason} -> {:error, :contextual, reason}
+        end
+
+      {:error, reason} ->
+        {:error, :check_block, reason}
+    end
+  end
+
+  defp fail_submitted(st, hash, raw, reason) do
+    st =
+      st
+      |> invalidate_headers(hash)
+      |> unhold_failed()
+      |> add_round_rejected(hash, raw, reason, false)
+
+    {{:error, reason}, st}
   end
 
   defp invalidate_headers(st, hash) do
     failed = Headers.invalidate_entries(st.headers, hash, Archive.tip(st.a).hash)
 
     if split_store?(st) and failed != [] do
-      new_count =
-        Enum.reduce(failed, st.canonical_headers_count, fn e, acc ->
-          if KV.get(st.kv, :headers, e.hash) == :not_found, do: acc + 1, else: acc
-        end)
-
-      ops =
-        Headers.canonical_ops(failed) ++
-          [{:put, :meta, Headers.headers_count_key(), <<new_count::32>>}]
-
+      idx = Headers.index(st.headers)
+      {ops, new_count} = canonical_header_ops(st, idx, failed)
       :ok = KV.write(st.kv, ops, sync: true)
       st = take_snapshot_and_prune(st, st.a)
       %{st | canonical_headers_count: new_count}
     else
       st
+    end
+  end
+
+  # Builds canonical `:headers` ops + exact `"headers_count"` update for
+  # `entries`, automatically closing over any ancestor headers above genesis
+  # that are not yet present in canonical `:headers` (preventing `:missing_parent`
+  # in `Headers.load_canonical/2` on restart when a side-fork header is
+  # invalidated before its ancestors were committed).
+  #
+  # IBD fast path: when canonical `:headers` holds only the active chain up to
+  # `committed_tip.height` (no side-fork headers) and `entries` form a chain
+  # strictly above `committed_tip`, every entry is guaranteed new and ancestor-
+  # closed back to `committed_tip` — avoiding bottommost-level SST miss probes
+  # on `:headers` (`optimize_filters_for_hits: true`).
+  defp canonical_header_ops(st, _idx, []), do: {[], st.canonical_headers_count}
+
+  defp canonical_header_ops(st, idx, entries) do
+    initial = Map.new(entries, &{&1.hash, &1})
+    committed_tip = Archive.committed_tip(st.a)
+
+    linear_new_chain? =
+      st.canonical_headers_count == committed_tip.height and
+        Enum.all?(entries, fn e ->
+          e.height > committed_tip.height and
+            (e.prev_hash == committed_tip.hash or Map.has_key?(initial, e.prev_hash))
+        end)
+
+    {all_entries, added} =
+      if linear_new_chain? do
+        {Map.values(initial), map_size(initial)}
+      else
+        {closed, added_ancestors} =
+          close_canonical_ancestors(st.kv, idx, initial, Map.values(initial), 0)
+
+        initial_hashes = Map.keys(initial)
+
+        existing_initial =
+          st.kv
+          |> KV.multi_get(:headers, initial_hashes)
+          |> Enum.count(&match?({:ok, _}, &1))
+
+        {Map.values(closed), map_size(initial) - existing_initial + added_ancestors}
+      end
+
+    new_count = st.canonical_headers_count + added
+
+    ops =
+      Headers.canonical_ops(all_entries) ++
+        [{:put, :meta, Headers.headers_count_key(), <<new_count::32>>}]
+
+    {ops, new_count}
+  end
+
+  defp close_canonical_ancestors(kv, idx, acc, frontier, added) do
+    parent_hashes =
+      frontier
+      |> Enum.filter(&(&1.height > 1))
+      |> Enum.map(& &1.prev_hash)
+      |> Enum.uniq()
+      |> Enum.reject(&Map.has_key?(acc, &1))
+
+    if parent_hashes == [] do
+      {acc, added}
+    else
+      missing_parents =
+        parent_hashes
+        |> Enum.zip(KV.multi_get(kv, :headers, parent_hashes))
+        |> Enum.flat_map(fn
+          {h, :not_found} ->
+            case HeaderIndex.lookup(idx, h) do
+              nil -> []
+              e -> [e]
+            end
+
+          _ ->
+            []
+        end)
+
+      if missing_parents == [] do
+        {acc, added}
+      else
+        acc = Enum.reduce(missing_parents, acc, &Map.put(&2, &1.hash, &1))
+        close_canonical_ancestors(kv, idx, acc, missing_parents, added + length(missing_parents))
+      end
     end
   end
 
@@ -1175,7 +1338,14 @@ defmodule Exnode.Chain.State do
     t1 = System.monotonic_time(:microsecond)
     Telemetry.cs_time(:turn, t1 - t0)
 
-    st = st |> maybe_commit() |> publish() |> flush_round() |> flush_mempool()
+    st =
+      st
+      |> maybe_commit()
+      |> publish()
+      |> then(&if(state == :more, do: queue_drive(&1), else: &1))
+      |> flush_round()
+      |> flush_mempool()
+      |> maybe_clear_reorg_work()
 
     Telemetry.cs_time(:epilogue, System.monotonic_time(:microsecond) - t1)
 
@@ -1188,7 +1358,7 @@ defmodule Exnode.Chain.State do
     st = note_turn(st, System.monotonic_time(:microsecond) - t0)
 
     case state do
-      :more -> queue_drive(st)
+      :more -> st
       :idle -> answer_waiters(st)
       :waiting -> st
     end
@@ -1197,6 +1367,7 @@ defmodule Exnode.Chain.State do
   defp drive_until_idle(st) do
     {st, state} = turn(st)
     st = maybe_commit(st)
+    parent = List.first(Process.get(:"$ancestors", []))
 
     case state do
       :idle ->
@@ -1208,10 +1379,31 @@ defmodule Exnode.Chain.State do
       :waiting ->
         st =
           receive do
-            {:script_exec, tag, outcome, wstats} -> script_result(st, tag, outcome, wstats)
-            {:prefetch_done, tag, result} -> prefetch_result(st, tag, result)
-            {:archive_prep_done, tag, result} -> archive_prep_result(st, tag, result)
-            {:DOWN, mref, :process, _, reason} = down -> any_down(st, mref, reason, down)
+            {:script_exec, tag, outcome, wstats} ->
+              script_result(st, tag, outcome, wstats)
+
+            {:prefetch_done, tag, result} ->
+              prefetch_result(st, tag, result)
+
+            {:archive_prep_done, tag, result} ->
+              archive_prep_result(st, tag, result)
+
+            {:DOWN, mref, :process, _, reason} = down ->
+              any_down(st, mref, reason, down)
+
+            {:EXIT, ^parent, reason} when parent != nil ->
+              cancel_plan(st, wait?: true)
+              exit(reason)
+
+            {:EXIT, _pid, reason} when reason in [:normal, :shutdown] ->
+              st
+
+            {:EXIT, _pid, {:shutdown, _}} ->
+              st
+
+            {:EXIT, _pid, reason} ->
+              cancel_plan(st, wait?: true)
+              exit(reason)
           end
 
         drive_until_idle(st)
@@ -1272,7 +1464,7 @@ defmodule Exnode.Chain.State do
         fork = HeaderIndex.last_common_ancestor(idx, tip_entry, target)
 
         st =
-          if fork.height < tip_entry.height and st.mempool,
+          if fork.height < tip_entry.height and (st.mempool != nil or st.monitor != nil),
             do: %{st | reorg_work: max(st.reorg_work || 0, tip_entry.chain_work)},
             else: st
 
@@ -1418,7 +1610,7 @@ defmodule Exnode.Chain.State do
     hook = st.test_archive_prep_hook
     launched = System.monotonic_time(:microsecond)
 
-    {_pid, mref} =
+    {pid, mref} =
       spawn_monitor(fn ->
         result =
           try do
@@ -1446,10 +1638,15 @@ defmodule Exnode.Chain.State do
         send(owner, {:archive_prep_done, tag, result})
       end)
 
-    %{item | apre: {:pending, tag, mref}, apre_next: next}
+    %{item | apre: {:pending, tag, pid, mref}, apre_next: next}
   end
 
-  defp await_archive_prep(st, %{ref: ref, state: :ready, apre: {:pending, tag, _}}) do
+  defp await_archive_prep(st, %{
+         ref: ref,
+         state: :ready,
+         failure: nil,
+         apre: {:pending, tag, _, _}
+       }) do
     receive do
       {:archive_prep_done, ^tag, result} ->
         st = archive_prep_result(st, tag, result)
@@ -1463,7 +1660,7 @@ defmodule Exnode.Chain.State do
 
   defp archive_prep_result(st, {:apre, gen, ref} = tag, result) do
     case st.plan do
-      %{gen: ^gen, items: %{^ref => %{apre: {:pending, ^tag, mref}} = item} = items} ->
+      %{gen: ^gen, items: %{^ref => %{apre: {:pending, ^tag, _pid, mref}} = item} = items} ->
         Process.demonitor(mref, [:flush])
 
         {item, us} =
@@ -1495,9 +1692,19 @@ defmodule Exnode.Chain.State do
   defp archive_prep_down(%__MODULE__{plan: %{items: items}} = st, mref, reason)
        when reason != :normal do
     case Enum.find_value(items, fn {ref, i} ->
-           if match?(%{apre: {:pending, _, ^mref}}, i), do: {ref, i}
+           if match?(%{apre: {:pending, _, _, ^mref}}, i), do: {ref, i}
          end) do
       {ref, item} ->
+        case reason do
+          {e, stack} when is_list(stack) ->
+            if Quarantine.host_fault?(:error, e, stack) do
+              :erlang.raise(:error, e, stack)
+            end
+
+          _ ->
+            :ok
+        end
+
         st = put_in(st.plan.items, %{items | ref => %{item | apre: :none}})
         {:ok, queue_drive(update_pstat(st, :archive_prep_down, 1))}
 
@@ -1560,13 +1767,33 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp cancel_plan(%__MODULE__{plan: nil} = st), do: st
+  defp cancel_plan(st, opts \\ [])
+  defp cancel_plan(%__MODULE__{plan: nil} = st, _opts), do: st
 
-  defp cancel_plan(st) do
+  defp cancel_plan(st, opts) do
     plan = st.plan
+    wait? = Keyword.get(opts, :wait?, false)
     refs = Map.keys(plan.items)
     if refs != [], do: ScriptExec.cancel(st.exec, refs)
-    if plan.pf, do: Prefetch.stop(plan.pf)
+    if plan.pf, do: Prefetch.stop(plan.pf, wait?: wait?)
+
+    pending_apre =
+      for {_, %{apre: {:pending, _tag, pid, mref}}} <- plan.items, do: {pid, mref}
+
+    for {pid, _mref} <- pending_apre, do: Process.exit(pid, :kill)
+
+    if wait? do
+      for {_pid, mref} <- pending_apre do
+        receive do
+          {:DOWN, ^mref, :process, _, _} -> :ok
+        after
+          5_000 -> Process.demonitor(mref, [:flush])
+        end
+      end
+    else
+      for {_pid, mref} <- pending_apre, do: Process.demonitor(mref, [:flush])
+    end
+
     %{st | plan: nil}
   end
 
@@ -1662,16 +1889,19 @@ defmodule Exnode.Chain.State do
           try do
             tc = System.monotonic_time(:microsecond)
 
-            with :ok <- unchecked_check_block(st, entry, block),
+            with :ok <- tag_stage(:check_block, unchecked_check_block(st, entry, block)),
                  _ <- add_us(:perf_checkblock_us, tc),
                  :ok <-
-                   BlockRules.contextual_check_block(
-                     block,
-                     HeaderIndex.prev(idx, entry),
-                     st.p,
-                     idx
+                   tag_stage(
+                     :contextual,
+                     BlockRules.contextual_check_block(
+                       block,
+                       HeaderIndex.prev(idx, entry),
+                       st.p,
+                       idx
+                     )
                    ),
-                 :ok <- override(st, block, entry),
+                 :ok <- tag_stage(:connect, override(st, block, entry)),
                  _ <-
                    Process.put(
                      :perf_rules_us,
@@ -1686,7 +1916,7 @@ defmodule Exnode.Chain.State do
                   if(archived, do: [], else: [base_out: spec_out])
 
               tconn = System.monotonic_time(:microsecond)
-              r = Connect.connect_block(st.a, block, entry, st.p, idx, opts)
+              r = tag_stage(:connect, Connect.connect_block(st.a, block, entry, st.p, idx, opts))
 
               Process.put(
                 :perf_connect_us,
@@ -1721,20 +1951,20 @@ defmodule Exnode.Chain.State do
   defp wait_reason(%__MODULE__{plan: %{} = plan} = st) do
     head =
       case peek_head(plan) do
-        {:ok, %{state: :ready, apre: {:pending, _, _}}} -> "apre"
-        {:ok, %{state: s}} -> Atom.to_string(s)
-        :empty -> "empty"
+        {:ok, %{state: :ready, failure: nil, apre: {:pending, _, _, _}}} -> :apre
+        {:ok, %{state: s}} -> s
+        :empty -> :empty
       end
 
     why =
       cond do
-        st.pf_wait_since != nil -> "prefetch"
-        plan.todo == [] or plan.final -> "no_blocks"
-        not admitted?(st) -> "full"
-        true -> "other"
+        st.pf_wait_since != nil -> :prefetch
+        plan.todo == [] or plan.final -> :no_blocks
+        not admitted?(st) -> :full
+        true -> :other
       end
 
-    String.to_atom(head <> "/" <> why)
+    {head, why}
   end
 
   defp wait_reason(_st), do: :no_plan
@@ -1839,6 +2069,9 @@ defmodule Exnode.Chain.State do
           ScriptExec.submit(st.exec, jobs)
           {%{item | state: :scripts, pending: length(chunks), res: %{res | checks: nil}}, false}
         end
+
+      {:error, _stage, _} = err ->
+        {%{item | state: :failed, failure: err}, true}
 
       {:error, _} = err ->
         {%{item | state: :failed, failure: err}, true}
@@ -1982,16 +2215,22 @@ defmodule Exnode.Chain.State do
             archive_crashed(st, item, crash)
         end
 
+      {:error, stage, reason} ->
+        st = cancel_plan(st)
+
+        {:failed,
+         %{fail_block(st, item.entry, item.block, stage, {:error, reason}) | retarget: true}}
+
       {:error, _} = err ->
         st = cancel_plan(st)
-        {:failed, %{fail_block(st, item.entry, item.block, err) | retarget: true}}
+        {:failed, %{fail_block(st, item.entry, item.block, :connect, err) | retarget: true}}
 
       {:invalid, reason} ->
         st = cancel_plan(st)
 
         {:failed,
          %{
-           fail_block(st, item.entry, item.block, {:error, {:consensus, reason}})
+           fail_block(st, item.entry, item.block, :connect, {:error, {:consensus, reason}})
            | retarget: true
          }}
 
@@ -2051,7 +2290,7 @@ defmodule Exnode.Chain.State do
               {:error, r} ->
                 if Map.has_key?(st.rejected_seen, hash),
                   do: st,
-                  else: %{st | round_rejected: [{hash, raw, r} | st.round_rejected]}
+                  else: add_round_rejected(st, hash, raw, r, false)
 
               _ ->
                 st
@@ -2065,7 +2304,7 @@ defmodule Exnode.Chain.State do
           st
       end)
 
-    %{st | current_blocks: %{}, rejected_seen: %{}} |> flush_round()
+    %{st | current_blocks: %{}, rejected_seen: %{}} |> flush_round() |> maybe_clear_reorg_work()
   end
 
   defp submit_outcome(st, hash) do
@@ -2170,19 +2409,19 @@ defmodule Exnode.Chain.State do
         end
 
       old = Archive.tip(st.a).hash
-
       # Keep active_gen odd across disconnect_tip (including its KV write) because
       # disconnect_tip lowers committed_live/onchain before deleting spend records
       # from KV, so readers must stay out until the whole disconnect completes.
       a =
         View.with_active_mutation(st.view, fn ->
           {a, _id} = Archive.disconnect_tip(st.a)
-          note_durable(a)
+          a = note_durable(a, st.durable_epoch)
           View.publish(st.view, a)
           a
         end)
 
       st = take_snapshot_and_prune(st, a)
+      if st.a != a, do: View.put_committed(st.view, st.a)
       notify(st, {:block_disconnected, old})
       disconnect_to(%{st | disconnected: MapSet.put(st.disconnected, old)}, fork)
     else
@@ -2288,12 +2527,16 @@ defmodule Exnode.Chain.State do
     if n >= st.batch_blocks or bytes >= st.batch_bytes, do: commit(st), else: st
   end
 
-  defp fail_block(st, entry, block, {:error, {result_kind, reason} = r}) do
+  defp tag_stage(_stage, :ok), do: :ok
+  defp tag_stage(_stage, {:ok, _} = ok), do: ok
+  defp tag_stage(stage, {:error, reason}), do: {:error, stage, reason}
+
+  defp fail_block(st, entry, block, stage, {:error, {result_kind, reason} = r}) do
     Logger.warning("block #{Hash.to_hex(entry.hash)} at #{entry.height} invalid: #{reason}")
     st = commit(st)
 
     st =
-      if result_kind != :mutated,
+      if Outcome.header_invalidation?(stage, result_kind),
         do: invalidate_headers(st, entry.hash),
         else: st
 
@@ -2301,13 +2544,13 @@ defmodule Exnode.Chain.State do
     {source, sources} = Map.pop(st.sources, entry.hash)
     if is_pid(source), do: send(source, {:block_checked, entry.hash, {:error, r}})
     st = unhold(%{st | sources: sources}, entry.hash) |> unhold_failed()
+    st = add_round_rejected(st, entry.hash, block.raw, r, false)
 
     %{
       st
       | disconnected: MapSet.delete(st.disconnected, entry.hash),
         checked: MapSet.delete(st.checked, entry.hash),
         last_failure: r,
-        round_rejected: [{entry.hash, block.raw, r} | st.round_rejected],
         rejected_seen:
           if(st.waiters == [],
             do: st.rejected_seen,

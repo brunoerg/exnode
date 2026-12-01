@@ -164,10 +164,28 @@ defmodule Exnode.Replay.Seed do
     File.mkdir_p!(dest)
 
     for sub <- ["index", "archive"] do
-      {_, 0} =
-        System.cmd("cp", ["-a", "--reflink=auto", Path.join(seed, sub), Path.join(dest, sub)])
+      copy_tree!(Path.join(seed, sub), Path.join(dest, sub))
     end
 
     System.monotonic_time(:millisecond) - t0
+  end
+
+  defp copy_tree!(src, dst) do
+    case :os.type() do
+      {:unix, :darwin} ->
+        case System.cmd("cp", ["-a", "-c", src, dst], stderr_to_stdout: true) do
+          {_, 0} ->
+            :ok
+
+          _ ->
+            File.rm_rf!(dst)
+            {_, 0} = System.cmd("cp", ["-a", src, dst])
+        end
+
+      _ ->
+        {_, 0} = System.cmd("cp", ["-a", "--reflink=auto", src, dst])
+    end
+
+    :ok
   end
 end

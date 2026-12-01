@@ -36,7 +36,7 @@ defmodule Exnode.P2P.PeerServingTest do
 
   setup %{tmp_dir: dir, bs: bs} do
     node = TestNode.start(dir, block_filter_index: true, peer_block_filters: true)
-    for b <- bs, do: {:ok, :connected} = State.submit_block(node.n.chain_state, b)
+    TestNode.load_chain(node, bs)
     State.commit_now(node.n.chain_state)
     :ok = Index.sync_to(node.n.filter_index, List.last(bs).header.hash)
     %{n: node.n}
@@ -112,7 +112,7 @@ defmodule Exnode.P2P.PeerServingTest do
           {b, b.header}
         end)
 
-      for b <- extra, do: {:ok, :connected} = State.submit_block(n.chain_state, b)
+      TestNode.load_chain(n, extra)
       State.commit_now(n.chain_state)
       all = bs ++ extra
       limited = Message.service(:network_limited) ||| Message.service(:witness)

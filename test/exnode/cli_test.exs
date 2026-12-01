@@ -110,4 +110,52 @@ defmodule Exnode.CLITest do
     assert code3 == 0
     assert out3 =~ "closed cleanly; nothing to restore"
   end
+
+  test "reconsider on canonical store acquires/releases guard cleanly and keeps exact poisoned_count for unknown/duplicate hashes",
+       %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    idx_dir = Path.join(chain_dir, "index")
+    {:ok, kv} = KV.open(idx_dir, mode: :canonical)
+    h1 = <<1::256>>
+    h2 = <<2::256>>
+    unknown = <<3::256>>
+
+    :ok =
+      KV.write(
+        kv,
+        [
+          {:put, :poisoned, h1, :erlang.term_to_binary(%{height: 1, error: :crash1})},
+          {:put, :poisoned, h2, :erlang.term_to_binary(%{height: 2, error: :crash2})},
+          {:put, :meta, "poisoned_count", <<2::32>>}
+        ],
+        sync: true
+      )
+
+    KV.close(kv)
+
+    # Clearing an unknown hash + duplicate known hash must leave exact poisoned_count == 1!
+    h1_hex = Exnode.Crypto.Hash.to_hex(h1)
+    unk_hex = Exnode.Crypto.Hash.to_hex(unknown)
+
+    ExUnit.CaptureIO.capture_io(fn ->
+      Exnode.CLI.reconsider(["--chain", "regtest", "--datadir", dir, unk_hex, h1_hex, h1_hex])
+    end)
+
+    assert Exnode.Store.Guard.inspect_lock(chain_dir) == :clean
+    {:ok, kv2} = KV.open(idx_dir, mode: :canonical)
+    assert KV.get(kv2, :meta, "poisoned_count") == {:ok, <<1::32>>}
+    assert KV.get(kv2, :poisoned, h1) == :not_found
+    assert {:ok, _} = KV.get(kv2, :poisoned, h2)
+    KV.close(kv2)
+
+    # Malformed hash argument must fail BEFORE acquiring flush.lock, leaving the canonical store clean.
+    {out, code} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':reconsider([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"not-a-valid-hash">>])|
+      )
+
+    assert code == 1
+    assert out =~ "invalid block hash"
+    assert Exnode.Store.Guard.inspect_lock(chain_dir) == :clean
+  end
 end

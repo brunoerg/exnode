@@ -71,26 +71,34 @@ defmodule Exnode.P2P.AddrMan do
   @doc "The cached `getaddr` answer for a requester on `network` (Core `GetAddresses`)."
   def addr_response(server, network), do: GenServer.call(server, {:addr_response, network}, 5_000)
 
-  def size(server), do: GenServer.call(server, :size, 5_000)
+  def size(server), do: size(server, :all, 5_000)
 
   @doc "Entries (new and tried) on one network, e.g. `:ipv4` (Core `AddrMan::Size(net)`)."
-  def size(server, net), do: GenServer.call(server, {:size, net}, 5_000)
+  def size(server, net) when is_atom(net), do: size(server, net, 5_000)
+
+  @doc false
+  def size(server, :all, timeout), do: GenServer.call(server, :size, timeout)
+
+  def size(server, net, timeout) when is_atom(net),
+    do: GenServer.call(server, {:size, net}, timeout)
+
   def find_entry(server, key), do: GenServer.call(server, {:find_entry, key}, 5_000)
 
   @doc "Writes peers.dat now."
   def dump(server), do: GenServer.call(server, :dump, 5_000)
 
   @doc "Resolves DNS seeds (A and AAAA) and adds the results, with each seed's name as their source (Core ThreadDNSAddressSeed)."
-  def seed_from_dns(server, seeds, port) do
+  def seed_from_dns(server, seeds, port, clock \\ nil) do
     total =
       for seed <- seeds, reduce: 0 do
         n ->
           host = String.trim_trailing(seed, ".")
+          now = Exnode.Clock.now(clock)
 
           addrs =
             for type <- [:a, :aaaa],
                 ip <- :inet_res.lookup(String.to_charlist(host), :in, type, timeout: 5000),
-                do: dns_seed_addr(ip, port, System.os_time(:second))
+                do: dns_seed_addr(ip, port, now)
 
           add(server, addrs, {:internal, host})
           n + length(addrs)

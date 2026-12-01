@@ -23,15 +23,15 @@ defmodule Exnode.Index.Scripthash do
   use GenServer
   require Logger
 
-  alias Exnode.Archive
+  alias Exnode.{Archive, StorageError}
   alias Exnode.Chain.State, as: ChainState
-  alias Exnode.Index.Follower
+  alias Exnode.Index.{Follower, Server}
   alias Exnode.Node.Runtime
-  alias Exnode.Store.{Guard, KV, Snapshot}
+  alias Exnode.Store.KV
 
   @cf :scripthash
   @tick_ms 200
-  @snapshot_interval_ms 60_000
+  @history_retries 4
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
 
@@ -46,6 +46,17 @@ defmodule Exnode.Index.Scripthash do
   """
   def history(server, sh) do
     kv = kv(server)
+    read_history_verified(server, kv, sh, @history_retries)
+  end
+
+  # Cross-checks the scanned row count against persisted per-script totals
+  # using a writer seqlock (`seq`, odd during write / even when quiescent) so
+  # concurrent reorgs — including A -> B -> A transitions returning to the same
+  # tip hash — and independent Scripthash restarts (which publish a fresh seq
+  # reference) retry cleanly instead of tripping a false storage fault.
+  defp read_history_verified(server, kv, sh, retries) do
+    seq1 = write_seq(server)
+    g1 = read_seq(seq1)
     tip1 = Follower.tip(kv, @cf)
 
     rows =
@@ -54,14 +65,44 @@ defmodule Exnode.Index.Scripthash do
       |> Enum.reject(&is_nil/1)
       |> Enum.reverse()
 
-    verify_scan_count!(kv, sh, tip1, length(rows))
-    rows
+    case verify_scan_count(kv, sh, length(rows)) do
+      :ok ->
+        rows
+
+      {:mismatch, scanned, expected} ->
+        seq2 = write_seq(server)
+        g2 = read_seq(seq2)
+        tip2 = Follower.tip(kv, @cf)
+
+        concurrent_write? =
+          seq1 != seq2 or
+            (seq1 != nil and (rem(g1, 2) == 1 or g1 != g2)) or
+            tip1 != tip2
+
+        cond do
+          concurrent_write? and retries > 0 ->
+            read_history_verified(server, kv, sh, retries - 1)
+
+          concurrent_write? ->
+            rows
+
+          seq1 == nil and retries > 0 ->
+            # Unnamed server fallback without seqlock: re-verify once to avoid
+            # an A -> B -> A false positive before latching.
+            read_history_verified(server, kv, sh, 0)
+
+          true ->
+            StorageError.raise_and_latch!(
+              kv.guard,
+              :scripthash,
+              {:scripthash_scan_count_mismatch, scanned, expected},
+              "scripthash scan returned #{scanned} row(s), expected #{expected}"
+            )
+        end
+    end
   end
 
-  # Cross-check scanned row count against persisted per-script totals when
-  # the index tip did not advance concurrently (defense-in-depth against silent
-  # iterator truncation).
-  defp verify_scan_count!(kv, sh, tip1, scanned) do
+  defp verify_scan_count(kv, sh, scanned) do
     if KV.get(kv, @cf, "totals") == {:ok, <<1>>} do
       [funded, spent] =
         kv
@@ -72,17 +113,19 @@ defmodule Exnode.Index.Scripthash do
         end)
 
       expected = funded + spent
-
-      if scanned != expected and Follower.tip(kv, @cf) == tip1 do
-        Exnode.StorageError.raise_and_latch!(
-          kv.guard,
-          :scripthash,
-          {:scripthash_scan_count_mismatch, scanned, expected},
-          "scripthash scan returned #{scanned} row(s), expected #{expected}"
-        )
-      end
+      if scanned == expected, do: :ok, else: {:mismatch, scanned, expected}
+    else
+      :ok
     end
   end
+
+  defp write_seq(server) when is_atom(server),
+    do: Runtime.get_handle({__MODULE__, :seq, server}, nil)
+
+  defp write_seq(_server), do: nil
+
+  defp read_seq(nil), do: 0
+  defp read_seq(ref), do: :atomics.get(ref, 1)
 
   @doc """
   The confirmed outputs of `sh` not spent in its history, in chain order:
@@ -196,15 +239,7 @@ defmodule Exnode.Index.Scripthash do
     |> Enum.reject(&is_nil/1)
   end
 
-  # The index's KV handle, published at init (no call into the process).
-  defp kv(server) when is_atom(server) do
-    case Runtime.get_handle({__MODULE__, server}, nil) do
-      nil -> GenServer.call(server, :kv, 5_000)
-      kv -> kv
-    end
-  end
-
-  defp kv(server), do: GenServer.call(server, :kv, 5_000)
+  defp kv(server), do: Server.kv(__MODULE__, server)
 
   defp row(
          {<<_::binary-size(32), h::32, pos::32, 0, vout::32>>,
@@ -257,36 +292,11 @@ defmodule Exnode.Index.Scripthash do
 
   @impl true
   def init(opts) do
+    st = Server.init_store(__MODULE__, opts, &Runtime.scripthash_kv/1)
+    write_seq = :atomics.new(1, signed: false)
+    if name = opts[:name], do: Runtime.put_handle({__MODULE__, :seq, name}, write_seq)
     send(self(), :tick)
-
-    kv =
-      case Keyword.fetch(opts, :kv) do
-        {:ok, kv} -> kv
-        :error -> Runtime.scripthash_kv(Keyword.fetch!(opts, :node_name))
-      end
-
-    store_dir = Keyword.get(opts, :store_dir)
-    snapshots? = Keyword.get(opts, :snapshots, true) and store_dir != nil
-
-    if store_dir != nil do
-      Process.flag(:trap_exit, true)
-      Guard.clear_clean_close!(kv.guard)
-    end
-
-    # Readers scan in their own process (`history/2`).
-    if name = opts[:name], do: Runtime.put_handle({__MODULE__, name}, kv)
-
-    {:ok,
-     %{
-       kv: kv,
-       store_dir: store_dir,
-       snapshots: snapshots?,
-       chain_state: Keyword.fetch!(opts, :chain_state),
-       waiters: [],
-       stats: %{},
-       dirty_since_snap: false,
-       last_snap_ms: System.monotonic_time(:millisecond)
-     }}
+    {:ok, Map.merge(st, %{stats: %{}, write_seq: write_seq, name: opts[:name]})}
   end
 
   @impl true
@@ -310,25 +320,30 @@ defmodule Exnode.Index.Scripthash do
     tip_before = Follower.tip(st.kv, @cf)
 
     {result, backfilled?} =
-      try do
+      Server.run_tick("scripthash index", st.chain_state, {:done, false}, fn ->
         bf = backfill_totals(st.kv) == :wrote
-        {Follower.sync(st.kv, @cf, st.chain_state, &connect/3, &disconnect/3), bf}
-      rescue
-        e in [Exnode.StorageError, Exnode.Store.KV.Error] ->
-          reraise e, __STACKTRACE__
-      catch
-        :exit, {:noproc, _} ->
-          {:done, false}
 
-        kind, reason ->
-          if ChainState.view(st.chain_state) != nil,
-            do: Logger.warning("scripthash index: #{inspect(kind)} #{inspect(reason, limit: 5)}")
+        res =
+          Follower.sync(
+            st.kv,
+            @cf,
+            st.chain_state,
+            &connect/3,
+            &disconnect(st.kv, &1, &2, &3),
+            st.write_seq
+          )
 
-          {:done, false}
-      end
+        {res, bf}
+      end)
 
     wrote? = backfilled? or Follower.tip(st.kv, @cf) != tip_before
-    st = maybe_snapshot(%{st | dirty_since_snap: st.dirty_since_snap or wrote?}, result)
+
+    st =
+      Server.maybe_snapshot(
+        %{st | dirty_since_snap: st.dirty_since_snap or wrote?},
+        @cf,
+        result == :done
+      )
 
     waiters =
       Enum.reject(st.waiters, fn {h, from} ->
@@ -339,54 +354,12 @@ defmodule Exnode.Index.Scripthash do
     {:noreply, take_work(%{st | waiters: waiters})}
   end
 
-  def handle_info({:EXIT, _pid, reason}, st) do
-    if reason in [:normal, :shutdown], do: {:noreply, st}, else: {:stop, reason, st}
-  end
+  def handle_info({:EXIT, _pid, reason}, st), do: Server.handle_exit(reason, st)
 
   @impl true
-  def terminate(reason, %{store_dir: dir} = st) when dir != nil do
-    if reason in [:normal, :shutdown] and not Guard.faulted?(st.kv.guard) do
-      try do
-        :ok = KV.sync_wal!(st.kv)
-
-        if st.snapshots and
-             (st.dirty_since_snap or
-                match?(
-                  {:error, :no_valid_snapshot},
-                  Snapshot.latest_valid(Snapshot.snapshots_dir(dir))
-                )) do
-          :ok = Snapshot.take_derived!(st.kv, dir)
-        end
-
-        Guard.mark_clean_close!(st.kv.guard)
-      catch
-        kind, err ->
-          Logger.warning(
-            "scripthash index clean close failed (retaining flush.lock): #{inspect(kind)} #{inspect(err, limit: 5)}"
-          )
-      end
-    end
-
-    :ok
-  end
-
-  def terminate(_reason, _st), do: :ok
-
-  # Sole writer of `derived/scripthash/`: take a quiescent snapshot between
-  # batches once caught up or after `@snapshot_interval_ms`.
-  defp maybe_snapshot(%{snapshots: false} = st, _result), do: st
-  defp maybe_snapshot(%{dirty_since_snap: false} = st, _result), do: st
-
-  defp maybe_snapshot(%{store_dir: dir} = st, result) do
-    now = System.monotonic_time(:millisecond)
-
-    if result == :done or now - st.last_snap_ms >= @snapshot_interval_ms do
-      :ok = KV.sync_wal!(st.kv)
-      :ok = Snapshot.take_derived!(st.kv, dir)
-      %{st | dirty_since_snap: false, last_snap_ms: now}
-    else
-      st
-    end
+  def terminate(reason, st) do
+    if st.name, do: Runtime.delete_handle({__MODULE__, :seq, st.name})
+    Server.terminate_store("scripthash index", @cf, reason, st)
   end
 
   @counters [:sh_blocks, :sh_outputs, :sh_undo, :sh_materialize_us, :sh_spent_us, :sh_rows_us]
@@ -442,11 +415,19 @@ defmodule Exnode.Index.Scripthash do
     for({k, v} <- rows, do: kv(:put, k, v)) ++ total_ops(rows, 1)
   end
 
-  # The block's rows deleted, and taken off the totals.
-  defp disconnect(height, hash, reader) do
+  # The block's rows deleted, and taken off the totals. A missing block in the
+  # archive during rewind means the derived index is ahead of or diverged from
+  # the canonical archive (e.g. an unreconciled restore): never silently skip
+  # deleting rows, which would permanently strand rows and double-count totals.
+  defp disconnect(kv, height, hash, reader) do
     case Archive.block_id(reader, hash) do
       nil ->
-        []
+        StorageError.raise_and_latch!(
+          kv.guard,
+          :scripthash,
+          {:missing_disconnect_block, height, hash},
+          "scripthash rewind at height #{height}: block missing from canonical archive"
+        )
 
       id ->
         rows = rows_for(height, id, reader)
@@ -598,17 +579,21 @@ defmodule Exnode.Index.Scripthash do
         if pos == 0 do
           {funding, rest}
         else
-          {spending, rest} = spending_keys(height, pos, txid, prevouts, rest, 0, [])
+          {spending, rest} =
+            spending_keys(reader.kv.guard, height, pos, txid, prevouts, rest, 0, [])
+
           {funding ++ spending, rest}
         end
       end)
 
-    if rest != [],
-      do:
-        raise(
-          ArgumentError,
-          "block #{id} at #{height}: more spent outputs than non-coinbase inputs"
-        )
+    if rest != [] do
+      StorageError.raise_and_latch!(
+        reader.kv.guard,
+        :archive,
+        {:undo_count_mismatch, id, height, :extra_spent},
+        "block #{id} at #{height}: more spent outputs than non-coinbase inputs"
+      )
+    end
 
     bump(:sh_blocks, 1)
     bump(:sh_undo, length(spent))
@@ -619,19 +604,34 @@ defmodule Exnode.Index.Scripthash do
     ops
   end
 
-  defp spending_keys(_height, _pos, _txid, [], rest, _vin, acc), do: {Enum.reverse(acc), rest}
+  defp spending_keys(_guard, _height, _pos, _txid, [], rest, _vin, acc),
+    do: {Enum.reverse(acc), rest}
 
-  defp spending_keys(height, pos, txid, [{ph, pi} | ins], [{value, spk} | rest], vin, acc) do
+  defp spending_keys(
+         guard,
+         height,
+         pos,
+         txid,
+         [{ph, pi} | ins],
+         [{value, spk} | rest],
+         vin,
+         acc
+       ) do
     k =
       {<<scripthash(spk)::binary, height::32, pos::32, 1, vin::32>>,
        <<txid::binary, ph::binary, pi::32, value::64>>}
 
-    spending_keys(height, pos, txid, ins, rest, vin + 1, [k | acc])
+    spending_keys(guard, height, pos, txid, ins, rest, vin + 1, [k | acc])
   end
 
-  defp spending_keys(height, pos, _txid, [_ | _], [], _vin, _acc),
-    do:
-      raise(ArgumentError, "tx #{pos} at #{height}: fewer spent outputs than non-coinbase inputs")
+  defp spending_keys(guard, height, pos, _txid, [_ | _], [], _vin, _acc) do
+    StorageError.raise_and_latch!(
+      guard,
+      :archive,
+      {:undo_count_mismatch, height, pos, :fewer_spent},
+      "tx #{pos} at #{height}: fewer spent outputs than non-coinbase inputs"
+    )
+  end
 
   defp kv(:put, k, v), do: {:put, @cf, k, v}
   defp kv(:delete, k, _v), do: {:delete, @cf, k}

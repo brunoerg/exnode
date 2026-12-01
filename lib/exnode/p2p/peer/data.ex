@@ -84,6 +84,7 @@ defmodule Exnode.P2P.Peer.Data do
     :target,
     :conn,
     :handshake,
+    :paused_flag,
     proto: nil,
     trace: []
   ]

@@ -193,6 +193,9 @@ defmodule Exnode.Chain.Telemetry do
 
   defp ms(us), do: div(us, 1000)
 
+  defp format_wait_key({h, w}), do: "#{h}/#{w}"
+  defp format_wait_key(k), do: to_string(k)
+
   defp cs_line(m, window_us, probe) do
     cbs = for {{:cb, k}, {n, us}} <- m, do: {k, n, us}
     busy = Enum.reduce(cbs, 0, fn {_, _, us}, acc -> acc + us end)
@@ -206,7 +209,7 @@ defmodule Exnode.Chain.Telemetry do
     waits =
       for({{:wait, k}, {n, us}} <- m, do: {k, n, us})
       |> Enum.sort_by(&(-elem(&1, 2)))
-      |> Enum.map_join(" ", fn {k, n, us} -> "#{k} #{div(us, 1000)}ms/#{n}" end)
+      |> Enum.map_join(" ", fn {k, n, us} -> "#{format_wait_key(k)} #{div(us, 1000)}ms/#{n}" end)
 
     gaps_for =
       for({{:gap_for, k}, {n, us}} <- m, do: {k, n, us})

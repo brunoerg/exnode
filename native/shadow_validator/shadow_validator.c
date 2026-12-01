@@ -159,7 +159,9 @@ int main(int argc, char **argv) {
     btck_logging_disable();
 
     btck_ChainParameters *params = btck_chain_parameters_create(chain_type);
+    if (!params) { fprintf(stderr, "chain parameters create failed\n"); return 1; }
     btck_ContextOptions *copts = btck_context_options_create();
+    if (!copts) { btck_chain_parameters_destroy(params); fprintf(stderr, "context options create failed\n"); return 1; }
     btck_context_options_set_chainparams(copts, params);
 
     btck_NotificationInterfaceCallbacks notif;

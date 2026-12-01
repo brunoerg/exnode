@@ -58,21 +58,30 @@ defmodule Exnode.Mempool.MaintenanceTest do
     for b <- blocks, do: {:ok, :connected} = State.submit_block(cs, b)
     coins = for b <- Enum.take(blocks, 110), do: {hd(b.txs).txid, 0, 50 * 100_000_000}
 
-    start_mp = fn policy ->
-      {:ok, mp} =
-        Mempool.start_link(
-          name: name,
-          chain_state: cs,
-          headers: hs,
-          params: @p,
-          policy: policy,
-          clock: fn -> Agent.get(clock, & &1) end
-        )
+    start_mp_with = fn extra_opts ->
+      base_opts = [
+        name: name,
+        chain_state: cs,
+        headers: hs,
+        params: @p,
+        policy: [],
+        clock: fn -> Agent.get(clock, & &1) end
+      ]
 
+      {:ok, mp} = Mempool.start_link(Keyword.merge(base_opts, extra_opts))
       mp
     end
 
-    %{cs: cs, coins: coins, start_mp: start_mp, clock: clock, last: List.last(blocks)}
+    start_mp = fn policy -> start_mp_with.(policy: policy) end
+
+    %{
+      cs: cs,
+      coins: coins,
+      start_mp: start_mp,
+      start_mp_with: start_mp_with,
+      clock: clock,
+      last: List.last(blocks)
+    }
   end
 
   test "trim evicts the lowest-feerate chunk, bumps the rolling min fee, and it decays", %{
@@ -406,6 +415,36 @@ defmodule Exnode.Mempool.MaintenanceTest do
     assert Mempool.size(mp) == n
     views = count_views(cs, mp)
     assert views < 5, "#{views} mempool_view calls"
+  end
+
+  test "a reorg re-add routes script verification through the configured verify callback",
+       %{cs: cs, coins: coins, start_mp_with: start_mp_with, last: last} do
+    parent = self()
+
+    verify = fn raw, spent, flags ->
+      send(parent, {:reorg_verify_called, raw})
+      Exnode.Kernel.verify_tx_all(raw, spent, flags)
+    end
+
+    mp = start_mp_with.(verify: verify)
+
+    cb = fn h, value ->
+      fn extra, wit -> BB.coinbase_with(h, 0, outputs: [{value, @spk} | extra], witness: wit) end
+    end
+
+    p = spend(Enum.at(coins, 0), 1_000)
+    b121 = BB.build_segwit(last.header, cb.(121, 50 * 100_000_000 + 1_000), [p])
+    {:ok, :connected} = State.submit_block(cs, b121)
+    :ok = Mempool.sync_to(mp, b121.header.hash)
+
+    f121 = BB.build_segwit(last.header, cb.(121, 49 * 100_000_000), [])
+    f122 = BB.build_segwit(f121.header, cb.(122, 49 * 100_000_000), [])
+    for b <- [f121, f122], do: {:ok, _} = State.submit_block(cs, b)
+    :ok = Mempool.sync_to(mp, f122.header.hash)
+
+    assert Mempool.has?(mp, p.txid)
+    raw = p.raw
+    assert_received {:reorg_verify_called, ^raw}
   end
 
   defp collect_updates(mp) do

@@ -15,7 +15,7 @@ defmodule Exnode.Store.Guard do
     `Exnode.StorageError` (`{:store_faulted, info}`).
   * **Clean release only**: `release_clean!/1` removes `flush.lock` (and
     fsyncs its directory) only when no fault has been latched and the store's
-    writers completed a clean close (`chain_closed_clean?/1`). On any fault or
+    writers completed a clean close (`clean_close_ready?/1`). On any fault or
     unclean exit, `flush.lock` remains on disk so the store can only be
     restored from a quiescent snapshot or resynced from the network.
   """
@@ -26,15 +26,52 @@ defmodule Exnode.Store.Guard do
   @tag "exnode-flush-lock"
   @version 1
 
-  # Atomic slots:
-  #   1: fault latched (0 = healthy, 1 = faulted; monotonic 0 -> 1)
-  #   2: clean close prepared by primary writer (0 = no, 1 = yes)
-  @slot_fault 1
-  @slot_clean 2
+  # Single atomic state-machine word (makes faulted + clean_closed unrepresentable):
+  #   0 = :open         (active; clean release forbidden until mark_clean_close!)
+  #   1 = :clean_closed (primary writer closed cleanly; ready to unlink flush.lock)
+  #   2 = :faulted      (absorbing terminal fault state; never cleared in-process)
+  @state_open 0
+  @state_clean_closed 1
+  @state_faulted 2
 
   defstruct [:dir, :lock_path, :state, :info_tab, :on_fault, :name]
 
+  @type lock_state :: :clean | {:dirty, map()} | {:faulted, map()} | {:corrupt_lock, term()}
+  @type guard_state :: :open | :clean_closed | :faulted
+  @type guard_event :: :mark_clean | :clear_clean | :latch_fault
+  @type release_outcome :: :release | {:keep, :unclean | :faulted}
   @type t :: %__MODULE__{}
+
+  @doc "Pure state transition table for an acquired guard (`:faulted` is absorbing)."
+  @spec transition(guard_state(), guard_event()) :: guard_state()
+  def transition(:open, :mark_clean), do: :clean_closed
+  def transition(:open, :clear_clean), do: :open
+  def transition(:open, :latch_fault), do: :faulted
+  def transition(:clean_closed, :mark_clean), do: :clean_closed
+  def transition(:clean_closed, :clear_clean), do: :open
+  def transition(:clean_closed, :latch_fault), do: :faulted
+  def transition(:faulted, :mark_clean), do: :faulted
+  def transition(:faulted, :clear_clean), do: :faulted
+  def transition(:faulted, :latch_fault), do: :faulted
+
+  @doc "Pure decision table for `release_clean!/1` given current guard state."
+  @spec release_decision(guard_state()) :: release_outcome()
+  def release_decision(:clean_closed), do: :release
+  def release_decision(:open), do: {:keep, :unclean}
+  def release_decision(:faulted), do: {:keep, :faulted}
+
+  @doc "Current guard state (`:open | :clean_closed | :faulted`)."
+  @spec state(t() | nil) :: guard_state()
+  def state(nil), do: :clean_closed
+  def state(%__MODULE__{state: state}), do: decode_state(:atomics.get(state, 1))
+
+  defp decode_state(@state_open), do: :open
+  defp decode_state(@state_clean_closed), do: :clean_closed
+  defp decode_state(@state_faulted), do: :faulted
+
+  defp encode_state(:open), do: @state_open
+  defp encode_state(:clean_closed), do: @state_clean_closed
+  defp encode_state(:faulted), do: @state_faulted
 
   @doc "Path of the clean-close lock file inside `dir`."
   def lock_path(dir), do: Path.join(dir, @lock_filename)
@@ -126,23 +163,24 @@ defmodule Exnode.Store.Guard do
     write_exclusive_synced!(path, encode_lock(open_info))
     sync_dir!(dir)
 
-    state = :atomics.new(2, signed: false)
-    :atomics.put(state, @slot_fault, 0)
+    state = :atomics.new(1, signed: false)
 
     :atomics.put(
       state,
-      @slot_clean,
-      if(Keyword.get(opts, :require_clean_mark, true), do: 0, else: 1)
+      1,
+      if(Keyword.get(opts, :require_clean_mark, true), do: @state_open, else: @state_clean_closed)
     )
 
     tab = :ets.new(:store_guard_info, [:set, :public, read_concurrency: true])
+    on_fault = Keyword.get(opts, :on_fault)
+    if is_function(on_fault, 1), do: :ets.insert(tab, {:on_fault, on_fault})
 
     %__MODULE__{
       dir: dir,
       lock_path: path,
       state: state,
       info_tab: tab,
-      on_fault: Keyword.get(opts, :on_fault),
+      on_fault: on_fault,
       name: name
     }
   end
@@ -153,9 +191,23 @@ defmodule Exnode.Store.Guard do
     guard
   end
 
+  @doc """
+  Detaches the `on_fault` callback without destroying `info_tab` or touching
+  `flush.lock` (used when `Node.Runtime` restarts transiently under a live
+  `Exnode.Node` supervisor that will hand this same guard to the new `Runtime`).
+  """
+  def detach_on_fault(nil), do: :ok
+
+  def detach_on_fault(%__MODULE__{info_tab: tab}) do
+    :ets.insert(tab, {:on_fault, nil})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
   @doc "True if a storage fault has been latched on `guard`."
   def faulted?(nil), do: false
-  def faulted?(%__MODULE__{state: state}), do: :atomics.get(state, @slot_fault) != 0
+  def faulted?(%__MODULE__{state: state}), do: :atomics.get(state, 1) == @state_faulted
 
   @doc "The first latched fault map, or `nil` if healthy."
   def fault_info(nil), do: nil
@@ -176,7 +228,7 @@ defmodule Exnode.Store.Guard do
   def check!(nil), do: :ok
 
   def check!(%__MODULE__{state: state} = guard) do
-    if :atomics.get(state, @slot_fault) != 0 do
+    if :atomics.get(state, 1) == @state_faulted do
       info = fault_info(guard)
 
       raise Exnode.StorageError,
@@ -195,7 +247,8 @@ defmodule Exnode.Store.Guard do
   end
 
   @doc """
-  Latches the first storage or integrity fault permanently (monotonic `0 -> 1`).
+  Latches the first storage or integrity fault permanently (monotonic into
+  `:faulted`).
 
   Persists the fault record into `flush.lock` (best-effort atomic overwrite +
   fsync), logs a critical error, and invokes `on_fault` once. Subsequent calls
@@ -204,10 +257,7 @@ defmodule Exnode.Store.Guard do
   def latch_fault(nil, _source, _reason, _message), do: :ok
 
   def latch_fault(%__MODULE__{state: state, info_tab: tab} = guard, source, reason, message) do
-    if :atomics.compare_exchange(state, @slot_fault, 0, 1) == :ok do
-      # Never allow a clean close after any fault.
-      :atomics.put(state, @slot_clean, 0)
-
+    if cas_to_faulted?(state) do
       info = %{
         status: :faulted,
         store: guard.name,
@@ -254,31 +304,53 @@ defmodule Exnode.Store.Guard do
     :ok
   end
 
+  defp cas_to_faulted?(state) do
+    cur_raw = :atomics.get(state, 1)
+    cur = decode_state(cur_raw)
+    next = transition(cur, :latch_fault)
+
+    if cur == next do
+      false
+    else
+      case :atomics.compare_exchange(state, 1, cur_raw, encode_state(next)) do
+        :ok -> true
+        _ -> cas_to_faulted?(state)
+      end
+    end
+  end
+
   @doc "Marks that the primary writer flushed, snapshotted, and closed cleanly."
   def mark_clean_close!(nil), do: :ok
 
   def mark_clean_close!(%__MODULE__{state: state}) do
-    if :atomics.get(state, @slot_fault) == 0 do
-      :atomics.put(state, @slot_clean, 1)
-    end
-
-    :ok
+    cas_event(state, :mark_clean)
   end
 
   @doc "Clears the clean-close mark when a writer starts or restarts in-process."
   def clear_clean_close!(nil), do: :ok
 
   def clear_clean_close!(%__MODULE__{state: state}) do
-    :atomics.put(state, @slot_clean, 0)
-    :ok
+    cas_event(state, :clear_clean)
+  end
+
+  defp cas_event(state, event) do
+    cur_raw = :atomics.get(state, 1)
+    cur = decode_state(cur_raw)
+    next = transition(cur, event)
+
+    if cur == next do
+      :ok
+    else
+      case :atomics.compare_exchange(state, 1, cur_raw, encode_state(next)) do
+        :ok -> :ok
+        _ -> cas_event(state, event)
+      end
+    end
   end
 
   @doc "True if the primary writer completed a clean close with zero latched faults."
   def clean_close_ready?(nil), do: true
-
-  def clean_close_ready?(%__MODULE__{state: state}) do
-    :atomics.get(state, @slot_fault) == 0 and :atomics.get(state, @slot_clean) == 1
-  end
+  def clean_close_ready?(%__MODULE__{} = guard), do: state(guard) == :clean_closed
 
   @doc """
   Removes `flush.lock` and fsyncs its parent directory ONLY if no fault was
@@ -290,17 +362,17 @@ defmodule Exnode.Store.Guard do
   def release_clean!(nil), do: :ok
 
   def release_clean!(%__MODULE__{} = guard) do
-    result =
-      cond do
-        faulted?(guard) ->
+    try do
+      case release_decision(state(guard)) do
+        {:keep, :faulted} ->
           Logger.warning("retaining #{guard.lock_path}: storage fault was latched")
           {:kept, :faulted}
 
-        not clean_close_ready?(guard) ->
+        {:keep, :unclean} ->
           Logger.warning("retaining #{guard.lock_path}: store did not complete clean close")
           {:kept, :unclean}
 
-        true ->
+        :release ->
           case File.rm(guard.lock_path) do
             :ok ->
               sync_dir!(guard.dir)
@@ -314,9 +386,9 @@ defmodule Exnode.Store.Guard do
               {:kept, {:rm_failed, reason}}
           end
       end
-
-    cleanup_tab(guard)
-    result
+    after
+      cleanup_tab(guard)
+    end
   end
 
   @doc "Frees in-memory guard state while intentionally retaining `flush.lock` on disk."
@@ -353,11 +425,23 @@ defmodule Exnode.Store.Guard do
   Raises `Exnode.StorageError` on failure (latching `guard` if provided).
   """
   def sync_dir!(dir, guard \\ nil) do
-    with {:ok, fd} <- :file.open(String.to_charlist(dir), [:read, :raw, :directory]),
-         :ok <- :file.sync(fd),
-         :ok <- :file.close(fd) do
-      :ok
-    else
+    res =
+      case :file.open(String.to_charlist(dir), [:read, :raw, :directory]) do
+        {:ok, fd} ->
+          try do
+            :file.sync(fd)
+          after
+            :file.close(fd)
+          end
+
+        err ->
+          err
+      end
+
+    case res do
+      :ok ->
+        :ok
+
       err ->
         msg =
           "cannot fsync directory #{dir} (#{inspect(err)}): store durability contract violated"
@@ -375,18 +459,32 @@ defmodule Exnode.Store.Guard do
   @doc """
   Atomically writes `iodata` to `path`: writes to a sibling temporary file,
   fsyncs the file, closes it, renames over `path`, and fsyncs the parent dir.
+  If `guard` is provided, a parent-directory fsync failure latches `guard`.
   """
-  def write_atomic_synced(path, iodata) do
+  def write_atomic_synced(path, iodata, guard \\ nil) do
     dir = Path.dirname(path)
     File.mkdir_p!(dir)
     tmp = path <> ".#{:erlang.unique_integer([:positive])}.tmp"
 
-    with {:ok, fd} <- :file.open(tmp, [:write, :raw, :binary]),
-         :ok <- :file.write(fd, iodata),
-         :ok <- :file.sync(fd),
-         :ok <- :file.close(fd),
+    write_res =
+      case :file.open(tmp, [:write, :raw, :binary]) do
+        {:ok, fd} ->
+          try do
+            with :ok <- :file.write(fd, iodata),
+                 :ok <- :file.sync(fd) do
+              :ok
+            end
+          after
+            :file.close(fd)
+          end
+
+        err ->
+          err
+      end
+
+    with :ok <- write_res,
          :ok <- File.rename(tmp, path) do
-      sync_dir!(dir)
+      sync_dir!(dir, guard)
       :ok
     else
       err ->
@@ -398,12 +496,26 @@ defmodule Exnode.Store.Guard do
   # --- lock encoding / decoding ------------------------------------------------
 
   defp write_exclusive_synced!(path, bin) do
-    with {:ok, fd} <- :file.open(path, [:write, :exclusive, :raw, :binary]),
-         :ok <- :file.write(fd, bin),
-         :ok <- :file.sync(fd),
-         :ok <- :file.close(fd) do
-      :ok
-    else
+    res =
+      case :file.open(path, [:write, :exclusive, :raw, :binary]) do
+        {:ok, fd} ->
+          try do
+            with :ok <- :file.write(fd, bin),
+                 :ok <- :file.sync(fd) do
+              :ok
+            end
+          after
+            :file.close(fd)
+          end
+
+        err ->
+          err
+      end
+
+    case res do
+      :ok ->
+        :ok
+
       {:error, :eexist} ->
         raise Exnode.StorageError,
           source: :store_guard,

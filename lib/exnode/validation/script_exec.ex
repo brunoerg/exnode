@@ -278,10 +278,16 @@ defmodule Exnode.Validation.ScriptExec do
   end
 
   @impl true
-  def handle_info({:done, w, id, outcome, wstats}, st) do
-    st = %{st | workers: Map.put(st.workers, w, nil), idle: [w | st.idle]}
-    {:noreply, st |> finish(id, outcome, wstats) |> dispatch()}
+  def handle_info({:done, w, id, outcome, wstats}, st) when is_map_key(st.workers, w) do
+    if Map.get(st.workers, w) == id do
+      st = %{st | workers: Map.put(st.workers, w, nil), idle: [w | st.idle]}
+      {:noreply, st |> finish(id, outcome, wstats) |> dispatch()}
+    else
+      {:noreply, st}
+    end
   end
+
+  def handle_info({:done, _w, _id, _outcome, _wstats}, st), do: {:noreply, st}
 
   def handle_info({:DOWN, ref, :process, _, _}, %{private_owner: ref} = st),
     do: {:stop, {:shutdown, :owner_down}, st}
