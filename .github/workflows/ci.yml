@@ -163,3 +163,6 @@ jobs:
           test -x vendor/bitcoin/build/bin/bitcoin-cli
 
       - run: mix test --warnings-as-errors
+
+      - name: P2P decoder coverage-guided fuzz smoke
+        run: mix run --no-start scripts/fuzz_p2p.exs --time 1
