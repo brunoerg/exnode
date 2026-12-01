@@ -281,6 +281,41 @@ defmodule Exnode.Archive.SegmentsTest do
       KV.close(kv)
       Exnode.Store.Guard.abandon(g)
     end
+
+    test "read_tx_strict decode failure latches guard and raises StorageError", %{tmp_dir: dir} do
+      import ExUnit.CaptureLog
+
+      g = Exnode.Store.Guard.acquire!(dir, name: "canonical", require_clean_mark: false)
+      p = Exnode.ChainParams.get(:regtest)
+      {:ok, kv} = KV.open(Path.join(dir, "kv"), mode: :canonical, guard: g)
+      a = Exnode.Archive.open(kv, Path.join(dir, "hot"), nil, p.genesis)
+      [raw1 | _] = BB.read_chain(@chain)
+      {:ok, b1} = Exnode.Codec.Block.decode_exact(raw1)
+      a = Exnode.Archive.connect(a, b1, 1, [])
+      a = Exnode.Archive.flush(a)
+
+      # Corrupt the stored block record so the coinbase tx claims 0 inputs and
+      # 1 output; re-encoding then fails Tx.decode_exact/1 instead of raising CaseClauseError.
+      id = Exnode.Archive.id_at(a, 1)
+      {:ok, rec_bin} = KV.get(kv, :blocks, <<id::32>>)
+      rec = :erlang.binary_to_term(rec_bin)
+      [{ver, lt, _ni, no, hw} | rest] = rec.txs
+      bad_rec = %{rec | txs: [{ver, lt, 0, no, hw} | rest]}
+      :ok = KV.write(kv, [{:put, :blocks, <<id::32>>, :erlang.term_to_binary(bad_rec)}])
+
+      capture_log(fn ->
+        assert_raise Exnode.StorageError,
+                     ~r/reconstructed tx at height 1 pos 0 failed decode/,
+                     fn ->
+                       Exnode.Archive.Query.read_tx_strict(a, id, 0)
+                     end
+      end)
+
+      assert Exnode.Store.Guard.faulted?(g)
+      Exnode.Archive.close(a)
+      KV.close(kv)
+      Exnode.Store.Guard.abandon(g)
+    end
   end
 end
 

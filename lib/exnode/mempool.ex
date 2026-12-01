@@ -1138,7 +1138,7 @@ defmodule Exnode.Mempool do
 
     s =
       Enum.reduce(txs, st.state, fn tx, s ->
-        case Accept.accept(s, tx, chain, bypass_limits: true) do
+        case Accept.accept(s, tx, chain, mode: :reorg_readd, verify: st.verify) do
           {:ok, _, s} ->
             s
 

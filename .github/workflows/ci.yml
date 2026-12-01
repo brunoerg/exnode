@@ -128,7 +128,7 @@ jobs:
           elixir scripts/check_architecture.exs
           elixir scripts/check_model_sync.exs
 
-      - name: C native sanitizer build check (ASan/UBSan)
+      - name: C native sanitizer check (ASan/UBSan: compile NIFs + smoke-run shadow_validator)
         run: |
           mkdir -p /tmp/exnode-asan
           ERTS_INC="$(erl -noshell -eval 'io:format("~ts/erts-~ts/include", [code:root_dir(), erlang:system_info(version)]), halt().')"
@@ -139,6 +139,14 @@ jobs:
             -o /tmp/exnode-asan/shadow_validator \
             -Lvendor/bitcoin/build-kernel/lib -lbitcoinkernel \
             -Wl,-rpath,"$(pwd)/vendor/bitcoin/build-kernel/lib"
+          # Execute shadow_validator under ASan/UBSan (get_tip + bad block + unknown op).
+          # NIFs below are compile-only checks since running NIFs under ASan requires an
+          # ASan-built BEAM or LD_PRELOAD=libasan.so.
+          printf '\x00\x00\x00\x01\x02\x00\x00\x00\x03\x01\x00\x00\x00\x00\x00\x01\x63' | \
+            ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            /tmp/exnode-asan/shadow_validator regtest /tmp/exnode-asan/shadow-data \
+            > /tmp/exnode-asan/shadow.out
+          test -s /tmp/exnode-asan/shadow.out
           cc $SAN_FLAGS -fPIC -I"$ERTS_INC" -Ivendor/bitcoin/src/kernel \
             -c native/kernel_nif/kernel_nif.c -o /tmp/exnode-asan/kernel_nif.o
           cc $SAN_FLAGS -fPIC -D_DEFAULT_SOURCE -I"$ERTS_INC" -Ivendor/bitcoin/src/secp256k1/include \

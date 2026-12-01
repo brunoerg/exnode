@@ -249,8 +249,7 @@ defmodule Exnode.Archive.Query do
       locktime: lt
     }
 
-    {:ok, tx} = tx |> Tx.encode() |> IO.iodata_to_binary() |> Tx.decode_exact()
-    tx
+    decode_reconstructed_tx!(a, rec, pos, tx)
   end
 
   @doc """
@@ -303,7 +302,22 @@ defmodule Exnode.Archive.Query do
         locktime: lt
       }
 
-      Tx.decode_exact(IO.iodata_to_binary(Tx.encode(tx)))
+      {:ok, decode_reconstructed_tx!(a, rec, pos, tx)}
+    end
+  end
+
+  defp decode_reconstructed_tx!(a, rec, pos, tx) do
+    case tx |> Tx.encode() |> IO.iodata_to_binary() |> Tx.decode_exact() do
+      {:ok, decoded} ->
+        decoded
+
+      other ->
+        StorageError.raise_and_latch!(
+          a.kv.guard,
+          :archive,
+          {:reconstruct_tx_decode, rec.height, pos, other},
+          "reconstructed tx at height #{rec.height} pos #{pos} failed decode: #{inspect(other)}"
+        )
     end
   end
 

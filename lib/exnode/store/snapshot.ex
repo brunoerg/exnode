@@ -630,6 +630,14 @@ defmodule Exnode.Store.Snapshot do
     end
   end
 
+  # Checks that the derived index's tip block exists in the restored canonical
+  # archive at `height` (and matches `canonical_tip.hash` when at the tip
+  # height). Note that `:blockhash`/`:blocks` retains disconnected side-fork
+  # blocks, so a strictly-lower tip on an archived side fork still returns
+  # `true` — that is safe because `Follower.rewind/5` only needs `Archive.block_id/2`
+  # for that block and its ancestors to unwind back to the active chain on boot.
+  # What must be rejected here are tips committed *after* the canonical snapshot
+  # (absent from `:blockhash`), which would otherwise fail `Scripthash.disconnect/4`.
   defp block_in_canonical_at_height?(ro_canonical, hash, height, canonical_tip) do
     case KV.get(ro_canonical, :blockhash, hash) do
       {:ok, <<bid::32>>} ->
