@@ -165,4 +165,4 @@ jobs:
       - run: mix test --warnings-as-errors
 
       - name: P2P decoder coverage-guided fuzz smoke
-        run: mix run --no-start scripts/fuzz_p2p.exs --time 1
+        run: mix fuzz --time 1

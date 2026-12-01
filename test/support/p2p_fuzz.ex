@@ -1,46 +1,33 @@
 defmodule Exnode.Test.P2PFuzz do
   @moduledoc """
-  Shared P2P decoder fuzzing engine: targets, multi-invariant BEAM oracle,
-  seed generators, Bitcoin-aware byte mutators, and delta minimizer.
+  Shared Bitcoin P2P decoder fuzz helpers, seeds, domain invariants, and
+  `BeamFuzz.Target` definitions for `v1_frame`, `v2_wire`, `v2_plaintext`,
+  `message`, `compact_block`, `codec_tx`, and `codec_block`.
 
-  Free of `ExUnit` dependencies so it can be used both from `mix test`
-  (regression + bounded mutation tests) and from `scripts/fuzz_p2p.exs`
-  (OTP 28 JIT line-counter coverage-guided fuzzing).
+  Powered by `BeamFuzz` (OTP 28 native JIT `:line_counters` coverage-guided
+  fuzzer). Run via:
 
-  Invariants checked on every input:
-  1. No uncaught exception or exit (only documented return tuples/atoms).
-  2. Atom-table count strictly unchanged (no dynamic atom leaks).
-  3. Reduction budget linear in input size (catches amplification/hangs).
-  4. Sub-binary retention bounds on components that detach slices from
-     receive buffers (`FrameBuffer`, `V2.Transport`, `version.user_agent`,
-     `CompactBlock` header & prefilled txs).
-  5. Cross-path consistency:
-     - `Frame.peek_length/2` agrees with `Frame.decode/2`
-     - `FrameBuffer` whole-input == arbitrary chunked input
-     - `V2.Transport` whole-input == arbitrary chunked input
-     - `Codec.Tx.decode/1` == `Codec.Tx.skip/1` + round-trip encoding
-     - `Codec.Block.decode_exact/1` == `Codec.Block.tx_ranges/1` + round-trip
+      mix fuzz --time 30 --save-corpus
+      mix fuzz compact_block --time 0 --save-corpus
+      mix fuzz.cov compact_block --uncovered
+      mix fuzz.cmin compact_block
   """
   import Bitwise
 
+  alias BeamFuzz.Oracle
   alias Exnode.ChainParams
-  alias Exnode.Codec.{Block, CompactSize, Header, Tx}
+  alias Exnode.Codec.{Block, Header, Tx}
   alias Exnode.Crypto.{Hash, Secp}
   alias Exnode.P2P.{CompactBlock, Frame, FrameBuffer, Message, NetAddr}
   alias Exnode.P2P.V2.{Cipher, Transport}
 
   @magic ChainParams.get(:regtest).magic
-  @pad_bytes 65_536
   @max_fuzz_input_bytes 131_072
 
-  @targets [
-    :v1_frame,
-    :v2_wire,
-    :v2_plaintext,
-    :message,
-    :compact_block,
-    :codec_tx,
-    :codec_block
+  @default_invariants [
+    :no_crash,
+    :no_atom_leak,
+    {:reductions, floor: 1_500_000, per_byte: 6_000}
   ]
 
   @known_commands ~w(
@@ -58,101 +45,78 @@ defmodule Exnode.Test.P2PFuzz do
   @v2_garbage_init <<0xAA, 0xBB, 0xCC, 0xDD>>
   @v2_garbage_resp <<0x11, 0x22>>
 
-  def targets, do: @targets
-  def magic, do: @magic
+  @dictionary [
+    @magic,
+    ChainParams.get(:mainnet).magic,
+    "version" <> <<0, 0, 0, 0, 0>>,
+    <<0::80, 0xFFFF::16>>,
+    <<0x00, 0x01>>,
+    <<0x00, 0x00>>,
+    <<0x00, 0x02>>,
+    # CompactSize boundaries & non-canonical forms
+    <<252>>,
+    <<253, 252::little-16>>,
+    <<253, 253::little-16>>,
+    <<253, 1000::little-16>>,
+    <<253, 1001::little-16>>,
+    <<253, 2000::little-16>>,
+    <<253, 2001::little-16>>,
+    <<253, 50_000::little-16>>,
+    <<253, 50_001::little-16>>,
+    <<253, 65_535::little-16>>,
+    <<254, 65_535::little-32>>,
+    <<254, 65_536::little-32>>,
+    <<254, 100_000::little-32>>,
+    <<254, 100_001::little-32>>,
+    <<254, 4_000_000::little-32>>,
+    <<254, 4_000_001::little-32>>,
+    <<254, 0x02000000::little-32>>,
+    <<254, 0x02000001::little-32>>,
+    <<255, 0xFFFFFFFF::little-64>>,
+    <<255, 0x100000000::little-64>>,
+    <<255, 0xFFFFFFFFFFFFFFFF::little-64>>,
+    <<0xFF, 0xFF, 0xFF, 0xFF>>
+  ]
+
+  @target_modules [
+    Exnode.Test.P2PFuzz.V1Frame,
+    Exnode.Test.P2PFuzz.V2Wire,
+    Exnode.Test.P2PFuzz.V2Plaintext,
+    Exnode.Test.P2PFuzz.Message,
+    Exnode.Test.P2PFuzz.CompactBlock,
+    Exnode.Test.P2PFuzz.CodecTx,
+    Exnode.Test.P2PFuzz.CodecBlock
+  ]
+
+  def target_modules, do: @target_modules
+  def default_invariants, do: @default_invariants
+  def dictionary, do: @dictionary
   def max_input_bytes, do: @max_fuzz_input_bytes
+  def magic, do: @magic
 
-  @doc "Modules to instrument with OTP 28 `:line_coverage` for a given target."
-  def target_modules(:v1_frame), do: [Frame, FrameBuffer]
-  def target_modules(:v2_wire), do: [Transport, Cipher, Frame, FrameBuffer]
-  def target_modules(:v2_plaintext), do: [Transport, Cipher, Frame, FrameBuffer]
-  def target_modules(:message), do: [Message, NetAddr, CompactSize, Header]
-  def target_modules(:compact_block), do: [CompactBlock, CompactSize, Header, Tx, Block]
-  def target_modules(:codec_tx), do: [Tx, CompactSize]
-  def target_modules(:codec_block), do: [Block, Header, Tx, CompactSize]
-
-  def all_target_modules do
-    @targets |> Enum.flat_map(&target_modules/1) |> Enum.uniq()
-  end
-
-  @doc "Eagerly loads all target modules and initializes cached v2 keys."
-  def warmup do
-    for mod <- all_target_modules(), do: Code.ensure_loaded!(mod)
+  @doc "Eagerly initializes cached BIP324 v2 ElligatorSwift public keys."
+  def warmup_v2 do
     _ = v2_pub_init()
     _ = v2_pub_resp()
     :ok
   end
 
-  # --- Oracle ----------------------------------------------------------------
+  # --- Target runners --------------------------------------------------------
 
-  @doc """
-  Runs `target` against `input`, checking all invariants.
-  Returns `:ok` or `{:fail, reason}`.
-
-  Options:
-  - `:reduction_limit` — override default linear reduction ceiling.
-  - `:check_atoms` — assert VM-global `:atom_count` did not grow (default `true`;
-    pass `false` inside `async: true` ExUnit tests where other processes may load modules).
-  """
-  def check(target, input, opts \\ []) when target in @targets and is_binary(input) do
-    check_atoms? = Keyword.get(opts, :check_atoms, true)
-    atoms_before = if check_atoms?, do: :erlang.system_info(:atom_count), else: 0
-    {:reductions, reds_before} = Process.info(self(), :reductions)
-
-    result =
-      try do
-        run_target(target, input)
-      rescue
-        e -> {:fail, {:exception, e, __STACKTRACE__}}
-      catch
-        kind, reason -> {:fail, {:throw_or_exit, kind, reason, __STACKTRACE__}}
-      end
-
-    {:reductions, reds_after} = Process.info(self(), :reductions)
-    atoms_after = if check_atoms?, do: :erlang.system_info(:atom_count), else: 0
-    reds = reds_after - reds_before
-
-    # Generous linear ceiling: catches infinite loops and quadratic/amplification
-    # bombs while avoiding false positives on legitimate dense structures
-    # (e.g. witness stacks of empty items or 1000-entry addrv2 vectors).
-    red_limit =
-      Keyword.get_lazy(opts, :reduction_limit, fn ->
-        max(1_500_000, byte_size(input) * 6_000)
-      end)
-
-    cond do
-      result != :ok ->
-        result
-
-      check_atoms? and atoms_after != atoms_before ->
-        {:fail, {:atom_leak, atoms_before, atoms_after}}
-
-      reds > red_limit ->
-        {:fail, {:reduction_budget_exceeded, reds, red_limit, byte_size(input)}}
-
-      true ->
-        :ok
-    end
-  end
-
-  # --- Target implementations ------------------------------------------------
-
-  defp run_target(:v1_frame, input) do
-    # 1. Direct Frame.decode / Frame.peek_length consistency.
+  def run_v1_frame(input) do
     peek = Frame.peek_length(@magic, input)
     dec = Frame.decode(@magic, input)
 
     with :ok <- check_v1_peek_consistency(peek, dec) do
-      # 2. Streaming equivalence: one-shot vs chunked FrameBuffer.
-      sliced = pad_slice(input)
+      sliced = Oracle.pad_slice(input)
       one_shot = drain_v1(FrameBuffer.append(FrameBuffer.new(), sliced))
 
-      chunks = deterministic_chunks(input)
+      chunks = Oracle.deterministic_chunks(input)
 
       chunked =
         chunks
         |> Enum.reduce_while({FrameBuffer.new(), []}, fn chunk, {fb, acc} ->
-          fb = FrameBuffer.append(fb, pad_slice(chunk))
+          fb = FrameBuffer.append(fb, Oracle.pad_slice(chunk))
 
           case drain_v1(fb) do
             {:more, fb2, evs} -> {:cont, {fb2, acc ++ evs}}
@@ -172,15 +136,27 @@ defmodule Exnode.Test.P2PFuzz do
     end
   end
 
-  defp run_target(:v2_wire, <<>>), do: :ok
+  def repair_v1_frame(
+        <<_m::binary-size(4), cmd::binary-size(12), _len::little-32, _ck::binary-size(4),
+          payload::binary>>
+      ) do
+    <<ck::binary-size(4), _::binary>> = Hash.hash256(payload)
+    <<@magic::binary, cmd::binary, byte_size(payload)::little-32, ck::binary, payload::binary>>
+  end
 
-  defp run_target(:v2_wire, <<mode, wire::binary>>) do
+  def repair_v1_frame(bin), do: bin
+
+  def run_v2_wire(<<>>), do: :ok
+
+  def run_v2_wire(<<mode, wire::binary>>) do
     initiating = (mode &&& 1) == 1
     {t1, _out1} = new_v2_transport(initiating)
     {t2, _out2} = new_v2_transport(initiating)
 
-    res_whole = run_v2_chunks(t1, [pad_slice(wire)])
-    res_chunked = run_v2_chunks(t2, Enum.map(deterministic_chunks(wire), &pad_slice/1))
+    res_whole = run_v2_chunks(t1, [Oracle.pad_slice(wire)])
+
+    res_chunked =
+      run_v2_chunks(t2, Enum.map(Oracle.deterministic_chunks(wire), &Oracle.pad_slice/1))
 
     with :ok <- validate_v2_result(res_whole),
          :ok <- validate_v2_result(res_chunked),
@@ -189,7 +165,7 @@ defmodule Exnode.Test.P2PFuzz do
     end
   end
 
-  defp run_target(:v2_plaintext, input) do
+  def run_v2_plaintext(input) do
     packets = split_v2_packets(input)
     {sender, receiver} = established_v2_pair()
 
@@ -210,10 +186,11 @@ defmodule Exnode.Test.P2PFuzz do
 
     wire = IO.iodata_to_binary(wire_chunks)
 
-    res_whole = run_v2_chunks(receiver, [pad_slice(wire)])
-    # Re-create fresh receiver state at the exact same cipher position for chunked test.
+    res_whole = run_v2_chunks(receiver, [Oracle.pad_slice(wire)])
     {_sender2, receiver2} = established_v2_pair()
-    res_chunked = run_v2_chunks(receiver2, Enum.map(deterministic_chunks(wire), &pad_slice/1))
+
+    res_chunked =
+      run_v2_chunks(receiver2, Enum.map(Oracle.deterministic_chunks(wire), &Oracle.pad_slice/1))
 
     with :ok <- validate_v2_result(res_whole),
          :ok <- validate_v2_result(res_chunked),
@@ -223,11 +200,11 @@ defmodule Exnode.Test.P2PFuzz do
     end
   end
 
-  defp run_target(:message, <<>>), do: :ok
+  def run_message(<<>>), do: :ok
 
-  defp run_target(:message, <<sel, rest::binary>>) do
+  def run_message(<<sel, rest::binary>>) do
     {cmd, payload} = select_command(sel, rest)
-    sliced = pad_slice(payload)
+    sliced = Oracle.pad_slice(payload)
 
     case Message.decode(cmd, sliced) do
       {:ok, decoded} ->
@@ -244,16 +221,16 @@ defmodule Exnode.Test.P2PFuzz do
     end
   end
 
-  defp run_target(:compact_block, <<>>), do: :ok
+  def run_compact_block(<<>>), do: :ok
 
-  defp run_target(:compact_block, <<sel, rest::binary>>) do
-    sliced = pad_slice(rest)
+  def run_compact_block(<<sel, rest::binary>>) do
+    sliced = Oracle.pad_slice(rest)
 
     case rem(sel, 3) do
       0 ->
         case CompactBlock.decode(sliced) do
           {:ok, %CompactBlock{} = cb} ->
-            with :ok <- check_detached(cb.header.raw, :compact_block_header),
+            with :ok <- Oracle.check_detached(cb.header.raw, :compact_block_header),
                  :ok <- check_prefilled_detached(cb.prefilled),
                  :ok <- check_compact_block_init(cb) do
               _ = CompactBlock.encode(cb)
@@ -307,7 +284,7 @@ defmodule Exnode.Test.P2PFuzz do
     end
   end
 
-  defp run_target(:codec_tx, input) do
+  def run_codec_tx(input) do
     dec_res =
       try do
         {:ok, Tx.decode(input)}
@@ -330,7 +307,7 @@ defmodule Exnode.Test.P2PFuzz do
     end
   end
 
-  defp run_target(:codec_block, input) do
+  def run_codec_block(input) do
     exact_res = Block.decode_exact(input)
     ranges_res = Block.tx_ranges(input)
 
@@ -358,11 +335,10 @@ defmodule Exnode.Test.P2PFuzz do
     end
   end
 
-  # --- Target helper checks --------------------------------------------------
+  # --- Domain helper checks --------------------------------------------------
 
   defp check_v1_peek_consistency(:more, :more), do: :ok
   defp check_v1_peek_consistency({:error, r}, {:error, r}), do: :ok
-
   defp check_v1_peek_consistency({:ok, _len}, :more), do: :ok
 
   defp check_v1_peek_consistency({:ok, len}, {:ok, _cmd, payload, _rest})
@@ -410,24 +386,17 @@ defmodule Exnode.Test.P2PFuzz do
   defp compare_v1_streams(a, b), do: {:fail, {:v1_streaming_shape_mismatch, a, b}}
 
   defp check_v1_retention({:more, fb, events}) do
-    with :ok <- check_own_rest(fb.data, :v1_remainder) do
-      Enum.reduce_while(events, :ok, fn
-        {:ok, _cmd, payload}, :ok ->
-          case check_v1_payload_detached(payload) do
-            :ok -> {:cont, :ok}
-            err -> {:halt, err}
-          end
-
-        _, :ok ->
-          {:cont, :ok}
-      end)
+    with :ok <- Oracle.check_own_rest(fb.data, :v1_remainder) do
+      check_v1_events_detached(events)
     end
   end
 
-  defp check_v1_retention({:error, _reason, events}) do
+  defp check_v1_retention({:error, _reason, events}), do: check_v1_events_detached(events)
+
+  defp check_v1_events_detached(events) do
     Enum.reduce_while(events, :ok, fn
       {:ok, _cmd, payload}, :ok ->
-        case check_v1_payload_detached(payload) do
+        case Oracle.check_detached(payload, :v1_payload, min_size: 0, max_slack: 4_096) do
           :ok -> {:cont, :ok}
           err -> {:halt, err}
         end
@@ -435,37 +404,6 @@ defmodule Exnode.Test.P2PFuzz do
       _, :ok ->
         {:cont, :ok}
     end)
-  end
-
-  defp check_v1_payload_detached(payload) do
-    # FrameBuffer copies whenever referenced_byte_size - byte_size >= 4096.
-    if :binary.referenced_byte_size(payload) - byte_size(payload) >= 4096 do
-      {:fail,
-       {:v1_payload_retention_leak, byte_size(payload), :binary.referenced_byte_size(payload)}}
-    else
-      :ok
-    end
-  end
-
-  defp check_own_rest(rest, label) do
-    # FrameBuffer.own_rest copies whenever referenced_byte_size > 2 * byte_size.
-    # Allow BEAM's normal small growable-binary slack (e.g. 256-byte append
-    # buffer while a frame is still accumulating) while still catching any
-    # retention of the 64 KiB padded receive buffer.
-    if byte_size(rest) > 64 and
-         :binary.referenced_byte_size(rest) > max(4 * byte_size(rest), 4096) do
-      {:fail, {label, :retention_leak, byte_size(rest), :binary.referenced_byte_size(rest)}}
-    else
-      :ok
-    end
-  end
-
-  defp check_detached(bin, label) do
-    if byte_size(bin) > 64 and :binary.referenced_byte_size(bin) - byte_size(bin) >= 4096 do
-      {:fail, {label, :retention_leak, byte_size(bin), :binary.referenced_byte_size(bin)}}
-    else
-      :ok
-    end
   end
 
   defp new_v2_transport(initiating) do
@@ -539,7 +477,7 @@ defmodule Exnode.Test.P2PFuzz do
 
   defp validate_v2_result({:ok, %Transport{} = t, out, msgs})
        when is_binary(out) and is_list(msgs) do
-    with :ok <- check_own_rest(t.buf, :v2_buf_remainder) do
+    with :ok <- Oracle.check_own_rest(t.buf, :v2_buf_remainder) do
       Enum.reduce_while(msgs, :ok, fn
         :reject, :ok ->
           {:cont, :ok}
@@ -580,9 +518,6 @@ defmodule Exnode.Test.P2PFuzz do
   end
 
   defp compare_v2_results({:v1, b1, out1, m1}, {:v1, b2, out2, m2}) do
-    # Note: on {:v1, bytes}, chunked delivery stops as soon as the 16-byte
-    # prefix completes, whereas whole delivery passes the full buffer. The
-    # 16-byte prefix and remaining stream bytes must agree.
     if out1 == out2 and m1 == m2 and byte_size(b1) >= 16 and byte_size(b2) >= 16 and
          binary_part(b1, 0, 16) == binary_part(b2, 0, 16) do
       :ok
@@ -592,11 +527,6 @@ defmodule Exnode.Test.P2PFuzz do
   end
 
   defp compare_v2_results({:error, r1, _out1, m1}, {:error, r2, _out2, m2}) do
-    # On disconnect (`{:error, reason}`), earlier chunks may have already
-    # flushed handshake bytes or delivered valid earlier packets before a
-    # subsequent packet triggered the error, whereas a single-chunk read
-    # discards the whole batch on error. The error reason must match, and
-    # `m1` (one-shot) must be a prefix of `m2` (chunked).
     if r1 == r2 and List.starts_with?(m2, m1) do
       :ok
     else
@@ -626,10 +556,7 @@ defmodule Exnode.Test.P2PFuzz do
     do: {:fail, {:v2_plaintext_unexpected_outcome, other}}
 
   defp split_v2_packets(<<>>), do: [{false, <<>>}]
-
-  defp split_v2_packets(bin) do
-    do_split_v2_packets(bin, 0, [])
-  end
+  defp split_v2_packets(bin), do: do_split_v2_packets(bin, 0, [])
 
   defp do_split_v2_packets(<<>>, _n, acc), do: Enum.reverse(acc)
   defp do_split_v2_packets(rest, n, acc) when n >= 8, do: Enum.reverse([{false, rest} | acc])
@@ -650,7 +577,6 @@ defmodule Exnode.Test.P2PFuzz do
   end
 
   defp select_command(sel, rest) do
-    # Unknown/arbitrary command string (0..12 bytes from rest).
     cmd_len = min(rem(sel, 13), byte_size(rest))
     <<cmd::binary-size(^cmd_len), payload::binary>> = rest
     {cmd, payload}
@@ -658,7 +584,7 @@ defmodule Exnode.Test.P2PFuzz do
 
   defp check_decoded_message("version", {:version, v}) do
     if is_binary(v.user_agent) and byte_size(v.user_agent) <= 256 do
-      check_detached(v.user_agent, :version_user_agent)
+      Oracle.check_detached(v.user_agent, :version_user_agent)
     else
       {:fail, {:bad_version_user_agent, v.user_agent}}
     end
@@ -669,7 +595,6 @@ defmodule Exnode.Test.P2PFuzz do
     if length(addrs) > Message.max_addr_to_send() do
       {:fail, {:addr_exceeded_max, length(addrs)}}
     else
-      # Exercise NetAddr classification on every decoded address.
       for a <- addrs do
         _ = NetAddr.valid?(a)
         _ = NetAddr.routable?(a)
@@ -699,7 +624,7 @@ defmodule Exnode.Test.P2PFuzz do
 
   defp check_prefilled_detached(prefilled) do
     Enum.reduce_while(prefilled, :ok, fn {_idx, %Tx{raw: raw}}, :ok ->
-      case check_detached(raw, :compact_block_prefilled_tx) do
+      case Oracle.check_detached(raw, :compact_block_prefilled_tx) do
         :ok -> {:cont, :ok}
         err -> {:halt, err}
       end
@@ -793,48 +718,8 @@ defmodule Exnode.Test.P2PFuzz do
 
   defp valid_printable_cmd?(_), do: false
 
-  # Embeds `bin` at the tail of a 64 KiB binary so `:binary.referenced_byte_size/1`
-  # is large for any uncopied sub-binary > 64 bytes while keeping exact contents.
-  defp pad_slice(bin) do
-    len = byte_size(bin)
-    padded = <<0::size(@pad_bytes * 8), bin::binary>>
-    binary_part(padded, @pad_bytes, len)
-  end
-
-  # Deterministic chunking driven by the input's own hash so streaming tests
-  # cover 1-byte dribbles, header-boundary splits, and random slices reproducibly.
-  defp deterministic_chunks(<<>>), do: []
-
-  defp deterministic_chunks(bin) do
-    <<h::64, _::binary>> = :crypto.hash(:sha256, bin)
-    do_chunks(bin, h, [])
-  end
-
-  defp do_chunks(<<>>, _state, acc), do: Enum.reverse(acc)
-
-  defp do_chunks(bin, state, acc) do
-    step =
-      case rem(state, 9) do
-        0 -> 1
-        1 -> 2
-        2 -> 3
-        3 -> 4
-        4 -> 7
-        5 -> 16
-        6 -> 24
-        7 -> 64
-        8 -> 257
-      end
-
-    take = min(step, byte_size(bin))
-    <<chunk::binary-size(^take), rest::binary>> = bin
-    next_state = state * 6_364_136_223_846_793_005 + 1 &&& 0xFFFFFFFFFFFFFFFF
-    do_chunks(rest, next_state, [chunk | acc])
-  end
-
   # --- Seed Corpus -----------------------------------------------------------
 
-  @doc "Returns a rich, deterministic list of initial seed binaries for `target`."
   def seeds(:v1_frame) do
     msgs = sample_messages()
 
@@ -881,13 +766,9 @@ defmodule Exnode.Test.P2PFuzz do
   def seeds(:v2_plaintext) do
     [
       <<>>,
-      # Decoy + short-id ping
       <<1, 3, "abc", 0, 9, 17, 1::little-64>>,
-      # Long-type version + unknown short id 255 + empty contents
       <<0, 13, 0, "version", 0::40, 0, 1, 255, 0, 0>>,
-      # Short id 37 ("feature")
       <<0, 5, 37, 1, 2, 3, 4>>,
-      # Invalid long-type command (embedded NUL)
       <<0, 13, 0, "ab", 0, "cd", 0::56>>
     ] ++
       for id <- [1, 2, 3, 4, 11, 13, 17, 20, 21, 28] do
@@ -903,7 +784,6 @@ defmodule Exnode.Test.P2PFuzz do
         <<idx, IO.iodata_to_binary(payload)::binary>>
       end
 
-    # Edge cases: pre-BIP31 empty ping, unknown command, truncated version, addrv2 torv2/unknown
     ping_idx = Enum.find_index(@known_commands, &(&1 == "ping"))
     ver_idx = Enum.find_index(@known_commands, &(&1 == "version"))
     addrv2_idx = Enum.find_index(@known_commands, &(&1 == "addrv2"))
@@ -911,11 +791,8 @@ defmodule Exnode.Test.P2PFuzz do
     addrv2_edge =
       IO.iodata_to_binary([
         <<3>>,
-        # torv2 (net_id 3, len 10) -> skipped
         <<1::little-32, 0, 3, 10, 0::80, 8333::big-16>>,
-        # unknown net_id 99 (len 5) -> skipped
         <<2::little-32, 0, 99, 5, 1, 2, 3, 4, 5, 8333::big-16>>,
-        # valid i2p (net_id 5, len 32)
         <<3::little-32, 1, 5, 32, 7::256, 0::big-16>>
       ])
 
@@ -947,13 +824,9 @@ defmodule Exnode.Test.P2PFuzz do
     [
       sample_tx(false),
       sample_tx(true),
-      # 0-input legacy (ambiguous segwit marker with flag 0)
       <<1::little-32, 0, 0, 0::little-32>>,
-      # Superfluous witness record
       <<2::little-32, 0, 1, 1, 0::256, 0::little-32, 0, 0::little-32, 0, 0, 0::little-32>>,
-      # Unknown optional tx flag (0x02)
       <<2::little-32, 0, 2, 0, 0, 0::little-32>>,
-      # Non-canonical compact size
       <<1::little-32, 253, 1, 0>>,
       <<>>
     ]
@@ -1072,285 +945,144 @@ defmodule Exnode.Test.P2PFuzz do
       {:getcfcheckpt, %{filter_type: 0, stop_hash: <<8::256>>}}
     ]
   end
+end
 
-  # --- Bitcoin-aware Mutator -------------------------------------------------
+defmodule Exnode.Test.P2PFuzz.V1Frame do
+  use BeamFuzz.Target,
+    name: "v1_frame",
+    modules: [Exnode.P2P.Frame, Exnode.P2P.FrameBuffer],
+    invariants: Exnode.Test.P2PFuzz.default_invariants(),
+    dictionary: Exnode.Test.P2PFuzz.dictionary(),
+    max_input_bytes: Exnode.Test.P2PFuzz.max_input_bytes()
 
-  @dictionary [
-    @magic,
-    ChainParams.get(:mainnet).magic,
-    "version" <> <<0, 0, 0, 0, 0>>,
-    <<0::80, 0xFFFF::16>>,
-    <<0x00, 0x01>>,
-    <<0x00, 0x00>>,
-    <<0x00, 0x02>>,
-    # CompactSize boundaries & non-canonical forms
-    <<252>>,
-    <<253, 252::little-16>>,
-    <<253, 253::little-16>>,
-    <<253, 1000::little-16>>,
-    <<253, 1001::little-16>>,
-    <<253, 2000::little-16>>,
-    <<253, 2001::little-16>>,
-    <<253, 50_000::little-16>>,
-    <<253, 50_001::little-16>>,
-    <<253, 65_535::little-16>>,
-    <<254, 65_535::little-32>>,
-    <<254, 65_536::little-32>>,
-    <<254, 100_000::little-32>>,
-    <<254, 100_001::little-32>>,
-    <<254, 4_000_000::little-32>>,
-    <<254, 4_000_001::little-32>>,
-    <<254, 0x02000000::little-32>>,
-    <<254, 0x02000001::little-32>>,
-    <<255, 0xFFFFFFFF::little-64>>,
-    <<255, 0x100000000::little-64>>,
-    <<255, 0xFFFFFFFFFFFFFFFF::little-64>>,
-    <<0xFF, 0xFF, 0xFF, 0xFF>>
-  ]
-  @dict_tuple List.to_tuple(@dictionary)
+  @impl true
+  def seeds, do: Exnode.Test.P2PFuzz.seeds(:v1_frame)
 
-  @interesting_bytes {0, 1, 2, 16, 32, 64, 127, 128, 252, 253, 254, 255}
+  @impl true
+  def run(input), do: Exnode.Test.P2PFuzz.run_v1_frame(input)
 
-  @doc """
-  Applies 1..6 stacked mutations to `bin` using `rng` (a `:rand.state()`).
-  Optionally splices from `corpus` (a tuple of binaries) and repairs v1 frame
-  checksums when `target == :v1_frame`.
-  Returns `{mutated_bin, rng2}`.
-  """
-  def mutate(bin, rng, opts \\ []) when is_binary(bin) do
-    corpus = Keyword.get(opts, :corpus, {bin})
-    target = Keyword.get(opts, :target, nil)
-    {rounds, rng} = rand_range(rng, 1, 6)
+  @impl true
+  def repair(input), do: Exnode.Test.P2PFuzz.repair_v1_frame(input)
+end
 
-    {out, rng} =
-      Enum.reduce(1..rounds, {bin, rng}, fn _, {cur, r} ->
-        apply_one_mutation(cur, corpus, r)
-      end)
+defmodule Exnode.Test.P2PFuzz.V2Wire do
+  use BeamFuzz.Target,
+    name: "v2_wire",
+    modules: [
+      Exnode.P2P.V2.Transport,
+      Exnode.P2P.V2.Cipher,
+      Exnode.P2P.Frame,
+      Exnode.P2P.FrameBuffer
+    ],
+    invariants: Exnode.Test.P2PFuzz.default_invariants(),
+    dictionary: Exnode.Test.P2PFuzz.dictionary(),
+    max_input_bytes: Exnode.Test.P2PFuzz.max_input_bytes()
 
-    out =
-      if byte_size(out) > @max_fuzz_input_bytes,
-        do: binary_part(out, 0, @max_fuzz_input_bytes),
-        else: out
+  @impl true
+  def warmup, do: Exnode.Test.P2PFuzz.warmup_v2()
 
-    if target == :v1_frame do
-      {roll, rng} = rand_range(rng, 1, 4)
-      if roll == 1, do: {maybe_repair_v1_frame(out), rng}, else: {out, rng}
-    else
-      {out, rng}
-    end
-  end
+  @impl true
+  def seeds, do: Exnode.Test.P2PFuzz.seeds(:v2_wire)
 
-  defp apply_one_mutation(<<>>, corpus, rng) do
-    {choice, rng} = rand_range(rng, 1, 3)
+  @impl true
+  def run(input), do: Exnode.Test.P2PFuzz.run_v2_wire(input)
+end
 
-    case choice do
-      1 ->
-        {idx, rng} = rand_range(rng, 0, tuple_size(@dict_tuple) - 1)
-        {elem(@dict_tuple, idx), rng}
+defmodule Exnode.Test.P2PFuzz.V2Plaintext do
+  use BeamFuzz.Target,
+    name: "v2_plaintext",
+    modules: [
+      Exnode.P2P.V2.Transport,
+      Exnode.P2P.V2.Cipher,
+      Exnode.P2P.Frame,
+      Exnode.P2P.FrameBuffer
+    ],
+    invariants: Exnode.Test.P2PFuzz.default_invariants(),
+    dictionary: Exnode.Test.P2PFuzz.dictionary(),
+    max_input_bytes: Exnode.Test.P2PFuzz.max_input_bytes()
 
-      2 ->
-        {len, rng} = rand_range(rng, 1, 32)
-        rand_bytes(len, rng)
+  @impl true
+  def warmup, do: Exnode.Test.P2PFuzz.warmup_v2()
 
-      3 ->
-        {idx, rng} = rand_range(rng, 0, max(tuple_size(corpus) - 1, 0))
-        {elem(corpus, idx), rng}
-    end
-  end
+  @impl true
+  def seeds, do: Exnode.Test.P2PFuzz.seeds(:v2_plaintext)
 
-  defp apply_one_mutation(bin, corpus, rng) do
-    len = byte_size(bin)
-    {op, rng} = rand_range(rng, 1, 12)
+  @impl true
+  def run(input), do: Exnode.Test.P2PFuzz.run_v2_plaintext(input)
+end
 
-    case op do
-      # 1. Single bit flip
-      1 ->
-        {pos, rng} = rand_range(rng, 0, len - 1)
-        {bit, rng} = rand_range(rng, 0, 7)
-        <<pre::binary-size(^pos), byte, post::binary>> = bin
-        {<<pre::binary, bxor(byte, 1 <<< bit), post::binary>>, rng}
+defmodule Exnode.Test.P2PFuzz.Message do
+  use BeamFuzz.Target,
+    name: "message",
+    modules: [
+      Exnode.P2P.Message,
+      Exnode.P2P.NetAddr,
+      Exnode.Codec.CompactSize,
+      Exnode.Codec.Header
+    ],
+    invariants: Exnode.Test.P2PFuzz.default_invariants(),
+    dictionary: Exnode.Test.P2PFuzz.dictionary(),
+    max_input_bytes: Exnode.Test.P2PFuzz.max_input_bytes()
 
-      # 2. Replace byte with interesting value
-      2 ->
-        {pos, rng} = rand_range(rng, 0, len - 1)
-        {idx, rng} = rand_range(rng, 0, tuple_size(@interesting_bytes) - 1)
-        <<pre::binary-size(^pos), _, post::binary>> = bin
-        {<<pre::binary, elem(@interesting_bytes, idx), post::binary>>, rng}
+  @impl true
+  def seeds, do: Exnode.Test.P2PFuzz.seeds(:message)
 
-      # 3. Byte arithmetic delta (-16..+16)
-      3 ->
-        {pos, rng} = rand_range(rng, 0, len - 1)
-        {delta, rng} = rand_range(rng, -16, 16)
-        <<pre::binary-size(^pos), byte, post::binary>> = bin
-        {<<pre::binary, band(byte + delta, 0xFF), post::binary>>, rng}
+  @impl true
+  def run(input), do: Exnode.Test.P2PFuzz.run_message(input)
+end
 
-      # 4. Insert random bytes (1..16)
-      4 ->
-        {pos, rng} = rand_range(rng, 0, len)
-        {n, rng} = rand_range(rng, 1, 16)
-        {ins, rng} = rand_bytes(n, rng)
-        <<pre::binary-size(^pos), post::binary>> = bin
-        {<<pre::binary, ins::binary, post::binary>>, rng}
+defmodule Exnode.Test.P2PFuzz.CompactBlock do
+  use BeamFuzz.Target,
+    name: "compact_block",
+    modules: [
+      Exnode.P2P.CompactBlock,
+      Exnode.Codec.CompactSize,
+      Exnode.Codec.Header,
+      Exnode.Codec.Tx,
+      Exnode.Codec.Block
+    ],
+    invariants: Exnode.Test.P2PFuzz.default_invariants(),
+    dictionary: Exnode.Test.P2PFuzz.dictionary(),
+    max_input_bytes: Exnode.Test.P2PFuzz.max_input_bytes()
 
-      # 5. Delete a slice
-      5 ->
-        {pos, rng} = rand_range(rng, 0, len - 1)
-        {del, rng} = rand_range(rng, 1, min(len - pos, 64))
-        <<pre::binary-size(^pos), _::binary-size(^del), post::binary>> = bin
-        {<<pre::binary, post::binary>>, rng}
+  @impl true
+  def seeds, do: Exnode.Test.P2PFuzz.seeds(:compact_block)
 
-      # 6. Truncate
-      6 ->
-        {new_len, rng} = rand_range(rng, 0, len - 1)
-        {binary_part(bin, 0, new_len), rng}
+  @impl true
+  def run(input), do: Exnode.Test.P2PFuzz.run_compact_block(input)
+end
 
-      # 7. Inject dictionary token (insert or overwrite)
-      7 ->
-        {idx, rng} = rand_range(rng, 0, tuple_size(@dict_tuple) - 1)
-        tok = elem(@dict_tuple, idx)
-        {pos, rng} = rand_range(rng, 0, len)
-        {overwrite?, rng} = rand_range(rng, 0, 1)
+defmodule Exnode.Test.P2PFuzz.CodecTx do
+  use BeamFuzz.Target,
+    name: "codec_tx",
+    modules: [Exnode.Codec.Tx, Exnode.Codec.CompactSize],
+    invariants: Exnode.Test.P2PFuzz.default_invariants(),
+    dictionary: Exnode.Test.P2PFuzz.dictionary(),
+    max_input_bytes: Exnode.Test.P2PFuzz.max_input_bytes()
 
-        if overwrite? == 1 and pos + byte_size(tok) <= len do
-          tlen = byte_size(tok)
-          <<pre::binary-size(^pos), _::binary-size(^tlen), post::binary>> = bin
-          {<<pre::binary, tok::binary, post::binary>>, rng}
-        else
-          <<pre::binary-size(^pos), post::binary>> = bin
-          {<<pre::binary, tok::binary, post::binary>>, rng}
-        end
+  @impl true
+  def seeds, do: Exnode.Test.P2PFuzz.seeds(:codec_tx)
 
-      # 8. Duplicate / repeat a slice (amplification / vector growth)
-      8 ->
-        {pos, rng} = rand_range(rng, 0, len - 1)
-        {slen, rng} = rand_range(rng, 1, min(len - pos, 64))
-        {reps, rng} = rand_range(rng, 2, 8)
-        slice = binary_part(bin, pos, slen)
-        repeated = :binary.copy(slice, reps)
-        <<pre::binary-size(^pos), post::binary>> = bin
-        {<<pre::binary, repeated::binary, post::binary>>, rng}
+  @impl true
+  def run(input), do: Exnode.Test.P2PFuzz.run_codec_tx(input)
+end
 
-      # 9. Splice with another corpus entry
-      9 ->
-        {cidx, rng} = rand_range(rng, 0, max(tuple_size(corpus) - 1, 0))
-        other = elem(corpus, cidx)
+defmodule Exnode.Test.P2PFuzz.CodecBlock do
+  use BeamFuzz.Target,
+    name: "codec_block",
+    modules: [
+      Exnode.Codec.Block,
+      Exnode.Codec.Header,
+      Exnode.Codec.Tx,
+      Exnode.Codec.CompactSize
+    ],
+    invariants: Exnode.Test.P2PFuzz.default_invariants(),
+    dictionary: Exnode.Test.P2PFuzz.dictionary(),
+    max_input_bytes: Exnode.Test.P2PFuzz.max_input_bytes()
 
-        if byte_size(other) == 0 do
-          {bin, rng}
-        else
-          {cut1, rng} = rand_range(rng, 0, len)
-          {cut2, rng} = rand_range(rng, 0, byte_size(other))
+  @impl true
+  def seeds, do: Exnode.Test.P2PFuzz.seeds(:codec_block)
 
-          {<<binary_part(bin, 0, cut1)::binary,
-             binary_part(other, cut2, byte_size(other) - cut2)::binary>>, rng}
-        end
-
-      # 10. Overwrite slice with 0x00 or 0xFF
-      10 ->
-        {pos, rng} = rand_range(rng, 0, len - 1)
-        {slen, rng} = rand_range(rng, 1, min(len - pos, 32))
-        {fill_b, rng} = rand_range(rng, 0, 1)
-        fill = :binary.copy(if(fill_b == 0, do: <<0>>, else: <<0xFF>>), slen)
-        <<pre::binary-size(^pos), _::binary-size(^slen), post::binary>> = bin
-        {<<pre::binary, fill::binary, post::binary>>, rng}
-
-      # 11. Swap two bytes
-      11 when len >= 2 ->
-        {p1, rng} = rand_range(rng, 0, len - 1)
-        {p2, rng} = rand_range(rng, 0, len - 1)
-
-        if p1 == p2 do
-          {bin, rng}
-        else
-          {lo, hi} = if p1 < p2, do: {p1, p2}, else: {p2, p1}
-          mid_len = hi - lo - 1
-          <<a::binary-size(^lo), b1, mid::binary-size(^mid_len), b2, c::binary>> = bin
-          {<<a::binary, b2, mid::binary, b1, c::binary>>, rng}
-        end
-
-      # 12. Append a small random suffix
-      _ ->
-        {n, rng} = rand_range(rng, 1, 16)
-        {suf, rng} = rand_bytes(n, rng)
-        {<<bin::binary, suf::binary>>, rng}
-    end
-  end
-
-  # Repairs the first v1 frame header's magic/length/checksum so byte mutations
-  # inside the payload can still pass checksum verification into deeper logic.
-  defp maybe_repair_v1_frame(
-         <<_m::binary-size(4), cmd::binary-size(12), _len::little-32, _ck::binary-size(4),
-           payload::binary>>
-       ) do
-    <<ck::binary-size(4), _::binary>> = Hash.hash256(payload)
-    <<@magic::binary, cmd::binary, byte_size(payload)::little-32, ck::binary, payload::binary>>
-  end
-
-  defp maybe_repair_v1_frame(bin), do: bin
-
-  defp rand_range(rng, lo, hi) when lo >= hi, do: {lo, rng}
-
-  defp rand_range(rng, lo, hi) do
-    {v, rng2} = :rand.uniform_s(hi - lo + 1, rng)
-    {lo + v - 1, rng2}
-  end
-
-  defp rand_bytes(n, rng) do
-    {bytes, rng2} =
-      Enum.map_reduce(1..n, rng, fn _, r ->
-        {v, r2} = :rand.uniform_s(256, r)
-        {v - 1, r2}
-      end)
-
-    {:erlang.list_to_binary(bytes), rng2}
-  end
-
-  # --- Delta Minimizer -------------------------------------------------------
-
-  @doc """
-  Greedily shrinks a failing `input` for `target` while preserving a failure.
-  """
-  def minimize(target, input, opts \\ []) when target in @targets and is_binary(input) do
-    if check(target, input, opts) == :ok do
-      input
-    else
-      input
-      |> shrink_chunks(target, opts, max(div(byte_size(input), 2), 1))
-      |> shrink_tail(target, opts)
-    end
-  end
-
-  defp shrink_chunks(bin, _target, _opts, step) when step < 1 or byte_size(bin) <= 1, do: bin
-
-  defp shrink_chunks(bin, target, opts, step) do
-    case try_delete_chunk(bin, target, opts, 0, step) do
-      {:shrunk, bin2} ->
-        shrink_chunks(bin2, target, opts, min(step, max(div(byte_size(bin2), 2), 1)))
-
-      :unchanged ->
-        shrink_chunks(bin, target, opts, div(step, 2))
-    end
-  end
-
-  defp try_delete_chunk(bin, _target, _opts, pos, _step) when pos >= byte_size(bin),
-    do: :unchanged
-
-  defp try_delete_chunk(bin, target, opts, pos, step) do
-    del = min(step, byte_size(bin) - pos)
-    <<pre::binary-size(^pos), _::binary-size(^del), post::binary>> = bin
-    cand = <<pre::binary, post::binary>>
-
-    if check(target, cand, opts) != :ok do
-      {:shrunk, cand}
-    else
-      try_delete_chunk(bin, target, opts, pos + step, step)
-    end
-  end
-
-  defp shrink_tail(bin, _target, _opts) when byte_size(bin) <= 1, do: bin
-
-  defp shrink_tail(bin, target, opts) do
-    cand = binary_part(bin, 0, byte_size(bin) - 1)
-    if check(target, cand, opts) != :ok, do: shrink_tail(cand, target, opts), else: bin
-  end
+  @impl true
+  def run(input), do: Exnode.Test.P2PFuzz.run_codec_block(input)
 end
