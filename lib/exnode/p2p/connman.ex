@@ -25,9 +25,15 @@ defmodule Exnode.P2P.Connman do
   * Outbound targets come from the address book as in Core's
     `ThreadOpenConnections`: anchors first (the block-relay peers of the
     last run, `anchors.dat`), then full-relay slots, then block-relay ones;
-    once full, a **feeler** every ~2 minutes (exponential) to a new-table
-    address or to a tried entry a pending move would displace
-    (test-before-evict). Each pick is retried up to 100 times, skipping a
+    once full, an extra full-relay outbound peer when a stale tip is detected
+    (`CheckForStaleTipAndEvictPeers` / `TipMayBeStale`), an extra
+    block-relay-only peer every ~5 minutes (exponential) once initial sync
+    catches up near the tip (`CanDirectFetch` / `StartExtraBlockRelayPeers`),
+    or a **feeler** every ~2 minutes (exponential) to a new-table address or
+    to a tried entry a pending move would displace (test-before-evict). Extra
+    outbound slots share one permit above `max_full + max_block` (Core
+    `semOutbound`) and are trimmed every 45 s by `OutboundRotation` (Core
+    `EvictExtraOutboundPeers`). Each pick is retried up to 100 times, skipping a
     network group already used, an address tried in the last 10 minutes
     (until 30 picks), missing services, bad ports (until 50 picks),
     discouraged and already-connected addresses. Failures count against an
@@ -48,8 +54,19 @@ defmodule Exnode.P2P.Connman do
   import Bitwise
   require Logger
 
+  alias Exnode.Chain.{HeaderIndex, Headers}
+  alias Exnode.Chain.State, as: ChainState
   alias Exnode.Clock
-  alias Exnode.P2P.{AddrMan, Discouraged, NetAddr, Peer, PeerFile}
+
+  alias Exnode.P2P.{
+    AddrMan,
+    BlockDownload,
+    Discouraged,
+    NetAddr,
+    OutboundRotation,
+    Peer,
+    PeerFile
+  }
 
   @max_full_relay 8
   @max_block_relay 2
@@ -132,6 +149,9 @@ defmodule Exnode.P2P.Connman do
   @doc "Networks we can connect to (Core g_reachable_nets: no proxy, so IPv4 and IPv6)."
   def reachable_nets, do: @reachable_nets
 
+  @doc "Stale-tip and extra-block-relay rotation state (for diagnostics and tests)."
+  def stale_tip_state(server), do: GenServer.call(server, :stale_tip_state, 5_000)
+
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
@@ -141,6 +161,25 @@ defmodule Exnode.P2P.Connman do
     node = Keyword.fetch!(opts, :node)
     clock = Keyword.get(opts, :clock, node[:clock])
     disc_path = Keyword.get(opts, :discouraged_path)
+    now_mono = Clock.mono(clock, :second)
+    now_wall = Clock.now(clock)
+
+    extra_peer_check_s =
+      Keyword.get(
+        opts,
+        :extra_peer_check_interval_s,
+        OutboundRotation.extra_peer_check_interval_s()
+      )
+
+    stale_check_s =
+      Keyword.get(opts, :stale_check_interval_s, OutboundRotation.stale_check_interval_s())
+
+    extra_block_relay_s =
+      Keyword.get(
+        opts,
+        :extra_block_relay_interval_s,
+        OutboundRotation.extra_block_relay_interval_s()
+      )
 
     st = %{
       anchors_path: anchors_path,
@@ -148,7 +187,21 @@ defmodule Exnode.P2P.Connman do
       connman_name: Keyword.get(opts, :name),
       magic: magic,
       anchors: read_anchors(anchors_path, magic),
-      next_feeler: Clock.mono(clock, :second) + exp_delay(@feeler_interval_s),
+      next_feeler: now_mono + exp_delay(@feeler_interval_s),
+      next_extra_block_relay: now_mono + exp_delay(extra_block_relay_s),
+      next_extra_peer_check: now_mono + extra_peer_check_s,
+      next_stale_tip_check: now_mono + stale_check_s,
+      extra_peer_check_interval_s: extra_peer_check_s,
+      stale_check_interval_s: stale_check_s,
+      minimum_connect_time_s:
+        Keyword.get(opts, :minimum_connect_time_s, OutboundRotation.minimum_connect_time_s()),
+      extra_block_relay_interval_s: extra_block_relay_s,
+      try_new_outbound_peer: false,
+      extra_block_relay_enabled: false,
+      last_tip_hash: nil,
+      last_tip_update: now_wall,
+      in_flight_fun: Keyword.get(opts, :in_flight_fun),
+      tip_info_fun: Keyword.get(opts, :tip_info_fun),
       node: node,
       sup: Keyword.fetch!(opts, :peer_sup),
       manual: Keyword.get(opts, :connect),
@@ -160,6 +213,7 @@ defmodule Exnode.P2P.Connman do
           Keyword.get_lazy(opts, :max_fds, &Exnode.FdBudget.soft_limit/0)
         ),
       evict_grace_ms: Keyword.get(opts, :evict_grace_ms, @evict_grace_ms),
+      next_peer_id: 1,
       peers: %{},
       monitors: %{},
       # Discouraged IPs (no port) with their insertion times, 24 h TTL, saved
@@ -168,16 +222,16 @@ defmodule Exnode.P2P.Connman do
         read_discouraged(
           disc_path,
           magic,
-          Clock.now(clock),
+          now_wall,
           Keyword.take(opts, [:discouraged_cap])
         ),
       disc_path: disc_path,
-      disc_flushed_at: nil,
+      disc_flushed_at: now_mono,
       clock: clock,
       # Bootstrap state (non-manual mode): times in monotonic seconds,
       # DNS seeding :idle | {:running, monitor ref} and when it last started,
       # and Core's add_fixed_seeds flag (fixed seeds are added once per run).
-      started_at: nil,
+      started_at: now_mono,
       dns: :idle,
       dns_last: nil,
       add_fixed_seeds: true,
@@ -188,9 +242,9 @@ defmodule Exnode.P2P.Connman do
       netgroup_key: :crypto.strong_rand_bytes(32)
     }
 
+    st = init_tip_hash(st)
     send(self(), :tick)
-    now = mono_s(st)
-    {:ok, %{st | started_at: now, disc_flushed_at: now}}
+    {:ok, st}
   end
 
   @impl true
@@ -266,6 +320,16 @@ defmodule Exnode.P2P.Connman do
   def handle_call({:reject_discouraged, addrs}, _from, st),
     do: {:reply, Enum.reject(addrs, &disc?(st, Discouraged.key(&1))), st}
 
+  def handle_call(:stale_tip_state, _from, st) do
+    {:reply,
+     %{
+       try_new_outbound_peer: st.try_new_outbound_peer,
+       extra_block_relay_enabled: st.extra_block_relay_enabled,
+       last_tip_hash: st.last_tip_hash,
+       last_tip_update: st.last_tip_update
+     }, st}
+  end
+
   @impl true
   def handle_info(:tick, st) do
     Process.send_after(self(), :tick, @tick_ms)
@@ -279,6 +343,15 @@ defmodule Exnode.P2P.Connman do
   end
 
   def handle_info({:peer_stats, pid, stats}, st), do: {:noreply, update_stats(st, pid, stats)}
+
+  # Core UpdatedBlockTip: record when our active tip last advanced.
+  def handle_info({:block_connected, hash, _height}, st) do
+    {:noreply, %{st | last_tip_hash: hash, last_tip_update: Clock.now(st.clock)}}
+  end
+
+  def handle_info({:block_disconnected, _hash}, st), do: {:noreply, st}
+  def handle_info({:block_invalid, _hash, _reason}, st), do: {:noreply, st}
+  def handle_info({:block_quarantined, _hash, _error}, st), do: {:noreply, st}
 
   # Core: VERSION from an outbound peer -> AddrMan::Good (moves it to tried,
   # or records a collision). Feelers report the same, then disconnect.
@@ -374,14 +447,221 @@ defmodule Exnode.P2P.Connman do
     {:noreply, st}
   end
 
-  # The periodic pass: overdue evictions, discouragement flush, seeding,
-  # outbound slots.
+  # The periodic pass: overdue evictions, discouragement flush, tip freshness,
+  # stale-tip & extra-outbound eviction, seeding, outbound slots.
   defp tick(st) do
     st
     |> kill_overdue_evictions()
     |> maybe_flush_discouraged()
+    |> refresh_tip_update()
+    |> check_stale_tip_and_evict_peers()
     |> maybe_seed()
     |> fill_slots()
+  end
+
+  defp init_tip_hash(st) do
+    case current_tip_info(st) do
+      %{hash: hash} -> %{st | last_tip_hash: hash}
+      _ -> st
+    end
+  end
+
+  # Belt-and-suspenders alongside `{:block_connected, hash, _}`: notice any
+  # tip change from the lock-free ChainState view (e.g. across restarts).
+  defp refresh_tip_update(st) do
+    case current_tip_info(st) do
+      %{hash: hash} when hash != st.last_tip_hash ->
+        %{st | last_tip_hash: hash, last_tip_update: Clock.now(st.clock)}
+
+      _ ->
+        st
+    end
+  end
+
+  # Core PeerManagerImpl::CheckForStaleTipAndEvictPeers (net_processing.cpp),
+  # scheduled every EXTRA_PEER_CHECK_INTERVAL (45 s):
+  # 1. Evict extra block-relay-only and extra outbound-full-relay peers.
+  # 2. Every STALE_CHECK_INTERVAL (10 min), check TipMayBeStale and toggle
+  #    try_new_outbound_peer in automatic outbound mode.
+  # 3. Once CanDirectFetch is true, enable periodic extra block-relay peers
+  #    (StartExtraBlockRelayPeers).
+  defp check_stale_tip_and_evict_peers(st) do
+    now_mono = mono_s(st)
+
+    if now_mono < st.next_extra_peer_check do
+      st
+    else
+      now_wall = Clock.now(st.clock)
+
+      st
+      |> Map.put(:next_extra_peer_check, now_mono + st.extra_peer_check_interval_s)
+      |> evict_extra_outbound_peers(now_mono)
+      |> maybe_check_stale_tip(now_mono, now_wall)
+      |> maybe_start_extra_block_relay(now_wall)
+    end
+  end
+
+  # Core PeerManagerImpl::EvictExtraOutboundPeers (net_processing.cpp:5561).
+  defp evict_extra_outbound_peers(st, now_mono) do
+    candidates = rotation_candidates(st)
+    extra_block? = OutboundRotation.extra_block_relay_count(candidates, st.max_block) > 0
+    extra_full? = OutboundRotation.extra_full_outbound_count(candidates, st.max_full) > 0
+
+    if extra_block? or extra_full? do
+      opts = [
+        min_connect_time_s: st.minimum_connect_time_s,
+        in_flight_peers: in_flight_peers(st)
+      ]
+
+      st
+      |> maybe_evict_extra_block_relay(candidates, extra_block?, now_mono, opts)
+      |> maybe_evict_extra_full_outbound(candidates, extra_full?, now_mono, opts)
+    else
+      st
+    end
+  end
+
+  defp maybe_evict_extra_block_relay(st, _candidates, false, _now_mono, _opts), do: st
+
+  defp maybe_evict_extra_block_relay(st, candidates, true, now_mono, opts) do
+    case OutboundRotation.select_extra_block_relay_to_evict(
+           candidates,
+           st.max_block,
+           now_mono,
+           opts
+         ) do
+      {:evict, pid} ->
+        Logger.info("disconnecting extra block-relay-only peer #{inspect(st.peers[pid].target)}")
+        mark_evicting(st, pid)
+
+      :none ->
+        st
+    end
+  end
+
+  defp maybe_evict_extra_full_outbound(st, _candidates, false, _now_mono, _opts), do: st
+
+  defp maybe_evict_extra_full_outbound(st, candidates, true, now_mono, opts) do
+    case OutboundRotation.select_extra_full_outbound_to_evict(
+           candidates,
+           st.max_full,
+           now_mono,
+           opts
+         ) do
+      {:evict, pid} ->
+        Logger.info(
+          "disconnecting extra outbound-full-relay peer #{inspect(st.peers[pid].target)}"
+        )
+
+        st
+        |> mark_evicting(pid)
+        |> Map.put(:try_new_outbound_peer, false)
+
+      :none ->
+        st
+    end
+  end
+
+  defp rotation_candidates(st) do
+    for {pid, p} <- st.peers do
+      %{
+        pid: pid,
+        id: p.id,
+        type: p.type,
+        ready: p.ready,
+        evicting: p.evicting,
+        network: p.network || :unroutable,
+        connected_s: System.convert_time_unit(p.stats.connected, :microsecond, :second),
+        last_block_time: p.stats.last_block_time,
+        last_block_announcement: p.stats.last_block_announcement,
+        chain_sync_protect: p.stats.chain_sync_protect
+      }
+    end
+  end
+
+  defp maybe_check_stale_tip(%{next_stale_tip_check: next} = st, now_mono, _now_wall)
+       when now_mono < next,
+       do: st
+
+  defp maybe_check_stale_tip(%{manual: manual} = st, now_mono, _now_wall) when manual != nil,
+    do: %{st | next_stale_tip_check: now_mono + st.stale_check_interval_s}
+
+  defp maybe_check_stale_tip(st, now_mono, now_wall) do
+    st =
+      case current_tip_info(st) do
+        nil ->
+          st
+
+        _tip ->
+          any_in_flight? = MapSet.size(in_flight_peers(st)) > 0
+          spacing = st.node.params.pow_target_spacing
+
+          if OutboundRotation.tip_may_be_stale?(
+               st.last_tip_update,
+               now_wall,
+               spacing,
+               any_in_flight?
+             ) do
+            Logger.info(
+              "potential stale tip detected, will try using extra outbound peer " <>
+                "(last tip update: #{now_wall - st.last_tip_update} s ago)"
+            )
+
+            %{st | try_new_outbound_peer: true}
+          else
+            %{st | try_new_outbound_peer: false}
+          end
+      end
+
+    %{st | next_stale_tip_check: now_mono + st.stale_check_interval_s}
+  end
+
+  defp maybe_start_extra_block_relay(%{extra_block_relay_enabled: true} = st, _now_wall), do: st
+
+  defp maybe_start_extra_block_relay(st, now_wall) do
+    with %{time: tip_time} <- current_tip_info(st),
+         true <-
+           OutboundRotation.can_direct_fetch?(
+             tip_time,
+             now_wall,
+             st.node.params.pow_target_spacing
+           ) do
+      Logger.debug("enabling extra block-relay-only peers")
+      %{st | extra_block_relay_enabled: true}
+    else
+      _ -> st
+    end
+  end
+
+  defp current_tip_info(%{tip_info_fun: fun}) when is_function(fun, 0), do: fun.()
+
+  defp current_tip_info(%{node: %{chain_state: cs, headers: headers}})
+       when is_atom(cs) and cs != nil and is_atom(headers) and headers != nil do
+    with view when view != nil <- ChainState.view(cs),
+         idx when idx != nil <- Headers.index(headers),
+         %{hash: hash} <- ChainState.view_tip(view),
+         entry when entry != nil <- HeaderIndex.lookup(idx, hash) do
+      %{hash: hash, time: entry.time}
+    else
+      _ -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp current_tip_info(_st), do: nil
+
+  defp in_flight_peers(%{in_flight_fun: fun}) when is_function(fun, 0), do: fun.()
+
+  defp in_flight_peers(%{node: %{block_download: bd}}) when bd != nil,
+    do: book(fn -> BlockDownload.in_flight_peers(bd) end, MapSet.new())
+
+  defp in_flight_peers(_st), do: MapSet.new()
+
+  defp mark_evicting(st, pid) do
+    send(pid, {:disconnect, :evicted})
+    deadline = Clock.mono(st.clock, :millisecond) + st.evict_grace_ms
+    update_in(st.peers[pid], &%{&1 | evicting: true, evict_deadline: deadline})
   end
 
   # An evicted peer still tracked past its deadline (no DOWN yet) did not act
@@ -498,6 +778,12 @@ defmodule Exnode.P2P.Connman do
     count = fn type -> Enum.count(st.peers, fn {_, p} -> p.type == type end) end
     full = count.(:outbound_full_relay)
     block = count.(:block_relay)
+    feeler = count.(:feeler)
+    # Core semOutbound: at most max_full + max_block + 1 automatic outbound
+    # connections at once (one extra permit shared by stale-tip extra outbound,
+    # extra block-relay rotation, and feelers).
+    auto_cap = st.max_full + st.max_block + 1
+    auto_total = full + block + feeler
     now = mono_s(st)
 
     cond do
@@ -510,7 +796,17 @@ defmodule Exnode.P2P.Connman do
       block < st.max_block ->
         try_outbound(st, :block_relay)
 
-      now >= st.next_feeler and count.(:feeler) == 0 ->
+      st.try_new_outbound_peer and st.max_full > 0 and auto_total < auto_cap ->
+        try_outbound(st, :outbound_full_relay)
+
+      st.extra_block_relay_enabled and st.max_block > 0 and
+        now >= st.next_extra_block_relay and auto_total < auto_cap ->
+        try_outbound(
+          %{st | next_extra_block_relay: now + exp_delay(st.extra_block_relay_interval_s)},
+          :block_relay
+        )
+
+      now >= st.next_feeler and feeler == 0 and auto_total < auto_cap ->
         try_outbound(%{st | next_feeler: now + exp_delay(@feeler_interval_s)}, :feeler)
 
       true ->
@@ -802,12 +1098,17 @@ defmodule Exnode.P2P.Connman do
         %{st | monitors: Map.put(st.monitors, pid, Process.monitor(pid))}
       end
 
-    group = if target, do: AddrMan.group(addr_key(target)), else: nil
+    key = target && addr_key(target)
+    group = if key, do: AddrMan.group(key), else: nil
+    id = st.next_peer_id
 
-    put_in(st.peers[pid], %{
+    %{st | next_peer_id: id + 1}
+    |> put_in([:peers, pid], %{
+      id: id,
       type: type,
       target: target,
       group: group,
+      network: network(key),
       ready: false,
       v2: v2,
       evicting: false,
@@ -844,7 +1145,9 @@ defmodule Exnode.P2P.Connman do
       connected: Clock.mono(st.clock, :microsecond),
       min_ping: :infinity,
       last_block_time: 0,
+      last_block_announcement: 0,
       last_tx_time: 0,
+      chain_sync_protect: false,
       relevant_services: false,
       relay_txs: false
     }
@@ -893,9 +1196,7 @@ defmodule Exnode.P2P.Connman do
 
       pid ->
         Logger.info("evicting inbound peer #{inspect(st.peers[pid].target)}")
-        send(pid, {:disconnect, :evicted})
-        deadline = Clock.mono(st.clock, :millisecond) + st.evict_grace_ms
-        {:ok, update_in(st.peers[pid], &%{&1 | evicting: true, evict_deadline: deadline})}
+        {:ok, mark_evicting(st, pid)}
     end
   end
 

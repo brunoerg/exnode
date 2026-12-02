@@ -167,6 +167,9 @@ defmodule Exnode.P2P.BlockDownload do
   @doc "Blocks in transit: `hash => {peer, since_ms, height}` (checking reservations excluded)."
   def in_flight(server), do: GenServer.call(server, :in_flight, 5_000)
 
+  @doc "Set of peer PIDs that currently hold at least one requested block in flight."
+  def in_flight_peers(server), do: GenServer.call(server, :in_flight_peers, 5_000)
+
   @doc "Checking reservations: `hash => {peer, since_ms, height}`."
   def checking(server), do: GenServer.call(server, :checking, 5_000)
 
@@ -234,6 +237,15 @@ defmodule Exnode.P2P.BlockDownload do
          {h, %{state: :requested} = r} <- st.in_flight,
          into: %{},
          do: {h, {r.peer, r.since, r.height}}
+       ), st}
+
+  def handle_call(:in_flight_peers, _from, st),
+    do:
+      {:reply,
+       for(
+         {_, %{state: :requested, peer: p}} <- st.in_flight,
+         into: MapSet.new(),
+         do: p
        ), st}
 
   def handle_call(:checking, _from, st),
