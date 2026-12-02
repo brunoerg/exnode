@@ -146,11 +146,18 @@ defmodule Exnode.P2P.AddrMan do
     Process.flag(:trap_exit, true)
     path = opts[:path]
     magic = Keyword.get(opts, :magic, <<0, 0, 0, 0>>)
+
     asmap =
       case opts[:asmap] do
-        nil -> nil
-        %ASMap{} = m -> m
-        other -> raise ArgumentError, "invalid :asmap option #{inspect(other)}; expected nil or %Exnode.P2P.ASMap{}"
+        nil ->
+          nil
+
+        %ASMap{} = m ->
+          m
+
+        other ->
+          raise ArgumentError,
+                "invalid :asmap option #{inspect(other)}; expected nil or %Exnode.P2P.ASMap{}"
       end
 
     table =
