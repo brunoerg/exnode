@@ -4,6 +4,7 @@ defmodule Exnode.CLITest do
   alias Exnode.Store.KV
 
   @moduletag :tmp_dir
+  @asmap_raw_path Path.expand("../../vendor/bitcoin/src/test/data/asmap.raw", __DIR__)
 
   defp run_cli(fun_expr) do
     erl = System.find_executable("erl")
@@ -227,5 +228,64 @@ defmodule Exnode.CLITest do
     assert code == 1
     assert out =~ "invalid block hash"
     assert Exnode.Store.Guard.inspect_lock(chain_dir) == :clean
+  end
+
+  test "node validates --asmap (absolute, relative to datadir/chain, missing, and corrupt)", %{
+    tmp_dir: dir
+  } do
+    # Missing file (relative resolves under <datadir>/<chain>).
+    {out_missing, code_missing} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--asmap">>, <<"missing.dat">>])|
+      )
+
+    assert code_missing == 1
+    assert out_missing =~ "could not find asmap file"
+    assert out_missing =~ Path.join([dir, "regtest", "missing.dat"])
+
+    # Invalid/corrupt ASMap file.
+    bad_path = Path.join(dir, "bad.asmap")
+    File.write!(bad_path, <<0xFF, 0xFF>>)
+
+    {out_bad, code_bad} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--asmap">>, <<"#{bad_path}">>])|
+      )
+
+    assert code_bad == 1
+    assert out_bad =~ "could not parse asmap file"
+
+    # Valid absolute path passes ASMap loading and reaches the FD budget check.
+    {out_abs, code_abs} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--asmap">>, <<"#{@asmap_raw_path}">>, <<"--max-connections">>, <<"999999">>])|
+      )
+
+    assert code_abs == 1
+    assert out_abs =~ "not enough file descriptors"
+
+    # Valid relative path placed inside <datadir>/<chain> also loads cleanly.
+    chain_dir = Path.join(dir, "regtest")
+    File.mkdir_p!(chain_dir)
+    File.cp!(@asmap_raw_path, Path.join(chain_dir, "asmap.dat"))
+
+    {out_rel, code_rel} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--asmap">>, <<"asmap.dat">>, <<"--max-connections">>, <<"999999">>])|
+      )
+
+    assert code_rel == 1
+    assert out_rel =~ "not enough file descriptors"
+
+    # Tilde-prefixed paths expand against HOME, not <datadir>/<chain>.
+    {out_tilde, code_tilde} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--asmap">>, <<"~/exnode_nonexistent_asmap.dat">>])|
+      )
+
+    assert code_tilde == 1
+    assert out_tilde =~ "could not find asmap file"
+    assert out_tilde =~ Path.expand("~/exnode_nonexistent_asmap.dat")
+    refute out_tilde =~ Path.join([dir, "regtest", "~"])
   end
 end

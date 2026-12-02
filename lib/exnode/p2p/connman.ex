@@ -880,7 +880,9 @@ defmodule Exnode.P2P.Connman do
   defp connect_anchor(%{anchors: [a | rest]} = st) do
     st = %{st | anchors: rest}
     k = AddrMan.key(a)
-    group_ok? = a.net not in [:ipv4, :ipv6] or AddrMan.group(a, st.asmap) not in outbound_groups(st)
+
+    group_ok? =
+      a.net not in [:ipv4, :ipv6] or AddrMan.group(a, st.asmap) not in outbound_groups(st)
 
     if NetAddr.valid?(a) and not NetAddr.local?(a) and a.net in st.reachable_nets and
          desirable?(a.services) and not already_connected?(connected_targets(st), k) and
@@ -925,6 +927,7 @@ defmodule Exnode.P2P.Connman do
 
           not NetAddr.valid?(info) or NetAddr.local?(info) ->
             {:halt, nil}
+
           # Only very recently tried addresses after 30 picks.
           now - info.last_try < 600 and tries < 30 ->
             {:cont, nil}

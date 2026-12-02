@@ -26,12 +26,14 @@ defmodule Mix.Tasks.Exnode.Node do
   `--restport <port>` (Esplora REST API).
 
   P2P options: `--no-v2transport` (BIP324 off; on by default, as Core's
-  `-v2transport=1`), `--proxy <host[:port]>` (SOCKS5 proxy for all outbound
-  connections, default port 9050; enables Tor v3 `.onion` dialing),
-  `--onion <host[:port]>` (SOCKS5 proxy for Tor v3 `.onion` peers only,
-  overrides `--proxy` for `.onion`), `--no-proxyrandomize` (disable randomized
-  SOCKS5 credentials for Tor stream isolation), `--onlynet <ipv4|ipv6|onion>`
-  (repeatable; restrict outbound connections to the listed networks).
+  `-v2transport=1`), `--asmap <file>` (ASN mapping file for peer bucketing
+  and selection; relative paths resolve under `<datadir>/<chain>`),
+  `--proxy <host[:port]>` (SOCKS5 proxy for all outbound connections, default
+  port 9050; enables Tor v3 `.onion` dialing), `--onion <host[:port]>`
+  (SOCKS5 proxy for Tor v3 `.onion` peers only, overrides `--proxy` for
+  `.onion`), `--no-proxyrandomize` (disable randomized SOCKS5 credentials for
+  Tor stream isolation), `--onlynet <ipv4|ipv6|onion>` (repeatable; restrict
+  outbound connections to the listed networks).
 
   Storage options: `--datadir-cold <dir>` (inputs and witness segments, which
   are rarely read), `--prune-witness` (keep witness data for the last 288

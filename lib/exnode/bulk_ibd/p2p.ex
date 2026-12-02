@@ -103,6 +103,7 @@ defmodule Exnode.BulkIBD.P2P do
     b_opts = bulk_opts(opts)
     skip_wit? = Keyword.get(b_opts, :skip_witness, false) == true
     clock = Keyword.get_lazy(opts, :clock, &Clock.new/0)
+    asmap = Node.resolve_asmap!(opts[:asmap], chain_dir)
     ref = make_ref()
 
     services =
@@ -130,9 +131,14 @@ defmodule Exnode.BulkIBD.P2P do
       local_nonces: n.local_nonces,
       services: services,
       filter_index: nil,
+      asmap: asmap,
       user_agent: "/exnode:0.1.0/",
       serve_headers: Keyword.get(opts, :serve_headers, true)
     }
+
+    if asmap do
+      Logger.info("Using asmap version #{Exnode.P2P.ASMap.version_hex(asmap)} for IP bucketing")
+    end
 
     bulk_peers = max(Keyword.get(opts, :bulk_peers, @default_bulk_peers), 1)
     default_full = max(1, div(bulk_peers * 3, 5))
@@ -189,6 +195,7 @@ defmodule Exnode.BulkIBD.P2P do
        name: n.addrman,
        path: Path.join(chain_dir, "peers.dat"),
        magic: params.magic,
+       asmap: asmap,
        clock: fn -> Clock.now(clock) end},
       {SyncState, name: n.sync},
       {BlockDownload, bd_opts},

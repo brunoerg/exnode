@@ -319,4 +319,40 @@ defmodule Exnode.BulkIBD.P2PTest do
     assert client_store.txindex == seeder_store.txindex
     assert client_store.spends == seeder_store.spends
   end
+
+  test "BulkIBD.P2P forwards :asmap to AddrMan and Connman", %{tmp_dir: dir} do
+    asmap_path = Path.expand("../../vendor/bitcoin/src/test/data/asmap.raw", __DIR__)
+    {:ok, asmap} = Exnode.P2P.ASMap.load(asmap_path)
+    p = ChainParams.get(:regtest)
+    {blocks, _cbs} = SpendChain.build(p.genesis.header, 2)
+    ms_block = List.last(blocks)
+
+    run_name = :"BulkAsmapP2P_#{System.unique_integer([:positive])}"
+    n = Node.names(run_name)
+    client_chain_dir = Path.join(dir, "regtest")
+
+    task =
+      Task.async(fn ->
+        BulkP2P.sync(
+          client_chain_dir,
+          p,
+          %{height: 2, hash: ms_block.header.hash},
+          name: run_name,
+          connect: [],
+          asmap: asmap,
+          timeout_ms: 5_000
+        )
+      end)
+
+    try do
+      wait_until(fn ->
+        Process.whereis(n.addrman) != nil and Process.whereis(n.connman) != nil
+      end)
+
+      assert :sys.get_state(n.addrman).asmap == asmap
+      assert :sys.get_state(n.connman).asmap == asmap
+    after
+      Task.shutdown(task, :brutal_kill)
+    end
+  end
 end
