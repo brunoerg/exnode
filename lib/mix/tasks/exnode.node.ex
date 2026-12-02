@@ -15,7 +15,8 @@ defmodule Mix.Tasks.Exnode.Node do
   `--restport <port>` (Esplora REST API).
 
   P2P options: `--no-v2transport` (BIP324 off; on by default, as Core's
-  `-v2transport=1`).
+  `-v2transport=1`), `--asmap <file>` (ASN mapping file for peer bucketing
+  and selection; relative paths resolve under `<datadir>/<chain>`).
 
   Storage options: `--datadir-cold <dir>` (inputs and witness segments, which
   are rarely read), `--prune-witness` (keep witness data for the last 288
