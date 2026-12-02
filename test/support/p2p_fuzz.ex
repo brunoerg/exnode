@@ -225,15 +225,17 @@ defmodule Exnode.Test.P2PFuzz do
 
   def run_compact_block(<<sel, rest::binary>>) do
     sliced = Oracle.pad_slice(rest)
+    mempool_mode = sel >>> 2 &&& 0x03
+    segwit_active = (sel &&& 0x10) == 0
 
-    case rem(sel, 3) do
+    case sel &&& 0x03 do
       0 ->
         case CompactBlock.decode(sliced) do
           {:ok, %CompactBlock{} = cb} ->
             with :ok <- Oracle.check_detached(cb.header.raw, :compact_block_header),
                  :ok <- check_prefilled_detached(cb.prefilled),
-                 :ok <- check_compact_block_init(cb) do
-              _ = CompactBlock.encode(cb)
+                 :ok <- check_compact_block_roundtrip(cb),
+                 :ok <- check_compact_block_reconstruction(cb, mempool_mode, segwit_active) do
               :ok
             end
 
@@ -273,13 +275,43 @@ defmodule Exnode.Test.P2PFuzz do
       2 ->
         case CompactBlock.decode_blocktxn(sliced) do
           {:ok, hash, txs} when byte_size(hash) == 32 and is_list(txs) ->
-            :ok
+            re = CompactBlock.encode_blocktxn(hash, txs)
+
+            case CompactBlock.decode_blocktxn(re) do
+              {:ok, ^hash, txs2} when length(txs2) == length(txs) -> :ok
+              other -> {:fail, {:blocktxn_roundtrip_mismatch, other}}
+            end
 
           {:error, :malformed} ->
             :ok
 
           other ->
             {:fail, {:unexpected_blocktxn_result, other}}
+        end
+
+      3 ->
+        case Block.decode_exact(sliced) do
+          {:ok, %Block{txs: [_ | _]} = blk} ->
+            nonce = :erlang.phash2({sel, byte_size(sliced)})
+            cb = CompactBlock.from_block(blk, nonce)
+            wire = CompactBlock.encode(cb)
+
+            case CompactBlock.decode(Oracle.pad_slice(wire)) do
+              {:ok, %CompactBlock{} = cb2} ->
+                with :ok <- check_from_block_parity(cb, cb2),
+                     :ok <- check_from_block_reconstruction(blk, cb2, mempool_mode, segwit_active) do
+                  :ok
+                end
+
+              other ->
+                {:fail, {:from_block_decode_failed, other}}
+            end
+
+          {:ok, %Block{txs: []}} ->
+            :ok
+
+          {:error, _} ->
+            :ok
         end
     end
   end
@@ -631,8 +663,50 @@ defmodule Exnode.Test.P2PFuzz do
     end)
   end
 
-  defp check_compact_block_init(cb) do
-    case CompactBlock.init(cb, fn _keys, _ids -> %{} end) do
+  defp check_compact_block_roundtrip(cb) do
+    re = CompactBlock.encode(cb)
+
+    case CompactBlock.decode(re) do
+      {:ok, %CompactBlock{} = cb2} ->
+        if cb2.nonce == cb.nonce and cb2.short_ids == cb.short_ids and
+             length(cb2.prefilled) == length(cb.prefilled) do
+          :ok
+        else
+          {:fail, :compact_block_roundtrip_mismatch}
+        end
+
+      other ->
+        {:fail, {:compact_block_roundtrip_decode_failed, other}}
+    end
+  end
+
+  defp check_compact_block_reconstruction(cb, mempool_mode, segwit_active) do
+    pool_tx = fallback_sample_tx(cb)
+
+    match_fn = fn _keys, short_ids ->
+      case mempool_mode do
+        0 ->
+          %{}
+
+        1 ->
+          # Simulate mempool hit on first short_id and collision on second.
+          case short_ids do
+            [id1, id2 | _] -> %{id1 => pool_tx, id2 => :collided}
+            [id1] -> %{id1 => pool_tx}
+            [] -> %{}
+          end
+
+        2 ->
+          # Simulate every short_id colliding in the mempool.
+          Map.new(short_ids, &{&1, :collided})
+
+        3 ->
+          # Simulate mempool filling all short_ids (capped to keep fuzz runs fast).
+          short_ids |> Enum.take(16) |> Map.new(&{&1, pool_tx})
+      end
+    end
+
+    case CompactBlock.init(cb, match_fn) do
       :invalid ->
         :ok
 
@@ -640,16 +714,129 @@ defmodule Exnode.Test.P2PFuzz do
         :ok
 
       {:ok, partial} ->
-        missing = CompactBlock.missing(partial)
+        gaps = CompactBlock.missing(partial)
 
-        if is_list(missing) and length(missing) == length(cb.short_ids),
-          do: :ok,
-          else:
-            {:fail,
-             {:compact_block_missing_count_mismatch, length(missing), length(cb.short_ids)}}
+        cond do
+          not is_list(gaps) or length(gaps) > length(cb.short_ids) ->
+            {:fail, {:compact_block_missing_bounds, length(gaps), length(cb.short_ids)}}
+
+          true ->
+            # Wrong missing count must always be rejected as :invalid.
+            bad_fill =
+              if gaps == [],
+                do: CompactBlock.fill(partial, [pool_tx], segwit_active),
+                else: CompactBlock.fill(partial, [], segwit_active)
+
+            if bad_fill != :invalid do
+              {:fail, {:compact_block_bad_fill_not_invalid, bad_fill}}
+            else
+              if length(gaps) <= 16 do
+                missing_txs = List.duplicate(pool_tx, length(gaps))
+
+                fill_res =
+                  if segwit_active,
+                    do: CompactBlock.fill(partial, missing_txs),
+                    else: CompactBlock.fill(partial, missing_txs, false)
+
+                case fill_res do
+                  {:ok, %Block{}} -> :ok
+                  :failed -> :ok
+                  other -> {:fail, {:compact_block_fill_unexpected, other}}
+                end
+              else
+                :ok
+              end
+            end
+        end
 
       other ->
         {:fail, {:compact_block_init_unexpected, other}}
+    end
+  end
+
+  defp check_from_block_parity(cb, cb2) do
+    if cb2.nonce == cb.nonce and cb2.short_ids == cb.short_ids and
+         length(cb2.prefilled) == length(cb.prefilled) do
+      :ok
+    else
+      {:fail, :from_block_roundtrip_mismatch}
+    end
+  end
+
+  defp check_from_block_reconstruction(blk, cb, mempool_mode, segwit_active) do
+    [_cb_tx | rest_txs] = blk.txs
+
+    match_fn = fn {k0, k1}, wanted_ids ->
+      wanted = MapSet.new(wanted_ids)
+
+      rest_txs
+      |> Enum.with_index()
+      |> Enum.reduce(%{}, fn {tx, idx}, acc ->
+        sid = CompactBlock.short_id(k0, k1, tx.wtxid)
+
+        if MapSet.member?(wanted, sid) do
+          case mempool_mode do
+            0 -> acc
+            1 when rem(idx, 2) == 0 -> Map.put(acc, sid, tx)
+            1 -> acc
+            2 when idx == 0 -> Map.put(acc, sid, :collided)
+            2 -> Map.put(acc, sid, tx)
+            3 -> Map.put(acc, sid, tx)
+          end
+        else
+          acc
+        end
+      end)
+    end
+
+    case CompactBlock.init(cb, match_fn) do
+      :failed ->
+        # Short-id collision inside the block itself.
+        :ok
+
+      {:ok, partial} ->
+        gaps = CompactBlock.missing(partial)
+        txs_tuple = List.to_tuple(blk.txs)
+        missing_txs = Enum.map(gaps, &elem(txs_tuple, &1))
+
+        case CompactBlock.fill(partial, missing_txs, segwit_active) do
+          {:ok, %Block{} = rebuilt} ->
+            if IO.iodata_to_binary(Block.encode(rebuilt)) ==
+                 IO.iodata_to_binary(Block.encode(blk)) do
+              :ok
+            else
+              {:fail, :from_block_rebuilt_mismatch}
+            end
+
+          :failed ->
+            # Expected when the mutated block fails merkle root, witness commitment,
+            # or 64-byte non-coinbase mutation checks.
+            if CompactBlock.mutated?(blk, segwit_active) do
+              :ok
+            else
+              {:fail, :from_block_fill_unexpected_failed}
+            end
+
+          other ->
+            {:fail, {:from_block_fill_unexpected, other}}
+        end
+
+      other ->
+        {:fail, {:from_block_init_unexpected, other}}
+    end
+  end
+
+  defp fallback_sample_tx(%CompactBlock{prefilled: [{_, %Tx{} = tx} | _]}), do: tx
+
+  defp fallback_sample_tx(_cb) do
+    case :persistent_term.get({__MODULE__, :sample_tx_struct}, nil) do
+      nil ->
+        {:ok, tx} = sample_tx(false) |> Tx.decode_exact()
+        :persistent_term.put({__MODULE__, :sample_tx_struct}, tx)
+        tx
+
+      tx ->
+        tx
     end
   end
 
@@ -805,18 +992,36 @@ defmodule Exnode.Test.P2PFuzz do
   end
 
   def seeds(:compact_block) do
-    blk = sample_block(true)
-    cb = CompactBlock.from_block(blk, 123_456)
-    gbt = CompactBlock.encode_getblocktxn(blk.header.hash, [0, 1, 5, 65_535])
-    bt = CompactBlock.encode_blocktxn(blk.header.hash, blk.txs)
+    genesis = ChainParams.get(:regtest).genesis
+    segwit_blk = sample_block(true)
+    legacy_blk = sample_block(false)
+    cb = CompactBlock.from_block(segwit_blk, 123_456)
+    gbt = CompactBlock.encode_getblocktxn(segwit_blk.header.hash, [0, 1, 5, 65_535])
+    bt = CompactBlock.encode_blocktxn(segwit_blk.header.hash, segwit_blk.txs)
+    cb_raw = CompactBlock.encode(cb)
 
     [
-      <<0, CompactBlock.encode(cb)::binary>>,
+      # Mode 0: cmpctblock across mempool modes (0=empty, 4=hit+collide, 8=all-collide, 12=fill)
+      <<0, cb_raw::binary>>,
+      <<4, cb_raw::binary>>,
+      <<8, cb_raw::binary>>,
+      <<12, cb_raw::binary>>,
+      <<16, cb_raw::binary>>,
+      # Mode 1: getblocktxn
       <<1, gbt::binary>>,
+      # Mode 2: blocktxn
       <<2, bt::binary>>,
+      # Mode 3: full Block -> from_block -> encode -> decode -> init -> fill reconstruction
+      <<3, genesis.raw::binary>>,
+      <<7, IO.iodata_to_binary(Block.encode(segwit_blk))::binary>>,
+      <<11, IO.iodata_to_binary(Block.encode(legacy_blk))::binary>>,
+      <<15, IO.iodata_to_binary(Block.encode(segwit_blk))::binary>>,
+      <<19, genesis.raw::binary>>,
+      # Minimal / edge seeds
       <<0>>,
       <<1, 0::256, 0>>,
-      <<2, 0::256, 0>>
+      <<2, 0::256, 0>>,
+      <<3>>
     ]
   end
 
