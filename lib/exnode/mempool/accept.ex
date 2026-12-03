@@ -238,7 +238,7 @@ defmodule Exnode.Mempool.Accept do
     |> Map.merge(%{
       package_coins: %{},
       max_feerate: nil,
-      verify: &Exnode.Kernel.verify_tx_all/3
+      verify: Function.capture(Exnode.ScriptEngine.default(), :verify_tx_all, 3)
     })
     |> Map.merge(rest)
   end
@@ -734,8 +734,12 @@ defmodule Exnode.Mempool.Accept do
   # Core: PolicyScriptChecks then ConsensusScriptChecks. Both run with the
   # tip's consensus flags here (the kernel has no policy flags).
   @doc false
-  def script_checks(ws, chain, verify \\ &Exnode.Kernel.verify_tx_all/3),
-    do: script_verdict(ws, verify_scripts(ws, chain, verify))
+  def script_checks(
+        ws,
+        chain,
+        verify \\ Function.capture(Exnode.ScriptEngine.default(), :verify_tx_all, 3)
+      ),
+      do: script_verdict(ws, verify_scripts(ws, chain, verify))
 
   @doc "The kernel call the script checks make: `{raw_tx, spent_outputs, flags}`."
   def script_input(ws, chain),

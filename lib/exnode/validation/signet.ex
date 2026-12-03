@@ -9,19 +9,21 @@ defmodule Exnode.Validation.Signet do
   alias Exnode.Codec.{Block, CompactSize, Tx}
   alias Exnode.Kernel
   alias Exnode.Script
+  alias Exnode.ScriptEngine
   alias Exnode.Validation.Merkle
 
   @signet_header <<0xEC, 0xC7, 0xDA, 0xA2>>
 
   @doc """
   Core `CheckSignetBlockSolution(block, params)`: true or false, or
-  `{:local, reason}` when the kernel could not run the challenge (an API or
-  status error, `Exnode.Validation.Scripts.classify/1`). That is not a bad
+  `{:local, reason}` when the script engine could not run the challenge (an API
+  or status error, `Exnode.Validation.Scripts.classify/1`). That is not a bad
   solution: the caller must not treat it as `bad-signet-blksig`. `verify`
-  is the kernel call (tests inject failures).
+  may be an `Exnode.ScriptEngine` module or a 3-arity verifier function
+  (defaults to `Exnode.ScriptEngine.default/0`).
   """
   # Core: CheckSignetBlockSolution (signet.cpp)
-  def check(%Block{} = b, %ChainParams{} = p, verify \\ &Kernel.verify_tx_all/3) do
+  def check(%Block{} = b, %ChainParams{} = p, verify \\ ScriptEngine.default()) do
     if b.header.hash == p.genesis_hash do
       true
     else
@@ -35,7 +37,12 @@ defmodule Exnode.Validation.Signet do
           raw = IO.iodata_to_binary(Tx.encode(to_sign))
           spent = [{hd(to_spend.outputs).script_pubkey, 0}]
 
-          case Exnode.Validation.Scripts.classify(verify.(raw, spent, flags)) do
+          result =
+            if is_function(verify, 3),
+              do: verify.(raw, spent, flags),
+              else: verify.verify_tx_all(raw, spent, flags)
+
+          case Exnode.Validation.Scripts.classify(result) do
             :ok -> true
             {:invalid, _} -> false
             {:local, _} = local -> local
