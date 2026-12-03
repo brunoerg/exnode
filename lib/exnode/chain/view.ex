@@ -199,14 +199,16 @@ defmodule Exnode.Chain.View do
   `Archive.have_block_data?/2`), or quarantined (no call).
   """
   def view_have_many(view, hashes) do
-    reader = view_reader(view)
-
-    MapSet.new(
-      Enum.filter(hashes, fn h ->
-        :ets.member(view, {:held, h}) or :ets.member(view, {:quarantined, h}) or
-          Archive.have_block_data?(reader, h)
+    {known, rest} =
+      Enum.reduce(hashes, {MapSet.new(), []}, fn h, {k, r} ->
+        if :ets.member(view, {:held, h}) or :ets.member(view, {:quarantined, h}),
+          do: {MapSet.put(k, h), r},
+          else: {k, [h | r]}
       end)
-    )
+
+    if rest == [],
+      do: known,
+      else: MapSet.union(known, Archive.have_block_data_many(view_reader(view), rest))
   end
 
   # --- writer updates (owned by Chain.State) -----------------------------------

@@ -54,6 +54,11 @@ defmodule Exnode.P2P.Peer.Conn do
     }
   end
 
+  # 256 KiB ERTS TCP receive buffer reduces packet-splitting and active: :once
+  # rearm frequency during fast IBD block downloads while keeping per-frame
+  # backpressure intact.
+  @default_recv_buffer 262_144
+
   @doc """
   Dials `{host, port}` (outbound), stamps `Clock.now(clock)` once connected,
   and starts the writer and BIP324 session if enabled.
@@ -68,7 +73,10 @@ defmodule Exnode.P2P.Peer.Conn do
         {:error, _} -> {to_charlist(host), []}
       end
 
-    opts = family ++ [:binary, active: :once, packet: :raw, nodelay: true] ++ send_opts(conn)
+    opts =
+      family ++
+        [:binary, active: :once, packet: :raw, nodelay: true, buffer: @default_recv_buffer] ++
+        send_opts(conn)
 
     case dial(addr, port, opts) do
       {:ok, sock} ->
@@ -82,7 +90,7 @@ defmodule Exnode.P2P.Peer.Conn do
 
   @doc "Attaches an accepted inbound socket, returning `{:ok, conn}` or `{:error, reason}`."
   def try_attach(%__MODULE__{} = conn, sock, now) do
-    case :inet.setopts(sock, [active: :once] ++ send_opts(conn)) do
+    case :inet.setopts(sock, [active: :once, buffer: @default_recv_buffer] ++ send_opts(conn)) do
       :ok -> {:ok, start_session(%{conn | socket: sock}, now)}
       {:error, reason} -> {:error, reason}
     end

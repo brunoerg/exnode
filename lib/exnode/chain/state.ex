@@ -823,10 +823,21 @@ defmodule Exnode.Chain.State do
 
   defp do_handle_call({:have?, hash}, _from, st), do: {:reply, have?(st, hash), st}
 
-  defp do_handle_call({:have_many, hashes}, _from, st),
-    do:
-      {:reply,
-       MapSet.new(Enum.filter(hashes, &(have?(st, &1) or MapSet.member?(st.poisoned, &1)))), st}
+  defp do_handle_call({:have_many, hashes}, _from, st) do
+    {known, rest} =
+      Enum.reduce(hashes, {MapSet.new(), []}, fn h, {k, r} ->
+        if MapSet.member?(st.blocks, h) or MapSet.member?(st.poisoned, h),
+          do: {MapSet.put(k, h), r},
+          else: {k, [h | r]}
+      end)
+
+    res =
+      if rest == [],
+        do: known,
+        else: MapSet.union(known, Archive.have_block_data_many(st.a, rest))
+
+    {:reply, res, st}
+  end
 
   defp do_handle_call({:with_archive, fun}, _from, st) do
     st = commit(st)
