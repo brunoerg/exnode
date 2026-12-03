@@ -35,6 +35,8 @@ defmodule Exnode.Store.Snapshot do
   alias Exnode.StorageError
   alias Exnode.Store.{Guard, KV}
 
+  require Logger
+
   @sentinel "SNAPSHOT_OK"
   @tag "exnode-snapshot-ok"
   @version 1
