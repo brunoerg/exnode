@@ -51,17 +51,22 @@ defmodule Exnode.Chain.Prefetch do
   """
 
   alias Exnode.Archive
+  alias Exnode.Archive.Segments
   alias Exnode.Chain.HeaderIndex
   alias Exnode.Codec.Block
   alias Exnode.Store.KV
   alias Exnode.Validation.Connect
 
   # tasks: FIFO of {hash, tag, epoch}; epochs: %{epoch => count};
-  # workers: tag => {pid, mref}; results: tag => result.
+  # busy: tag => {pid, mref} (workers currently preparing a block);
+  # idle: [{pid, mref}] (persistent workers waiting for their next block,
+  # keeping their `Segments` read-FD cache warm across blocks);
+  # results: tag => result.
   defstruct todo: [],
             tasks: :queue.new(),
             epochs: %{},
-            workers: %{},
+            busy: %{},
+            idle: [],
             results: %{},
             retained: 0,
             depth: 0,
@@ -87,15 +92,14 @@ defmodule Exnode.Chain.Prefetch do
   def extend(%__MODULE__{} = pf, entries, idx, reader, admit?),
     do: fill(%{pf | todo: pf.todo ++ entries, ctx: %{pf.ctx | idx: idx}}, reader, admit?)
 
-  @doc "Starts workers while fewer than `depth` are pending or ready and `admit?.(pf)` holds."
+  @doc "Dispatches blocks to pooled workers while fewer than `depth` are pending or ready and `admit?.(pf)` holds."
   def fill(%__MODULE__{todo: [entry | rest]} = pf, reader, admit?) do
     if :queue.len(pf.tasks) < pf.depth and admit?.(pf) do
       ctx = pf.ctx
-      owner = self()
       tag = make_ref()
       epoch = Archive.epoch(reader)
-      pid = spawn_link(fn -> send(owner, {:prefetch_done, tag, prepare(reader, entry, ctx)}) end)
-      mref = Process.monitor(pid)
+      {{pid, mref}, idle} = checkout_worker(pf.idle, ctx)
+      send(pid, {:work, tag, reader, entry, ctx})
 
       fill(
         %{
@@ -103,7 +107,8 @@ defmodule Exnode.Chain.Prefetch do
           | todo: rest,
             tasks: :queue.in({entry.hash, tag, epoch}, pf.tasks),
             epochs: Map.update(pf.epochs, epoch, 1, &(&1 + 1)),
-            workers: Map.put(pf.workers, tag, {pid, mref})
+            busy: Map.put(pf.busy, tag, {pid, mref}),
+            idle: idle
         },
         reader,
         admit?
@@ -115,34 +120,62 @@ defmodule Exnode.Chain.Prefetch do
 
   def fill(pf, _reader, _admit?), do: pf
 
-  @doc "Records a worker's result. `:unknown` if `tag` is not one of this prefetch's workers."
+  defp checkout_worker([worker | rest], _ctx), do: {worker, rest}
+
+  defp checkout_worker([], ctx) do
+    owner = self()
+    read_handles = Map.get(ctx, :read_handles)
+
+    pid =
+      spawn_link(fn ->
+        if is_integer(read_handles) and read_handles > 0 do
+          Segments.limit_read_handles(read_handles)
+        end
+
+        worker_loop(owner)
+      end)
+
+    mref = Process.monitor(pid)
+    {{pid, mref}, []}
+  end
+
+  defp worker_loop(owner) do
+    receive do
+      {:work, tag, reader, entry, ctx} ->
+        send(owner, {:prefetch_done, tag, prepare(reader, entry, ctx)})
+        worker_loop(owner)
+    end
+  end
+
+  @doc "Records a worker's result and returns the worker to the idle pool. `:unknown` if `tag` is not one of this prefetch's busy workers."
   def reply(%__MODULE__{} = pf, tag, result) do
-    case Map.pop(pf.workers, tag) do
+    case Map.pop(pf.busy, tag) do
       {nil, _} ->
         :unknown
 
-      {{_pid, mref}, workers} ->
-        Process.demonitor(mref, [:flush])
-
+      {{pid, mref}, busy} ->
         {:ok,
          %{
            pf
-           | workers: workers,
+           | busy: busy,
+             idle: [{pid, mref} | pf.idle],
              results: Map.put(pf.results, tag, result),
              retained: pf.retained + result_bytes(result)
          }}
     end
   end
 
-  @doc "A worker's `:DOWN` before its result: the block falls back (`:none`). `:unknown` if not ours."
+  @doc "A worker's `:DOWN`: if busy, its block falls back (`:none`); if idle, it is dropped from the pool. `:unknown` if not ours."
   def down(%__MODULE__{} = pf, mref) do
-    case Enum.find(pf.workers, fn {_tag, {_pid, m}} -> m == mref end) do
-      nil ->
-        :unknown
-
+    case Enum.find(pf.busy, fn {_tag, {_pid, m}} -> m == mref end) do
       {tag, _} ->
-        {:ok,
-         %{pf | workers: Map.delete(pf.workers, tag), results: Map.put(pf.results, tag, :none)}}
+        {:ok, %{pf | busy: Map.delete(pf.busy, tag), results: Map.put(pf.results, tag, :none)}}
+
+      nil ->
+        case Enum.split_with(pf.idle, fn {_pid, m} -> m == mref end) do
+          {[_ | _], rest} -> {:ok, %{pf | idle: rest}}
+          {[], _} -> :unknown
+        end
     end
   end
 
@@ -196,25 +229,37 @@ defmodule Exnode.Chain.Prefetch do
   def has_epoch?(%__MODULE__{epochs: es}, epoch), do: Map.get(es, epoch, 0) > 0
   def has_epoch?(nil, _epoch), do: false
 
-  @doc "Kills the workers still running (unlinked first: the owner sees no exit). Pass `wait?: true` on shutdown."
-  def stop(%__MODULE__{workers: workers}, opts \\ []) do
+  @doc "Kills all pooled workers (busy and idle), unlinked first so the owner sees no exit. Pass `wait?: true` on shutdown."
+  def stop(%__MODULE__{busy: busy, idle: idle}, opts \\ []) do
     wait? = Keyword.get(opts, :wait?, false)
+    all = Map.values(busy) ++ idle
 
-    for {_tag, {pid, _mref}} <- workers do
+    for {pid, mref} <- all do
+      Process.demonitor(mref, [:flush])
       Process.unlink(pid)
-      Process.exit(pid, :kill)
     end
 
     if wait? do
-      for {_tag, {_pid, mref}} <- workers do
+      # Re-monitor with a fresh ref before killing: if `stop/2` already ran
+      # once on this struct (e.g. a GenServer exiting after `cancel_plan/1`
+      # so `terminate/2` sees the pre-callback state), `Process.monitor/1` on
+      # the dead pid delivers `:noproc` immediately instead of waiting 5 s.
+      refs =
+        for {pid, _mref} <- all do
+          ref = Process.monitor(pid)
+          Process.exit(pid, :kill)
+          ref
+        end
+
+      for ref <- refs do
         receive do
-          {:DOWN, ^mref, :process, _, _} -> :ok
+          {:DOWN, ^ref, :process, _, _} -> :ok
         after
-          5_000 -> Process.demonitor(mref, [:flush])
+          5_000 -> Process.demonitor(ref, [:flush])
         end
       end
     else
-      for {_tag, {_pid, mref}} <- workers, do: Process.demonitor(mref, [:flush])
+      for {pid, _mref} <- all, do: Process.exit(pid, :kill)
     end
 
     :ok

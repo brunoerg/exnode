@@ -115,6 +115,7 @@ defmodule Exnode.Chain.State do
     snapshot_every_commits: @snapshot_every_commits,
     commits_since_snapshot: 0,
     prefetch_depth: @prefetch_depth,
+    prefetch_read_handles: nil,
     pf_stats: %{used: 0, revalidated: 0, reval_dropped: 0, stale: 0, none: 0},
     pf_logged: %{used: 0, revalidated: 0, reval_dropped: 0, stale: 0, none: 0},
     pf_work: %{},
@@ -433,6 +434,7 @@ defmodule Exnode.Chain.State do
       snapshot_every_commits:
         max(1, Keyword.get(opts, :snapshot_every_commits, @snapshot_every_commits)),
       prefetch_depth: Keyword.get(opts, :prefetch_depth, @prefetch_depth),
+      prefetch_read_handles: Keyword.get(opts, :prefetch_read_handles),
       catch_up_chunk: Keyword.get(opts, :catch_up_chunk, 128),
       commit_at_tip: Keyword.get(opts, :commit_at_tip, true),
       activation_step: Keyword.get(opts, :activation_step, @activation_step),
@@ -1561,7 +1563,8 @@ defmodule Exnode.Chain.State do
           params: st.p,
           idx: idx,
           current: current_block(st),
-          hint: Archive.overlay_hint(st.a)
+          hint: Archive.overlay_hint(st.a),
+          read_handles: st.prefetch_read_handles
         }
 
         plan = %{
