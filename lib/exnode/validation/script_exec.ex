@@ -210,6 +210,14 @@ defmodule Exnode.Validation.ScriptExec do
 
         stats = %{native_us: System.monotonic_time(:microsecond) - t0, txs: job_txs(job)}
         send(exec, {:done, self(), id, outcome, stats})
+
+        # Reclaim bloated worker heaps after large chunks/consolidation txs so
+        # idle script workers do not retain copied tx binaries on 16 GB hosts.
+        case Process.info(self(), :total_heap_size) do
+          {:total_heap_size, words} when words > 131_072 -> :erlang.garbage_collect()
+          _ -> :ok
+        end
+
         worker_loop(exec, run)
 
       :stop ->

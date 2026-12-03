@@ -2149,7 +2149,7 @@ defmodule Exnode.Chain.State do
     case result do
       {:ok, res} ->
         checks = res.checks || []
-        chunks = Enum.chunk_every(checks, Scripts.chunk_size())
+        chunks = Scripts.chunk_checks(checks)
         item = %{item | res: res, new_outputs: res.n_outputs, bytes: item_bytes(block, res)}
 
         if chunks == [] do
