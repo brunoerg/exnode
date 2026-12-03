@@ -57,8 +57,8 @@ defmodule Exnode.Validation.ScriptExec do
   use GenServer
   require Logger
 
-  alias Exnode.Kernel
   alias Exnode.Node.Runtime
+  alias Exnode.ScriptEngine
   alias Exnode.Validation.Scripts
 
   def default_workers do
@@ -86,8 +86,9 @@ defmodule Exnode.Validation.ScriptExec do
 
   @doc """
   Options: `name`, `workers` (default `default_workers/0`), `other_reserve`
-  (default 1), `run` (test seam: `fun(job) -> outcome`, run in the worker
-  instead of the kernel).
+  (default 1), `engine` (module implementing `Exnode.ScriptEngine`, default
+  `Exnode.ScriptEngine.default/0`), `run` (test seam: `fun(job) -> outcome`,
+  run in the worker instead of `engine`).
   """
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
 
@@ -135,7 +136,8 @@ defmodule Exnode.Validation.ScriptExec do
     # Fence: the previous executor's workers finish their native jobs first.
     if name, do: await_old_workers(Runtime.get_handle({__MODULE__, :workers, name}, []))
     n = Keyword.get(opts, :workers) || default_workers()
-    run = Keyword.get(opts, :run, &run_job/1)
+    engine = Keyword.get(opts, :engine) || ScriptEngine.default()
+    run = Keyword.get(opts, :run) || fn job -> run_job(job, engine) end
     exec = self()
     workers = for _ <- 1..n, into: %{}, do: {spawn_worker(exec, run), nil}
 
@@ -235,10 +237,13 @@ defmodule Exnode.Validation.ScriptExec do
   defp job_txs(_), do: 1
 
   @doc false
-  def run_job(%{kind: :tx, raw: raw, spent: spent, flags: flags}),
-    do: Kernel.verify_tx_all(raw, spent, flags)
+  def run_job(job, engine \\ ScriptEngine.default())
 
-  def run_job(%{checks: checks, flags: flags}), do: Scripts.check_chunk(checks, flags)
+  def run_job(%{kind: :tx, raw: raw, spent: spent, flags: flags}, engine),
+    do: engine.verify_tx_all(raw, spent, flags)
+
+  def run_job(%{checks: checks, flags: flags}, engine),
+    do: Scripts.check_chunk(checks, flags, engine)
 
   @impl true
   def handle_cast({:submit, owner, jobs}, st) do
