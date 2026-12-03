@@ -555,17 +555,21 @@ defmodule Exnode.Archive do
   answer first, so uncommitted blocks are seen exactly as without them.
   """
   def resolve_many(%__MODULE__{} = a, outpoints, committed \\ nil) do
+    ops = Enum.uniq(outpoints)
+    {coins, spent_ops, unknown} = Overlay.lookup_many(a.overlay, ops)
+
+    known = Enum.reduce(spent_ops, coins, fn op, acc -> Map.put(acc, op, :missing) end)
+
     {known, rest} =
-      outpoints
-      |> Enum.uniq()
-      |> Enum.reduce({%{}, []}, fn {txid, _} = op, {known, rest} ->
-        case Overlay.lookup(a.overlay, op) do
-          {:ok, coin} -> {Map.put(known, op, {:ok, coin}), rest}
-          :spent -> {Map.put(known, op, :missing), rest}
-          :unknown when is_map_key(a.batch.txindex, txid) -> {Map.put(known, op, :missing), rest}
-          :unknown -> {known, [op | rest]}
-        end
-      end)
+      if map_size(a.batch.txindex) == 0 do
+        {known, unknown}
+      else
+        Enum.reduce(unknown, {known, []}, fn {txid, _} = op, {k, r} ->
+          if is_map_key(a.batch.txindex, txid),
+            do: {Map.put(k, op, :missing), r},
+            else: {k, [op | r]}
+        end)
+      end
 
     {given, missing} =
       case committed do
@@ -634,7 +638,7 @@ defmodule Exnode.Archive do
   def prefetch_answers(%__MODULE__{} = a, outpoints, hint) do
     a = live_chain(a)
     ops = Enum.uniq(outpoints)
-    sent = if hint, do: Enum.reject(ops, &Overlay.answerable?(hint, &1)), else: ops
+    sent = if hint, do: Overlay.filter_unknown(hint, ops), else: ops
     n = length(ops)
     s = length(sent)
     {resolve_committed(a, sent), %{considered: n, omitted: n - s, sent: s}}
@@ -649,7 +653,7 @@ defmodule Exnode.Archive do
   def prefetch_block(%__MODULE__{} = a, outpoints, hint, txids) do
     a = live_chain(a)
     ops = Enum.uniq(outpoints)
-    sent = if hint, do: Enum.reject(ops, &Overlay.answerable?(hint, &1)), else: ops
+    sent = if hint, do: Overlay.filter_unknown(hint, ops), else: ops
     n = length(ops)
     s = length(sent)
     lookup = sent |> Enum.map(&elem(&1, 0)) |> Enum.sort() |> Enum.dedup()

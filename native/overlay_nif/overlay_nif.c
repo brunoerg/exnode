@@ -1411,6 +1411,223 @@ static ERL_NIF_TERM nif_gen_of(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     return r;
 }
 
+/* --- Batched shard-grouped lookup & filter NIFs ----------------------------- */
+
+#define BATCH_STACK_CAP 512u
+
+typedef struct {
+    ERL_NIF_TERM term;
+    const unsigned char *key;
+    uint32_t vout;
+    uint32_t h32;
+    int32_t  next; /* next index in same shard bucket, or -1 */
+    uint8_t  key_len;
+    uint8_t  status; /* 0 = unknown, 1 = coin/found, 2 = spent */
+} batch_item_t;
+
+static int parse_op_list(ErlNifEnv *env, const overlay_t *ov, ERL_NIF_TERM list,
+                         batch_item_t *stack_buf, batch_item_t **out_items,
+                         size_t *out_len, int32_t heads[NUM_SHARDS]) {
+    unsigned int len = 0;
+    if (!enif_get_list_length(env, list, &len)) return -1;
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) heads[s] = -1;
+    if (len == 0) {
+        *out_items = stack_buf;
+        *out_len = 0;
+        return 1;
+    }
+    batch_item_t *items = (len <= BATCH_STACK_CAP)
+                              ? stack_buf
+                              : malloc((size_t)len * sizeof(batch_item_t));
+    if (!items) return 0;
+
+    ERL_NIF_TERM cur = list, head, tail;
+    size_t idx = 0;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        int arity;
+        const ERL_NIF_TERM *elems;
+        ErlNifBinary key;
+        unsigned int vout;
+        if (!enif_get_tuple(env, head, &arity, &elems) || arity != 2 ||
+            !enif_inspect_binary(env, elems[0], &key) || key.size > 255 ||
+            !enif_get_uint(env, elems[1], &vout)) {
+            if (items != stack_buf) free(items);
+            return -1;
+        }
+        uint64_t h = hash_op(ov, key.data, key.size, vout);
+        uint32_t s = (uint32_t)(h >> SHARD_SHIFT);
+        items[idx].term = head;
+        items[idx].key = key.data;
+        items[idx].key_len = (uint8_t)key.size;
+        items[idx].vout = vout;
+        items[idx].h32 = (uint32_t)h;
+        items[idx].status = 0;
+        items[idx].next = heads[s];
+        heads[s] = (int32_t)idx;
+        idx++;
+        cur = tail;
+    }
+    *out_items = items;
+    *out_len = idx;
+    return 1;
+}
+
+/* filter_unknown(ov, [{txid, vout}, ...]) -> [{txid, vout}, ...]
+ * Non-blocking advisory filter for prefetch workers: groups ops by shard and
+ * takes each non-empty shard's tryrlock at most once per call. Busy shards
+ * leave their ops as unknown (identical to member_nif returning false). */
+static ERL_NIF_TERM nif_filter_unknown(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    overlay_t *ov;
+    if (!get_ov(env, argv[0], &ov)) return enif_make_badarg(env);
+
+    batch_item_t stack_buf[BATCH_STACK_CAP];
+    batch_item_t *items = NULL;
+    size_t len = 0;
+    int32_t heads[NUM_SHARDS];
+    int rc = parse_op_list(env, ov, argv[1], stack_buf, &items, &len, heads);
+    if (rc < 0) return enif_make_badarg(env);
+    if (rc == 0) return enomem(env);
+    if (len == 0) return enif_make_list(env, 0);
+
+    uint32_t start = items[0].h32 & (NUM_SHARDS - 1u);
+    for (uint32_t k = 0; k < NUM_SHARDS; k++) {
+        uint32_t s = (start + k) & (NUM_SHARDS - 1u);
+        int32_t cur = heads[s];
+        if (cur < 0) continue;
+        shard_t *sh = &ov->shards[s];
+        if (enif_rwlock_tryrlock(sh->lock) != 0) continue;
+        while (cur >= 0) {
+            batch_item_t *it = &items[cur];
+            if (table_find_coin(ov, &sh->coins, it->h32, it->key, it->key_len, it->vout) >= 0 ||
+                table_find_spent(ov, &sh->spent, it->h32, it->key, it->key_len, it->vout) >= 0) {
+                it->status = 1;
+            }
+            cur = it->next;
+        }
+        enif_rwlock_runlock(sh->lock);
+    }
+
+    ERL_NIF_TERM unknown = enif_make_list(env, 0);
+    for (size_t i = len; i > 0; i--) {
+        if (items[i - 1].status == 0) {
+            unknown = enif_make_list_cell(env, items[i - 1].term, unknown);
+        }
+    }
+    if (items != stack_buf) free(items);
+    return unknown;
+}
+
+/* lookup_many(ov, [{txid, vout}, ...]) -> {%{op => {:ok, coin}}, [spent_op], [unknown_op]}
+ * Batched blocking lookup for the archive owner (resolve_many): groups ops by
+ * shard and takes each non-empty shard's rlock at most once per call. */
+static ERL_NIF_TERM nif_lookup_many(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    overlay_t *ov;
+    if (!get_ov(env, argv[0], &ov)) return enif_make_badarg(env);
+
+    batch_item_t stack_buf[BATCH_STACK_CAP];
+    batch_item_t *items = NULL;
+    size_t len = 0;
+    int32_t heads[NUM_SHARDS];
+    int rc = parse_op_list(env, ov, argv[1], stack_buf, &items, &len, heads);
+    if (rc < 0) return enif_make_badarg(env);
+    if (rc == 0) return enomem(env);
+    if (len == 0) {
+        ERL_NIF_TERM empty_map = enif_make_new_map(env);
+        ERL_NIF_TERM empty_list = enif_make_list(env, 0);
+        return enif_make_tuple3(env, empty_map, empty_list, empty_list);
+    }
+
+    ERL_NIF_TERM stack_keys[BATCH_STACK_CAP];
+    ERL_NIF_TERM stack_vals[BATCH_STACK_CAP];
+    ERL_NIF_TERM *map_keys = (len <= BATCH_STACK_CAP)
+                                 ? stack_keys
+                                 : malloc(len * sizeof(ERL_NIF_TERM));
+    ERL_NIF_TERM *map_vals = (len <= BATCH_STACK_CAP)
+                                 ? stack_vals
+                                 : malloc(len * sizeof(ERL_NIF_TERM));
+    if (!map_keys || !map_vals) {
+        if (map_keys && map_keys != stack_keys) free(map_keys);
+        if (map_vals && map_vals != stack_vals) free(map_vals);
+        if (items != stack_buf) free(items);
+        return enomem(env);
+    }
+
+    size_t n_coins = 0;
+    int oom = 0;
+    for (uint32_t s = 0; !oom && s < NUM_SHARDS; s++) {
+        int32_t cur = heads[s];
+        if (cur < 0) continue;
+        shard_t *sh = &ov->shards[s];
+        enif_rwlock_rlock(sh->lock);
+        while (cur >= 0) {
+            batch_item_t *it = &items[cur];
+            long ci = table_find_coin(ov, &sh->coins, it->h32, it->key, it->key_len, it->vout);
+            if (ci >= 0) {
+                coin_view_t v;
+                coin_view_reader(ov, sh->coins.slots[ci].handle, &v);
+                ERL_NIF_TERM spk;
+                unsigned char *p = enif_make_new_binary(env, v.spk_len, &spk);
+                if (!p) {
+                    oom = 1;
+                    break;
+                }
+                if (v.spk_len > 0) memcpy(p, v.spk, v.spk_len);
+                ERL_NIF_TERM keys[5] = {k_output_id, k_value, k_script_pubkey, k_height, k_coinbase};
+                ERL_NIF_TERM vals[5] = {
+                    enif_make_uint64(env, v.output_id),
+                    enif_make_uint64(env, v.value),
+                    spk,
+                    enif_make_uint(env, v.height),
+                    v.coinbase ? atom_true : atom_false
+                };
+                ERL_NIF_TERM cmap;
+                enif_make_map_from_arrays(env, keys, vals, 5, &cmap);
+                map_keys[n_coins] = it->term;
+                map_vals[n_coins] = enif_make_tuple2(env, atom_ok, cmap);
+                n_coins++;
+                it->status = 1;
+            } else if (table_find_spent(ov, &sh->spent, it->h32, it->key, it->key_len, it->vout) >= 0) {
+                it->status = 2;
+            }
+            cur = it->next;
+        }
+        enif_rwlock_runlock(sh->lock);
+    }
+
+    if (oom) {
+        if (map_keys != stack_keys) free(map_keys);
+        if (map_vals != stack_vals) free(map_vals);
+        if (items != stack_buf) free(items);
+        return enomem(env);
+    }
+
+    ERL_NIF_TERM coins_map;
+    if (!enif_make_map_from_arrays(env, map_keys, map_vals, n_coins, &coins_map)) {
+        /* Fallback when caller passed duplicate outpoints. */
+        coins_map = enif_make_new_map(env);
+        for (size_t i = 0; i < n_coins; i++) {
+            enif_make_map_put(env, coins_map, map_keys[i], map_vals[i], &coins_map);
+        }
+    }
+
+    ERL_NIF_TERM spent_list = enif_make_list(env, 0);
+    ERL_NIF_TERM unknown_list = enif_make_list(env, 0);
+    for (size_t i = len; i > 0; i--) {
+        if (items[i - 1].status == 2) {
+            spent_list = enif_make_list_cell(env, items[i - 1].term, spent_list);
+        } else if (items[i - 1].status == 0) {
+            unknown_list = enif_make_list_cell(env, items[i - 1].term, unknown_list);
+        }
+    }
+
+    if (map_keys != stack_keys) free(map_keys);
+    if (map_vals != stack_vals) free(map_vals);
+    if (items != stack_buf) free(items);
+    return enif_make_tuple3(env, coins_map, spent_list, unknown_list);
+}
+
 /* evict_to_budget(ov, flushed, max_bytes): evicts oldest committed live coins
  * (`gen <= flushed`) in FIFO order until overlay_total_bytes <= max_bytes.
  * Returns {evicted_count, cleared_all?}. */
@@ -1616,6 +1833,8 @@ static ErlNifFunc funcs[] = {
     {"lookup_nif", 3, nif_lookup, 0},
     {"try_lookup_nif", 3, nif_try_lookup, 0},
     {"member_nif", 3, nif_member, 0},
+    {"filter_unknown_nif", 2, nif_filter_unknown, 0},
+    {"lookup_many_nif", 2, nif_lookup_many, 0},
     {"gen_of_nif", 3, nif_gen_of, 0},
     {"evict_to_budget_nif", 3, nif_evict_to_budget, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"drop_nif", 2, nif_drop, ERL_NIF_DIRTY_JOB_CPU_BOUND},

@@ -201,6 +201,76 @@ defmodule Exnode.Archive.OverlayTest do
     assert Overlay.size(ov) == 100_000
   end
 
+  test "filter_unknown/2 and lookup_many/2 match per-op calls (including >512 batch & duplicates)" do
+    ov = Overlay.new(10_000_000)
+
+    created =
+      Map.new(1..800, fn i ->
+        spk = :crypto.strong_rand_bytes(if rem(i, 3) == 0, do: 34, else: 22)
+        {{<<i::32, 0::224>>, rem(i, 4)}, %{coin(i) | script_pubkey: spk}}
+      end)
+
+    spent = for i <- 801..1000, do: {<<i::32, 0::224>>, 0}
+    unknown = for i <- 1001..1300, do: {<<i::32, 0::224>>, 0}
+
+    ov = Overlay.apply_block(ov, 1, created, spent)
+    hint = Overlay.hint(ov)
+
+    all_ops = Map.keys(created) ++ spent ++ unknown
+    assert Overlay.filter_unknown(hint, []) == []
+    assert Overlay.filter_unknown(hint, all_ops) == unknown
+
+    assert Overlay.lookup_many(ov, []) == {%{}, [], []}
+    {coins_map, spent_list, unknown_list} = Overlay.lookup_many(ov, all_ops)
+    assert map_size(coins_map) == map_size(created)
+
+    for {op, c} <- created do
+      assert Map.fetch!(coins_map, op) == {:ok, c}
+    end
+
+    assert spent_list == spent
+    assert unknown_list == unknown
+
+    # Duplicate outpoints handled safely (fallback path in lookup_many).
+    [first_created | _] = Map.keys(created)
+    [first_spent | _] = spent
+    [first_unknown | _] = unknown
+    dup = [first_created, first_created, first_spent, first_unknown]
+    {dc, ds, du} = Overlay.lookup_many(ov, dup)
+    assert map_size(dc) == 1
+    assert ds == [first_spent]
+    assert du == [first_unknown]
+  end
+
+  test "other processes call filter_unknown/2 concurrently while the owner writes" do
+    ov = Overlay.new(0)
+    hint = Overlay.hint(ov)
+    parent = self()
+
+    readers =
+      for r <- 1..8 do
+        spawn_link(fn ->
+          ops = for i <- 1..2_000, do: {<<i::32, 0::224>>, r}
+
+          unk =
+            Enum.reduce(1..20, 0, fn _, acc -> acc + length(Overlay.filter_unknown(hint, ops)) end)
+
+          send(parent, {:reader, unk})
+        end)
+      end
+
+    ov =
+      Enum.reduce(1..50, ov, fn gen, ov ->
+        created =
+          Map.new(1..1_000, &{{<<&1 + gen * 1_000::32, 0::224>>, rem(&1, 8) + 1}, coin(gen)})
+
+        Overlay.apply_block(ov, gen, created, [])
+      end)
+
+    for _ <- readers, do: assert_receive({:reader, n} when is_integer(n), 10_000)
+    assert Overlay.size(ov) == 50_000
+  end
+
   test "clear drops everything" do
     ov = Overlay.new(1_000_000)
     ov = Overlay.apply_block(ov, 1, %{{"a", 0} => coin(1)}, [{"z", 1}])

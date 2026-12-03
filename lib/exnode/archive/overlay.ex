@@ -76,6 +76,21 @@ defmodule Exnode.Archive.Overlay do
   def answerable?(%__MODULE__{tab: t}, {txid, vout}), do: member_nif(t, txid, vout)
 
   @doc """
+  Batched counterpart to `answerable?/2`: returns the subset of `ops`
+  (`[{txid, vout}]`) that the overlay does not currently answer, grouping by
+  shard so each non-empty shard's read lock is tried at most once per call.
+  """
+  def filter_unknown(%__MODULE__{tab: t}, ops), do: filter_unknown_nif(t, ops)
+
+  @doc """
+  Batched counterpart to `lookup/2` for the archive owner: returns
+  `{coins_map, spent_ops, unknown_ops}` where `coins_map` maps found outpoints
+  to `{:ok, coin}`. Groups by shard so each non-empty shard's read lock is
+  taken at most once per call.
+  """
+  def lookup_many(%__MODULE__{tab: t}, ops), do: lookup_many_nif(t, ops)
+
+  @doc """
   Applies a connected block: `spent` outpoints are removed and masked, then
   `created` (`%{op => coin}`, unspendable outputs already excluded) is added.
   The tables keep their own copies of keys and scripts, never a reference
@@ -186,6 +201,8 @@ defmodule Exnode.Archive.Overlay do
   defp lookup_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp try_lookup_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp member_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
+  defp filter_unknown_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
+  defp lookup_many_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
   defp gen_of_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp evict_to_budget_nif(_t, _flushed, _max), do: :erlang.nif_error(:nif_not_loaded)
   defp drop_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
