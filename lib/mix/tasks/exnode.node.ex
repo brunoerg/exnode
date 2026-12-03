@@ -6,8 +6,10 @@ defmodule Mix.Tasks.Exnode.Node do
       mix exnode.node --chain mainnet --datadir ~/.exnode [--connect host:port]... [--listen 8333]
                       [--status-file path]
 
-  Validation options: `--assumevalid <hash>|0`, `--shadow` (cross-check every
-  verdict with Core's engine), `--no-halt-on-divergence`.
+  Validation options: `--assumevalid <hash>|0`, `--script-workers <n>` (native
+  script worker cap; defaults to dirty CPU schedulers minus headroom for chain
+  state NIFs), `--shadow` (cross-check every verdict with Core's engine),
+  `--no-halt-on-divergence`.
 
   Service options: `--rpcport <port>` (default: Core's port for the chain),
   `--rpcuser` / `--rpcpassword` (besides the `.cookie` file), `--norpc`,

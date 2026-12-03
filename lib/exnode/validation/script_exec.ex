@@ -63,7 +63,16 @@ defmodule Exnode.Validation.ScriptExec do
 
   def default_workers do
     dirty = :erlang.system_info(:dirty_cpu_schedulers_online)
-    max(1, min(dirty, max(1, System.schedulers_online() - 1)))
+    default_workers_for(dirty, System.schedulers_online())
+  end
+
+  @doc false
+  # Reserves dirty-CPU headroom (2-4 schedulers on 8-24 core hosts) so
+  # Chain.State's dirty NIFs (Overlay apply/evict, PackedSort) and RocksDB
+  # never queue behind saturated script workers.
+  def default_workers_for(dirty, schedulers) do
+    reserve = if dirty >= 6, do: max(2, div(dirty, 6)), else: 1
+    max(1, min(dirty - reserve, max(1, schedulers - 1)))
   end
 
   def child_spec(opts) do

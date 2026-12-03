@@ -289,4 +289,13 @@ defmodule Exnode.Validation.ScriptExecTest do
     assert_receive {:script_exec, {:api, 0}, {:local, {:kernel_api, :input_count_mismatch}}, _},
                    5_000
   end
+
+  test "default_workers_for/2 reserves dirty-CPU headroom for chain state NIFs" do
+    assert ScriptExec.default_workers_for(1, 1) == 1
+    assert ScriptExec.default_workers_for(4, 4) == 3
+    assert ScriptExec.default_workers_for(8, 8) == 6
+    assert ScriptExec.default_workers_for(16, 16) == 14
+    assert ScriptExec.default_workers_for(24, 24) == 20
+    assert ScriptExec.default_workers() >= 1
+  end
 end

@@ -28,6 +28,7 @@ defmodule Exnode.CLI do
     kv_cache_mib: :integer,
     commit_at_tip: :boolean,
     prefetch: :integer,
+    script_workers: :integer,
     batch_blocks: :integer,
     batch_mib: :integer,
     snapshot_every: :integer,
@@ -131,7 +132,12 @@ defmodule Exnode.CLI do
       ] ++
         if(connect == [], do: [], else: [connect: connect]) ++
         if(opts[:listen], do: [listen: opts[:listen]], else: []) ++
-        if(opts[:max_connections], do: [max_connections: opts[:max_connections]], else: [])
+        if(opts[:max_connections], do: [max_connections: opts[:max_connections]], else: []) ++
+        case opts[:script_workers] do
+          nil -> []
+          n when is_integer(n) and n >= 1 -> [script_workers: n]
+          other -> fail("invalid --script-workers #{inspect(other)}; expected integer >= 1")
+        end
 
     # Under the application supervisor, so SIGTERM (init:stop) shuts the node
     # down in order and terminate callbacks run: Connman writes anchors.dat,
