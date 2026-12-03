@@ -31,6 +31,8 @@ defmodule Exnode.Store.Snapshot do
   off-volume backup.
   """
 
+  require Logger
+
   alias Exnode.Archive.Segments
   alias Exnode.StorageError
   alias Exnode.Store.{Guard, KV}
