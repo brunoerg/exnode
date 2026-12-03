@@ -220,6 +220,15 @@ defmodule Exnode.Chain.View do
       :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
     end
 
+    publish_meta(view, a)
+  end
+
+  # Updates tip/committed/reader/overlay without rebuilding `batch_txs`.
+  # Used on every `Chain.State.drive/1` turn where `put_tip/3` already
+  # maintained `batch_txs` incrementally and `put_committed/2` cleared it on
+  # commit (avoiding O(B^2) full-table rebuilds and an unlocked wipe race).
+  @doc false
+  def publish_meta(view, %Archive{} = a) do
     :ets.insert(view, [
       {:tip, Archive.tip(a)},
       {:committed, Archive.committed_tip(a).height},

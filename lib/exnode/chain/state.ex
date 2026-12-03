@@ -473,6 +473,11 @@ defmodule Exnode.Chain.State do
     st
   end
 
+  defp publish_meta(st) do
+    View.publish_meta(st.view, st.a)
+    st
+  end
+
   defp hold(st, hash, %Block{raw: raw}) do
     :ok = KV.write(st.staging_kv, [{:put, :pending, hash, raw}], sync: false)
     View.hold(st.view, hash)
@@ -1341,7 +1346,7 @@ defmodule Exnode.Chain.State do
     st =
       st
       |> maybe_commit()
-      |> publish()
+      |> publish_meta()
       |> then(&if(state == :more, do: queue_drive(&1), else: &1))
       |> flush_round()
       |> flush_mempool()
