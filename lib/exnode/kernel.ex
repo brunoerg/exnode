@@ -11,6 +11,8 @@ defmodule Exnode.Kernel do
   cannot be passed through this API.
   """
 
+  @behaviour Exnode.ScriptEngine
+
   import Bitwise
 
   @on_load :load_nif
@@ -40,8 +42,8 @@ defmodule Exnode.Kernel do
   def flags_to_int(names),
     do: Enum.reduce(names, 0, fn n, acc -> acc ||| Map.fetch!(@flags, n) end)
 
-  @type spent_output :: {script_pubkey :: binary(), amount :: integer()}
-  @type input_result :: :ok | :invalid | {:error, atom()}
+  @type spent_output :: Exnode.ScriptEngine.spent_output()
+  @type input_result :: Exnode.ScriptEngine.input_result()
 
   @doc """
   Verifies every input of `raw_tx` against its spent output.
@@ -53,6 +55,7 @@ defmodule Exnode.Kernel do
 
   Returns `{:ok, [input_result]}` or `{:error, reason}`.
   """
+  @impl Exnode.ScriptEngine
   @spec verify_tx(binary(), [spent_output()], non_neg_integer()) ::
           {:ok, [input_result()]} | {:error, atom()}
   def verify_tx(raw_tx, spent_outputs, flags)
@@ -81,15 +84,11 @@ defmodule Exnode.Kernel do
   defp valid_spent_output?(_), do: false
 
   @doc "Verifies a tx and folds the per-input results into `:ok` or `{:error, {input_index, reason}}`."
+  @impl Exnode.ScriptEngine
   def verify_tx_all(raw_tx, spent_outputs, flags) do
-    with {:ok, results} <- verify_tx(raw_tx, spent_outputs, flags) do
-      results
-      |> Enum.with_index()
-      |> Enum.find_value(:ok, fn
-        {:ok, _} -> nil
-        {r, i} -> {:error, {i, r}}
-      end)
-    end
+    raw_tx
+    |> verify_tx(spent_outputs, flags)
+    |> Exnode.ScriptEngine.fold_results()
   end
 
   defp verify_tx_nif(_tx, _spent, _flags), do: :erlang.nif_error(:nif_not_loaded)

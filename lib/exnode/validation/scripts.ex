@@ -22,7 +22,7 @@ defmodule Exnode.Validation.Scripts do
     invalid block: the chain state quarantines the block (as for a crash)
     instead of marking its header failed or punishing its source.
   """
-  alias Exnode.Kernel
+  alias Exnode.ScriptEngine
 
   @chunk 32
 
@@ -30,7 +30,7 @@ defmodule Exnode.Validation.Scripts do
   def chunk_size, do: @chunk
 
   @doc """
-  Classifies one `Exnode.Kernel.verify_tx_all/3` result. `{:error, {i,
+  Classifies one `Exnode.ScriptEngine.verify_tx_all/3` result. `{:error, {i,
   :invalid}}` is the only script failure; every other error is local.
   """
   def classify(:ok), do: :ok
@@ -39,15 +39,16 @@ defmodule Exnode.Validation.Scripts do
   def classify({:error, reason}), do: {:local, {:kernel_api, reason}}
 
   @doc """
-  Verifies a chunk of `{raw_tx, [{script_pubkey, value}]}` jobs with `flags`.
+  Verifies a chunk of `{raw_tx, [{script_pubkey, value}]}` jobs with `flags`
+  using `engine` (default `Exnode.ScriptEngine.default/0`).
   The first proven failure stops the chunk; a local error is remembered
   but the chunk continues, since a later tx may still prove the block
   invalid (proof outranks a local error). Returns `:ok`, `{:invalid, r}` or
   `{:local, r}`.
   """
-  def check_chunk(checks, flags) do
+  def check_chunk(checks, flags, engine \\ ScriptEngine.default()) do
     Enum.reduce_while(checks, :ok, fn {raw, spent}, acc ->
-      case classify(Kernel.verify_tx_all(raw, spent, flags)) do
+      case classify(engine.verify_tx_all(raw, spent, flags)) do
         :ok -> {:cont, acc}
         {:invalid, _} = inv -> {:halt, inv}
         {:local, _} = l -> {:cont, if(acc == :ok, do: l, else: acc)}
@@ -82,10 +83,10 @@ defmodule Exnode.Validation.Scripts do
   `Task.async_stream` on the calling node's schedulers; inside a node the
   chain state uses the shared executor instead.
   """
-  def verify_all(checks, flags) do
+  def verify_all(checks, flags, engine \\ ScriptEngine.default()) do
     checks
     |> Enum.chunk_every(@chunk)
-    |> Task.async_stream(&check_chunk(&1, flags),
+    |> Task.async_stream(&check_chunk(&1, flags, engine),
       max_concurrency: System.schedulers_online(),
       ordered: false,
       timeout: :infinity

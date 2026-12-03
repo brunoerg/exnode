@@ -53,7 +53,7 @@ defmodule Exnode.Chain.State do
   alias Exnode.Store.{Guard, KV, Snapshot}
   alias Exnode.Validation.AssumeValid
   alias Exnode.Validation.Block, as: BlockRules
-  alias Exnode.Validation.{Connect, ScriptExec, Scripts}
+  alias Exnode.Validation.{Connect, ScriptExec, Scripts, Signet}
 
   @batch_blocks 128
   @batch_bytes 64 * 1024 * 1024
@@ -80,6 +80,7 @@ defmodule Exnode.Chain.State do
     :view,
     :exec,
     :exec_private,
+    :script_engine,
     :assume_valid,
     :rule_override,
     :test_script_hook,
@@ -172,8 +173,11 @@ defmodule Exnode.Chain.State do
   Core `CheckBlock` for `b`, run by the caller (a peer process, in parallel
   with other peers) instead of the chain state.
   """
-  def check_block(%Block{} = b, p),
-    do: BlockRules.check_block(b, p, signet_check: &Exnode.Validation.Signet.check(&1, p))
+  def check_block(%Block{} = b, p, script_engine \\ Exnode.ScriptEngine.default()),
+    do:
+      BlockRules.check_block(b, p,
+        signet_check: &Signet.check(&1, p, script_engine)
+      )
 
   @doc """
   Prefetch counters since start (tests, diagnostics): blocks whose answers
@@ -344,17 +348,20 @@ defmodule Exnode.Chain.State do
       {:ok, _safe} = take_canonical_snapshot!(a, chain_dir)
     end
 
+    script_engine = Keyword.get(opts, :script_engine) || Exnode.ScriptEngine.default()
+
     {exec, private} =
       case Keyword.get(opts, :script_exec) do
         nil ->
           {:ok, pid} =
             ScriptExec.start_private(
               self(),
-              Keyword.take(opts, [:script_workers, :script_run])
-              |> Enum.map(fn
-                {:script_workers, n} -> {:workers, n}
-                {:script_run, f} -> {:run, f}
-              end)
+              [engine: script_engine] ++
+                (Keyword.take(opts, [:script_workers, :script_run])
+                 |> Enum.map(fn
+                   {:script_workers, n} -> {:workers, n}
+                   {:script_run, f} -> {:run, f}
+                 end))
             )
 
           {pid, Process.monitor(pid)}
@@ -378,6 +385,7 @@ defmodule Exnode.Chain.State do
       view: view,
       exec: exec,
       exec_private: private && {exec, private},
+      script_engine: script_engine,
       assume_valid: AssumeValid.resolve(Keyword.get(opts, :assume_valid), p),
       rule_override: Keyword.get(opts, :rule_override),
       test_skip_scripts: Keyword.get(opts, :test_skip_scripts, false),
@@ -1089,7 +1097,7 @@ defmodule Exnode.Chain.State do
 
     case submission_entry(st, b.header, opts.requested) do
       {:ok, entry, idx} ->
-        case run_submit_checks(b, entry, idx, checked, st.p) do
+        case run_submit_checks(b, entry, idx, checked, st.p, st.script_engine) do
           :ok ->
             st = hold(st, hash, b)
             st = %{st | checked: MapSet.put(st.checked, hash)}
@@ -1130,7 +1138,7 @@ defmodule Exnode.Chain.State do
         # A mutated duplicate (e.g. a peer re-sending the current tip with
         # corrupted txs) is rejected back to the caller, never invalidated and
         # never sent to Shadow.Monitor as a consensus rejection.
-        case checked || check_block(b, st.p) do
+        case checked || check_block(b, st.p, st.script_engine) do
           :ok -> {reply, st}
           {:error, reason} -> {{:error, reason}, st}
         end
@@ -1198,8 +1206,8 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp run_submit_checks(b, entry, idx, checked, p) do
-    case checked || check_block(b, p) do
+  defp run_submit_checks(b, entry, idx, checked, p, script_engine) do
+    case checked || check_block(b, p, script_engine) do
       :ok ->
         case BlockRules.contextual_check_block(b, HeaderIndex.prev(idx, entry), p, idx) do
           :ok -> :ok
@@ -1977,7 +1985,7 @@ defmodule Exnode.Chain.State do
       :ok
     else
       case BlockRules.check_block(block, st.p,
-             signet_check: &Exnode.Validation.Signet.check(&1, st.p)
+             signet_check: &Signet.check(&1, st.p, st.script_engine)
            ) do
         {:error, {:crash, r}} -> raise Scripts.LocalError, reason: r
         other -> other
