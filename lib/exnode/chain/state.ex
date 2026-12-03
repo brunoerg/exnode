@@ -230,8 +230,8 @@ defmodule Exnode.Chain.State do
   @doc "Default IBD canonical snapshot cadence in commits (always 1 near tip and on clean shutdown)."
   def default_snapshot_every_commits, do: @snapshot_every_commits
 
-  @doc "The node's chain-state minimum heap (words, 384 MiB)."
-  def default_min_heap_size, do: div(384 * 1024 * 1024, :erlang.system_info(:wordsize))
+  @doc "The node's chain-state minimum heap (words, 128 MiB)."
+  def default_min_heap_size, do: div(128 * 1024 * 1024, :erlang.system_info(:wordsize))
 
   @doc "The node's chain-state minimum binary virtual heap (words)."
   def default_min_bin_vheap_size, do: 10_000_000_000

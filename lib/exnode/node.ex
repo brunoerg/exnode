@@ -56,7 +56,7 @@ defmodule Exnode.Node do
     * `:cache_bytes`: coin cache budget (default 450 MiB, Core `DEFAULT_KERNEL_CACHE`)
     * `:kv_cache_bytes`: RocksDB shared block cache budget (default 256 MiB)
     * `:chain_state_min_heap`: the chain state's minimum heap in words
-      (default `Exnode.Chain.State.default_min_heap_size/0`, 384 MiB)
+      (default `Exnode.Chain.State.default_min_heap_size/0`, 128 MiB)
     * `:chain_state_min_bin_vheap`: the chain state's minimum binary virtual
       heap in words (default `Exnode.Chain.State.default_min_bin_vheap_size/0`;
       `nil`: the VM default)
