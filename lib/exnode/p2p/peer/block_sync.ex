@@ -67,6 +67,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
     params = data.p
     bd = data.node[:block_download]
     cs = data.node[:chain_state]
+    script_engine = data.node[:script_engine] || Exnode.ScriptEngine.default()
 
     work = fn ->
       case Block.decode_exact(payload) do
@@ -89,7 +90,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
               bd != nil and
                 BlockDownload.received(bd, peer, b.header.hash, byte_size(b.raw))
 
-            outcome = submit_decoded_block(cs, b, params, ibd, in_flight, peer)
+            outcome = submit_decoded_block(cs, b, params, ibd, in_flight, peer, script_engine)
 
             if bd != nil,
               do:
@@ -156,7 +157,15 @@ defmodule Exnode.P2P.Peer.BlockSync do
     ibd = Peer.initial_block_download?(data)
 
     outcome =
-      submit_decoded_block(data.node[:chain_state], b, data.node.params, ibd, requested, self())
+      submit_decoded_block(
+        data.node[:chain_state],
+        b,
+        data.node.params,
+        ibd,
+        requested,
+        self(),
+        data.node[:script_engine] || Exnode.ScriptEngine.default()
+      )
 
     if data.node[:block_download] != nil,
       do:
@@ -170,13 +179,13 @@ defmodule Exnode.P2P.Peer.BlockSync do
     finalize_block_outcome(data, b.header.hash, outcome, rebuilt)
   end
 
-  defp submit_decoded_block(nil, _b, _params, _ibd, _requested, _peer), do: nil
+  defp submit_decoded_block(nil, _b, _params, _ibd, _requested, _peer, _script_engine), do: nil
 
-  defp submit_decoded_block(cs, %Block{} = b, params, ibd, requested, peer) do
+  defp submit_decoded_block(cs, %Block{} = b, params, ibd, requested, peer, script_engine) do
     case ChainState.precheck_block(cs, b.header, requested) do
       :check ->
         ChainState.submit_block(cs, b,
-          checked: ChainState.check_block(b, params),
+          checked: ChainState.check_block(b, params, script_engine),
           defer: ibd,
           requested: requested,
           source: peer
