@@ -56,9 +56,11 @@ defmodule Exnode.Chain.Prefetch do
   alias Exnode.Store.KV
   alias Exnode.Validation.Connect
 
-  # tasks: FIFO of {hash, tag}; workers: tag => {pid, mref}; results: tag => result.
+  # tasks: FIFO of {hash, tag, epoch}; epochs: %{epoch => count};
+  # workers: tag => {pid, mref}; results: tag => result.
   defstruct todo: [],
             tasks: :queue.new(),
+            epochs: %{},
             workers: %{},
             results: %{},
             retained: 0,
@@ -91,6 +93,7 @@ defmodule Exnode.Chain.Prefetch do
       ctx = pf.ctx
       owner = self()
       tag = make_ref()
+      epoch = Archive.epoch(reader)
       pid = spawn_link(fn -> send(owner, {:prefetch_done, tag, prepare(reader, entry, ctx)}) end)
       mref = Process.monitor(pid)
 
@@ -98,7 +101,8 @@ defmodule Exnode.Chain.Prefetch do
         %{
           pf
           | todo: rest,
-            tasks: :queue.in({entry.hash, tag}, pf.tasks),
+            tasks: :queue.in({entry.hash, tag, epoch}, pf.tasks),
+            epochs: Map.update(pf.epochs, epoch, 1, &(&1 + 1)),
             workers: Map.put(pf.workers, tag, {pid, mref})
         },
         reader,
@@ -154,15 +158,22 @@ defmodule Exnode.Chain.Prefetch do
 
   def take(%__MODULE__{} = pf, entry, reader, admit?) do
     case :queue.peek(pf.tasks) do
-      {:value, {hash, tag}} when hash == entry.hash ->
+      {:value, {hash, tag, epoch}} when hash == entry.hash ->
         case Map.pop(pf.results, tag) do
           {nil, _} ->
             {:wait, pf}
 
           {result, results} ->
+            epochs =
+              case Map.fetch!(pf.epochs, epoch) do
+                1 -> Map.delete(pf.epochs, epoch)
+                n -> Map.put(pf.epochs, epoch, n - 1)
+              end
+
             pf = %{
               pf
               | tasks: :queue.drop(pf.tasks),
+                epochs: epochs,
                 results: results,
                 retained: pf.retained - result_bytes(result)
             }
@@ -180,6 +191,10 @@ defmodule Exnode.Chain.Prefetch do
 
   @doc "Workers started and not yet taken (running or ready)."
   def in_flight(%__MODULE__{tasks: t}), do: :queue.len(t)
+
+  @doc "True if any running or buffered prefetch task was started at `epoch`."
+  def has_epoch?(%__MODULE__{epochs: es}, epoch), do: Map.get(es, epoch, 0) > 0
+  def has_epoch?(nil, _epoch), do: false
 
   @doc "Kills the workers still running (unlinked first: the owner sees no exit). Pass `wait?: true` on shutdown."
   def stop(%__MODULE__{workers: workers}, opts \\ []) do

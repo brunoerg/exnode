@@ -213,6 +213,7 @@ defmodule Exnode.Mempool do
 
     st = %{
       chain_state: chain_state,
+      mempool_activity: Keyword.get(opts, :mempool_activity),
       headers: Keyword.fetch!(opts, :headers),
       params: Keyword.fetch!(opts, :params),
       clock: Keyword.get(opts, :clock, fn -> System.os_time(:second) end),
@@ -275,6 +276,8 @@ defmodule Exnode.Mempool do
 
   @impl true
   def handle_call({:accept, tx, args}, {origin, _} = from, st) do
+    mark_mempool_activity(st)
+
     case enqueue_accept(st, tx, args, {:call, from}, origin) do
       {:error, reply} -> {:reply, reply, st}
       {:ok, st} -> {:noreply, st}
@@ -282,6 +285,8 @@ defmodule Exnode.Mempool do
   end
 
   def handle_call({:accept_async, tx, reply_to, tag, args}, _from, st) do
+    mark_mempool_activity(st)
+
     case enqueue_accept(st, tx, args, {:send, reply_to, tag}, reply_to) do
       {:error, reply} -> {:reply, reply, st}
       {:ok, st} -> {:reply, :ok, st}
@@ -296,6 +301,7 @@ defmodule Exnode.Mempool do
     do: handle_call({:submit_package, txs, []}, from, st)
 
   def handle_call({:submit_package, txs, opts}, {origin, _} = from, st) do
+    mark_mempool_activity(st)
     call_or_barrier(st, from, {:submit_package, origin, txs, opts})
   end
 
@@ -518,8 +524,12 @@ defmodule Exnode.Mempool do
       {:noreply, %{st | unbroadcast: Enum.reduce(txids, st.unbroadcast, &MapSet.delete(&2, &1))}}
 
   def handle_cast({:submit_package_async, txs, reply_to, tag}, st) do
+    mark_mempool_activity(st)
     {:noreply, cast_or_barrier(st, {:send, reply_to, tag}, {:submit_package, reply_to, txs, []})}
   end
+
+  defp mark_mempool_activity(%{mempool_activity: nil}), do: :ok
+  defp mark_mempool_activity(%{mempool_activity: ref}), do: :atomics.put(ref, 1, 1)
 
   @impl true
   def handle_info({:mempool_update, tip_hash, events}, st) do
@@ -1118,6 +1128,9 @@ defmodule Exnode.Mempool do
         {:disconnected, txs}, {s, dpool} ->
           notify(st, {:mempool_block, :disconnected})
           {s, dpool ++ [txs]}
+
+        {:connected_tip_only}, {s, dpool} ->
+          {s, dpool}
 
         {:connected, compact}, {s, dpool} ->
           notify(st, {:mempool_block, :connected, compact, tip_hash})

@@ -492,6 +492,7 @@ defmodule Exnode.Node do
     ]
 
     runtime_boot_open = :atomics.new(1, [])
+    mempool_activity = :atomics.new(1, signed: false)
 
     runtime_spec =
       {Runtime,
@@ -545,10 +546,16 @@ defmodule Exnode.Node do
             batch_bytes:
               Keyword.get(opts, :batch_bytes, elem(ChainState.default_batch_limits(), 1)),
             snapshots: snapshots?,
-            snapshot_every_commits: Keyword.get(opts, :snapshot_every_commits, 1),
+            snapshot_every_commits:
+              Keyword.get(
+                opts,
+                :snapshot_every_commits,
+                ChainState.default_snapshot_every_commits()
+              ),
             prefetch_depth:
               Keyword.get(opts, :prefetch_depth, Exnode.Chain.State.default_prefetch_depth()),
             mempool: n.mempool,
+            mempool_activity: mempool_activity,
             cache_bytes: Keyword.get(opts, :cache_bytes, 450 * 1024 * 1024),
             shadow_monitor: if(Keyword.get(opts, :shadow, false), do: n.shadow_monitor),
             hot: Path.join([datadir, Atom.to_string(chain), "archive"]),
@@ -573,6 +580,7 @@ defmodule Exnode.Node do
               params: params,
               clock: fn -> Exnode.Clock.now(clock) end,
               index_scripts: Keyword.get(opts, :index_scripthash, false),
+              mempool_activity: mempool_activity,
               listeners: [n.tx_relay]
             },
             # Core times tx requests, the trickle and the inv buckets on

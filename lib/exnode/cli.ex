@@ -96,7 +96,11 @@ defmodule Exnode.CLI do
           ),
         # IBD canonical snapshot cadence in commits (always 1 near tip and on clean shutdown).
         snapshot_every_commits:
-          case Keyword.get(opts, :snapshot_every, 1) do
+          case Keyword.get(
+                 opts,
+                 :snapshot_every,
+                 Exnode.Chain.State.default_snapshot_every_commits()
+               ) do
             n when is_integer(n) and n >= 1 -> n
             other -> fail("invalid --snapshot-every #{inspect(other)}; expected integer >= 1")
           end,
