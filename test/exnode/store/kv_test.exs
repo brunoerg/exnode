@@ -237,6 +237,29 @@ defmodule Exnode.Store.KVTest do
     KV.close(kv)
     Exnode.Store.Guard.abandon(g)
   end
+
+  test "write_buffer_manager_bytes and direct_io options work cleanly", %{tmp_dir: dir} do
+    assert is_boolean(KV.direct_io_supported?(dir))
+
+    {:ok, kv} =
+      KV.open(Path.join(dir, "wbm"),
+        block_cache_bytes: 32 * 1024 * 1024,
+        write_buffer_manager_bytes: 16 * 1024 * 1024,
+        direct_io: false
+      )
+
+    :ok =
+      KV.write(kv, [
+        {:put, :txindex, <<1::256>>, <<1::32, 0::24, 1::24, 0::48, 0::48>>},
+        {:put, :spends, <<42::64>>, <<1::32, 0::64>>}
+      ])
+
+    assert :ok = KV.flush(kv, :txindex)
+    assert :ok = KV.flush(kv, :spends)
+    assert KV.get(kv, :txindex, <<1::256>>) == {:ok, <<1::32, 0::24, 1::24, 0::48, 0::48>>}
+    assert KV.get(kv, :spends, <<42::64>>) == {:ok, <<1::32, 0::64>>}
+    KV.close(kv)
+  end
 end
 
 defmodule Exnode.Store.KVPackedTest do
