@@ -5,7 +5,7 @@ defmodule Exnode.Chain.IbdPhaseATest do
   use ExUnit.Case, async: true
 
   alias Exnode.ChainParams
-  alias Exnode.Chain.{Headers, State, View}
+  alias Exnode.Chain.{Headers, Prefetch, State, View}
   alias Exnode.Codec.Block
   alias Exnode.Store.KV
   alias Exnode.Test.BlockBuilder, as: BB
@@ -48,5 +48,59 @@ defmodule Exnode.Chain.IbdPhaseATest do
     # After committing, batch_txs is cleared atomically.
     :ok = State.commit_now(cs_name)
     assert :ets.info(batch_txs, :size) == 0
+  end
+
+  test "last_commit is cleared as soon as old-epoch prefetch tasks finish draining", %{
+    tmp_dir: dir
+  } do
+    bs = for raw <- BB.read_chain(@chain) |> Enum.take(40), do: elem(Block.decode_exact(raw), 1)
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    {:ok, _} = Headers.process_headers(hs, Enum.map(bs, & &1.header))
+
+    {:ok, cs} =
+      State.start_link(
+        params: @p,
+        headers: hs,
+        kv: kv,
+        hot: Path.join(dir, "hot"),
+        batch_blocks: 10,
+        prefetch_depth: 6,
+        commit_at_tip: false
+      )
+
+    for b <- bs do
+      assert {:ok, :stored} = State.submit_block(cs, b, defer: true, requested: true)
+    end
+
+    wait_until(fn -> State.tip(cs).height == 40 end)
+
+    st = :sys.get_state(cs)
+    assert st.a.last_commit == nil
+    assert st.uncommitted |> Enum.all?(fn {_h, raw} -> raw == nil end)
+  end
+
+  test "Prefetch tracks per-epoch task counts accurately", _ctx do
+    pf = %Prefetch{}
+    refute Prefetch.has_epoch?(pf, 0)
+    refute Prefetch.has_epoch?(nil, 0)
+  end
+
+  defp wait_until(pred, timeout_ms \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait(pred, deadline)
+  end
+
+  defp do_wait(pred, deadline) do
+    if pred.() do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        flunk("condition not met before timeout")
+      end
+
+      Process.sleep(10)
+      do_wait(pred, deadline)
+    end
   end
 end

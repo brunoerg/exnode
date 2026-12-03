@@ -516,8 +516,12 @@ defmodule Exnode.Chain.State do
         {for(h <- hashes, do: {:delete, :pending, h}), st.canonical_headers_count}
       end
 
+    retain_last? =
+      st.plan != nil and Prefetch.has_epoch?(st.plan.pf, Archive.epoch(st.a))
+
     a =
       Archive.flush(st.a, extra_ops,
+        retain_last_commit: retain_last?,
         on_swap: fn swap ->
           View.with_active_mutation(st.view, fn ->
             a = swap.()
@@ -1804,7 +1808,17 @@ defmodule Exnode.Chain.State do
       for {_pid, mref} <- pending_apre, do: Process.demonitor(mref, [:flush])
     end
 
-    %{st | plan: nil}
+    %{st | plan: nil, a: Archive.clear_last_commit(st.a)}
+  end
+
+  defp maybe_clear_last_commit(%__MODULE__{a: %Archive{last_commit: nil}} = st), do: st
+
+  defp maybe_clear_last_commit(%__MODULE__{a: %Archive{last_commit: %{from: from}}} = st) do
+    if st.plan == nil or not Prefetch.has_epoch?(st.plan.pf, from) do
+      %{st | a: Archive.clear_last_commit(st.a)}
+    else
+      st
+    end
   end
 
   defp take_prefetched(st, entry) do
@@ -1823,29 +1837,35 @@ defmodule Exnode.Chain.State do
         }
 
         if epoch == Archive.epoch(st.a) do
-          {block, answers, history, update_in(st.pf_stats.used, &(&1 + 1))}
+          {block, answers, history,
+           maybe_clear_last_commit(update_in(st.pf_stats.used, &(&1 + 1)))}
         else
           case Archive.revalidate(st.a, epoch, answers, history) do
             {:ok, answers, history, dropped} ->
-              st = %{
-                st
-                | pf_stats: %{
-                    st.pf_stats
-                    | revalidated: st.pf_stats.revalidated + 1,
-                      reval_dropped: st.pf_stats.reval_dropped + dropped
-                  }
-              }
+              st =
+                %{
+                  st
+                  | pf_stats: %{
+                      st.pf_stats
+                      | revalidated: st.pf_stats.revalidated + 1,
+                        reval_dropped: st.pf_stats.reval_dropped + dropped
+                    }
+                }
+                |> maybe_clear_last_commit()
 
               {block, answers, history, st}
 
             :stale ->
-              {block, nil, nil, update_in(st.pf_stats.stale, &(&1 + 1))}
+              {block, nil, nil, maybe_clear_last_commit(update_in(st.pf_stats.stale, &(&1 + 1)))}
           end
         end
 
       :none ->
-        {load_block(st, entry), nil, nil,
-         if(pf.depth > 0, do: update_in(st.pf_stats.none, &(&1 + 1)), else: st)}
+        st =
+          if(pf.depth > 0, do: update_in(st.pf_stats.none, &(&1 + 1)), else: st)
+          |> maybe_clear_last_commit()
+
+        {load_block(st, entry), nil, nil, st}
     end
   end
 

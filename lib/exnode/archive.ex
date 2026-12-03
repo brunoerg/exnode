@@ -721,6 +721,10 @@ defmodule Exnode.Archive do
     end
   end
 
+  @doc "Drops the retained `last_commit` diff once no prefetch worker references its epoch."
+  def clear_last_commit(%__MODULE__{last_commit: nil} = a), do: a
+  def clear_last_commit(%__MODULE__{} = a), do: %{a | last_commit: nil}
+
   @doc "The overlay's read-only hint for `prefetch_answers/3` (nil without an overlay, as on a `reader/1`)."
   def overlay_hint(%__MODULE__{overlay: nil}), do: nil
   def overlay_hint(%__MODULE__{overlay: ov}), do: Overlay.hint(ov)
@@ -1198,8 +1202,10 @@ defmodule Exnode.Archive do
 
     t_lc = System.monotonic_time(:microsecond)
 
+    retain_last? = Keyword.get(opts, :retain_last_commit, true)
+
     last_commit =
-      if a.batch.reconnected,
+      if a.batch.reconnected or not retain_last?,
         do: nil,
         else: %{
           from: a.epoch,
