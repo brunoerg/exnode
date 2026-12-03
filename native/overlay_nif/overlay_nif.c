@@ -2,22 +2,37 @@
  * The archive overlay's tables in native memory (Exnode.Archive.Overlay):
  * `coins`, outpoint => {gen, coin}, and `spent`, the outpoints spent by
  * uncommitted blocks. The role of Bitcoin Core's CCoinsViewCache map
- * (coins.h CCoinsMap): plain malloc'd entries in an open-addressing table,
- * never scanned or copied by a garbage collector, with keys hashed by a
- * salted SipHash-1-3 (Core SaltedCoinsCacheHasher), so a peer cannot grind
- * outpoints that collide.
+ * (coins.h CCoinsMap), optimized for low RSS on 16 GB RAM hosts and
+ * lock-contention-free multi-core prefetching:
  *
- * As ETS tables (each entry ~320 bytes, copied in and out on every access)
- * they held ~100M coins once a 32 GiB cache filled during a mainnet IBD,
- * and lookups slowed with the table's size. Here an entry is its fields,
- * key and script in one allocation (~100-130 bytes), and a slot is 16 bytes.
+ * - 32 independent hash shards indexed by the top 5 bits of salted SipHash-1-3,
+ *   each with its own ErlNifRWLock and compact 8-byte open-addressing slots
+ *   ({uint32_t h32; uint32_t handle;}). Sharding cuts table_resize transient
+ *   memory spikes by 64x (32 shards x 2x smaller slots) and eliminates
+ *   cross-core rwlock cache-line ping-pong across prefetch workers.
+ * - Global slab pools for standard 32-byte txid coins:
+ *     * small slab (spk_len <= 26: P2WPKH 22B, P2SH 23B, P2PKH 25B) = 96 B/coin
+ *     * med slab   (spk_len <= 34: P2TR 34B, P2WSH 34B)             = 104 B/coin
+ *     * heap fallback for oversized scripts (>34B) or non-32B keys
+ *   Zero per-entry malloc header overhead for >99% of mainnet UTXOs; empty
+ *   1024-entry slab chunks are freed back to the OS immediately.
+ * - Intrusive doubly-linked FIFO list across all live coins (8 bytes/coin via
+ *   32-bit slab/heap handles), eliminating the Elixir `ov.gens` queue and its
+ *   dead-outpoint retention completely. Spending a coin unlinks it in O(1);
+ *   eviction drops oldest committed live coins (`gen <= flushed`) in O(evicted).
+ * - Compact bump-allocated 36-byte slab chunks for uncommitted `spent` entries
+ *   (32-byte txids), freed in bulk at commit.
  *
- * One resource holds both tables. The archive's process is the only
- * writer; other processes test membership (`nif_member`, prefetch) or read
- * coins (`nif_try_lookup`, lock-free `Chain.View` reads) without blocking a
- * normal scheduler on the writer's lock. A rwlock guards every call. Calls
- * that insert or delete in bulk run on dirty CPU schedulers (a table resize
- * rehashes every entry).
+ * Concurrency:
+ * - Readers (`lookup`, `try_lookup`, `member`, `gen_of`) acquire ONLY the
+ *   target shard's ErlNifRWLock (shared read lock) and never touch the writer
+ *   mutex or FIFO links. Two-level slab directories never move once allocated,
+ *   and a chunk is never freed while any shard still holds a handle into it,
+ *   so readers are 100% data-race-free.
+ * - Writers (`apply`, `evict_to_budget`, `drop`, `clear`) serialize via
+ *   `write_lock` (uncontended: single archive owner) and take individual shard
+ *   write locks only while mutating that shard.
+ * - `info` reads relaxed atomics without locking.
  *
  * Packed formats (big-endian integers, as Elixir's bit syntax writes them):
  *   outpoints: <<len::8, txid::binary-size(len), vout::32>>...
@@ -28,6 +43,7 @@
  */
 #include <errno.h>
 #include <erl_nif.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,53 +67,528 @@ static int fill_random(void *buf, size_t len) {
 #endif
 }
 
+/* --- Handle encoding -------------------------------------------------------- */
+
+#define HANDLE_EMPTY 0x00000000u
+#define HANDLE_TOMB  0x00000001u
+#define HANDLE_NONE  0xFFFFFFFFu
+
+#define CLS_SMALL    0u
+#define CLS_MED      1u
+#define CLS_HEAP     2u
+
+#define HANDLE_CLS(h) ((h) >> 30)
+#define HANDLE_IDX(h) (((h) & 0x3FFFFFFFu) - 2u)
+#define MAKE_HANDLE(cls, idx) (((uint32_t)(cls) << 30) | ((uint32_t)(idx) + 2u))
+
+static inline int handle_live(uint32_t h) {
+    return h != HANDLE_EMPTY && h != HANDLE_TOMB;
+}
+
+/* --- Slab & heap entry layouts ---------------------------------------------- */
+
+#define SMALL_SPK_MAX 26u
+#define MED_SPK_MAX   34u
+
 typedef struct {
     uint64_t output_id;
     uint64_t value;
     uint32_t gen;
     uint32_t vout;
     uint32_t height;
-    uint32_t spk_len;
-    uint8_t coinbase;
-    uint8_t key_len;
-    unsigned char data[]; /* key, then script */
-} entry_t;
+    uint32_t fifo_prev;
+    uint32_t fifo_next;
+    uint8_t  coinbase;
+    uint8_t  spk_len;
+    unsigned char key[32];
+    unsigned char spk[SMALL_SPK_MAX];
+} coin_small_t; /* 96 bytes */
 
 typedef struct {
-    uint64_t h;
-    entry_t *e; /* NULL: empty; TOMB: deleted */
-} slot_t;
+    uint64_t output_id;
+    uint64_t value;
+    uint32_t gen;
+    uint32_t vout;
+    uint32_t height;
+    uint32_t fifo_prev;
+    uint32_t fifo_next;
+    uint8_t  coinbase;
+    uint8_t  spk_len;
+    unsigned char key[32];
+    unsigned char spk[MED_SPK_MAX];
+} coin_med_t; /* 104 bytes */
 
-#define TOMB ((entry_t *)1)
-#define MIN_CAP 1024
+typedef struct {
+    uint64_t output_id;
+    uint64_t value;
+    uint32_t gen;
+    uint32_t vout;
+    uint32_t height;
+    uint32_t fifo_prev;
+    uint32_t fifo_next;
+    uint32_t spk_len;
+    uint8_t  coinbase;
+    uint8_t  key_len;
+    unsigned char data[]; /* key, then script */
+} coin_heap_t;
 
-/* Equality only: ordering TOMB against a real entry pointer is undefined. */
-static inline int live(const entry_t *e) { return e != NULL && e != TOMB; }
+static inline size_t heap_coin_alloc_size(const coin_heap_t *e) {
+    return (sizeof(coin_heap_t) + e->key_len + e->spk_len + 15u) & ~(size_t)15u;
+}
+
+/* Spent entry layouts (uncommitted spend mask; bulk-freed at commit). */
+#define SPENT_CLS_32  0u
+#define SPENT_CLS_VAR 1u
+
+typedef struct {
+    uint32_t vout;
+    unsigned char key[32];
+} spent_32_t; /* 36 bytes */
+
+typedef struct {
+    uint32_t vout;
+    uint8_t  key_len;
+    unsigned char key[];
+} spent_var_t;
+
+static inline size_t spent_var_alloc_size(const spent_var_t *e) {
+    return (sizeof(spent_var_t) + e->key_len + 15u) & ~(size_t)15u;
+}
+
+/* --- Two-level chunked slab pool (coins: small & med) ----------------------- */
+
+/* 1024 entries/chunk (96 KiB small, 104 KiB med), 1024 mid x 1024 top ->
+ * up to 1,073,741,824 entries per class without ever moving directory arrays. */
+#define SLAB_CHUNK_SHIFT 10u
+#define SLAB_CHUNK_LEN   (1u << SLAB_CHUNK_SHIFT)
+#define SLAB_CHUNK_MASK  (SLAB_CHUNK_LEN - 1u)
+#define SLAB_MID_SHIFT   10u
+#define SLAB_MID_LEN     (1u << SLAB_MID_SHIFT)
+#define SLAB_MID_MASK    (SLAB_MID_LEN - 1u)
+#define SLAB_TOP_LEN     1024u
+#define SLAB_MAX_CHUNKS  (SLAB_TOP_LEN * SLAB_MID_LEN)
+
+typedef struct {
+    uint16_t used;
+    uint16_t bump;
+    uint16_t free_head; /* 0..SLAB_CHUNK_LEN-1, or 0xFFFF */
+    uint16_t in_avail;
+    int32_t  avail_prev;
+    int32_t  avail_next;
+    /* Followed by SLAB_CHUNK_LEN elements of elem_size (8-byte aligned). */
+    unsigned char elems[];
+} slab_chunk_t;
+
+#define SLAB_FREE_NONE 0xFFFFu
+
+typedef struct {
+    _Atomic(slab_chunk_t *) chunks[SLAB_MID_LEN];
+} slab_mid_t;
+
+typedef struct {
+    size_t elem_size;
+    _Atomic(slab_mid_t *) top[SLAB_TOP_LEN];
+    int32_t avail_head; /* head of chunks with free space, or -1 */
+    uint32_t next_chunk_id;
+    uint32_t *free_chunk_ids;
+    uint32_t free_chunk_len;
+    uint32_t free_chunk_cap;
+    size_t live_count;
+} slab_pool_t;
+
+static void slab_pool_init(slab_pool_t *p, size_t elem_size) {
+    memset(p, 0, sizeof(*p));
+    p->elem_size = elem_size;
+    p->avail_head = -1;
+}
+
+static inline slab_chunk_t *slab_get_chunk_reader(const slab_pool_t *p, uint32_t chunk_id) {
+    slab_mid_t *mid = atomic_load_explicit(&p->top[chunk_id >> SLAB_MID_SHIFT], memory_order_acquire);
+    return atomic_load_explicit(&mid->chunks[chunk_id & SLAB_MID_MASK], memory_order_acquire);
+}
+
+static inline void *slab_get_elem_reader(const slab_pool_t *p, uint32_t idx) {
+    slab_chunk_t *c = slab_get_chunk_reader(p, idx >> SLAB_CHUNK_SHIFT);
+    return c->elems + (size_t)(idx & SLAB_CHUNK_MASK) * p->elem_size;
+}
+
+static inline slab_chunk_t *slab_get_chunk_writer(slab_pool_t *p, uint32_t chunk_id) {
+    slab_mid_t *mid = atomic_load_explicit(&p->top[chunk_id >> SLAB_MID_SHIFT], memory_order_relaxed);
+    return atomic_load_explicit(&mid->chunks[chunk_id & SLAB_MID_MASK], memory_order_relaxed);
+}
+
+static inline void *slab_get_elem_writer(slab_pool_t *p, uint32_t idx) {
+    slab_chunk_t *c = slab_get_chunk_writer(p, idx >> SLAB_CHUNK_SHIFT);
+    return c->elems + (size_t)(idx & SLAB_CHUNK_MASK) * p->elem_size;
+}
+
+static void slab_avail_push(slab_pool_t *p, int32_t cid, slab_chunk_t *c) {
+    if (c->in_avail) return;
+    c->in_avail = 1;
+    c->avail_prev = -1;
+    c->avail_next = p->avail_head;
+    if (p->avail_head >= 0) {
+        slab_chunk_t *h = slab_get_chunk_writer(p, (uint32_t)p->avail_head);
+        h->avail_prev = cid;
+    }
+    p->avail_head = cid;
+}
+
+static void slab_avail_remove(slab_pool_t *p, int32_t cid, slab_chunk_t *c) {
+    if (!c->in_avail) return;
+    if (c->avail_prev >= 0) {
+        slab_chunk_t *prev = slab_get_chunk_writer(p, (uint32_t)c->avail_prev);
+        prev->avail_next = c->avail_next;
+    } else if (p->avail_head == cid) {
+        p->avail_head = c->avail_next;
+    }
+    if (c->avail_next >= 0) {
+        slab_chunk_t *next = slab_get_chunk_writer(p, (uint32_t)c->avail_next);
+        next->avail_prev = c->avail_prev;
+    }
+    c->in_avail = 0;
+    c->avail_prev = -1;
+    c->avail_next = -1;
+}
+
+static int slab_alloc_chunk(slab_pool_t *p, uint32_t *out_cid) {
+    uint32_t cid;
+    int reused = 0;
+    if (p->free_chunk_len > 0) {
+        cid = p->free_chunk_ids[--p->free_chunk_len];
+        reused = 1;
+    } else {
+        if (p->next_chunk_id >= SLAB_MAX_CHUNKS) return 0;
+        cid = p->next_chunk_id;
+    }
+    uint32_t ti = cid >> SLAB_MID_SHIFT;
+    uint32_t mi = cid & SLAB_MID_MASK;
+    slab_mid_t *mid = atomic_load_explicit(&p->top[ti], memory_order_relaxed);
+    if (!mid) {
+        mid = calloc(1, sizeof(slab_mid_t));
+        if (!mid) {
+            if (reused) p->free_chunk_ids[p->free_chunk_len++] = cid;
+            return 0;
+        }
+        atomic_store_explicit(&p->top[ti], mid, memory_order_release);
+    }
+    slab_chunk_t *c = malloc(sizeof(slab_chunk_t) + (size_t)SLAB_CHUNK_LEN * p->elem_size);
+    if (!c) {
+        if (reused) p->free_chunk_ids[p->free_chunk_len++] = cid;
+        return 0;
+    }
+    c->used = 0;
+    c->bump = 0;
+    c->free_head = SLAB_FREE_NONE;
+    c->in_avail = 0;
+    c->avail_prev = -1;
+    c->avail_next = -1;
+    atomic_store_explicit(&mid->chunks[mi], c, memory_order_release);
+    if (!reused) p->next_chunk_id++;
+    slab_avail_push(p, (int32_t)cid, c);
+    *out_cid = cid;
+    return 1;
+}
+
+static int slab_alloc(slab_pool_t *p, uint32_t *out_idx, void **out_ptr) {
+    if (p->avail_head < 0) {
+        uint32_t cid;
+        if (!slab_alloc_chunk(p, &cid)) return 0;
+    }
+    int32_t cid = p->avail_head;
+    slab_chunk_t *c = slab_get_chunk_writer(p, (uint32_t)cid);
+    uint16_t slot;
+    if (c->free_head != SLAB_FREE_NONE) {
+        slot = c->free_head;
+        uint16_t next;
+        memcpy(&next, c->elems + (size_t)slot * p->elem_size, sizeof(next));
+        c->free_head = next;
+    } else {
+        slot = c->bump++;
+    }
+    c->used++;
+    p->live_count++;
+    if (c->used == SLAB_CHUNK_LEN) {
+        slab_avail_remove(p, cid, c);
+    }
+    *out_idx = ((uint32_t)cid << SLAB_CHUNK_SHIFT) | (uint32_t)slot;
+    *out_ptr = c->elems + (size_t)slot * p->elem_size;
+    return 1;
+}
+
+static void slab_free(slab_pool_t *p, uint32_t idx) {
+    uint32_t cid = idx >> SLAB_CHUNK_SHIFT;
+    uint16_t slot = (uint16_t)(idx & SLAB_CHUNK_MASK);
+    slab_chunk_t *c = slab_get_chunk_writer(p, cid);
+    c->used--;
+    p->live_count--;
+    if (c->used == 0) {
+        slab_avail_remove(p, (int32_t)cid, c);
+        slab_mid_t *mid = atomic_load_explicit(&p->top[cid >> SLAB_MID_SHIFT], memory_order_relaxed);
+        atomic_store_explicit(&mid->chunks[cid & SLAB_MID_MASK], NULL, memory_order_relaxed);
+        free(c);
+        if (p->free_chunk_len == p->free_chunk_cap) {
+            uint32_t new_cap = p->free_chunk_cap ? p->free_chunk_cap * 2u : 64u;
+            uint32_t *nf = realloc(p->free_chunk_ids, (size_t)new_cap * sizeof(uint32_t));
+            if (nf) {
+                p->free_chunk_ids = nf;
+                p->free_chunk_cap = new_cap;
+            }
+        }
+        if (p->free_chunk_len < p->free_chunk_cap) {
+            p->free_chunk_ids[p->free_chunk_len++] = cid;
+        }
+        return;
+    }
+    uint16_t prev_head = c->free_head;
+    memcpy(c->elems + (size_t)slot * p->elem_size, &prev_head, sizeof(prev_head));
+    c->free_head = slot;
+    slab_avail_push(p, (int32_t)cid, c);
+}
+
+/* Caller must hold all shard write locks (or be in destructor). */
+static void slab_pool_clear(slab_pool_t *p) {
+    for (uint32_t ti = 0; ti < SLAB_TOP_LEN; ti++) {
+        slab_mid_t *mid = atomic_load_explicit(&p->top[ti], memory_order_relaxed);
+        if (!mid) continue;
+        for (uint32_t mi = 0; mi < SLAB_MID_LEN; mi++) {
+            slab_chunk_t *c = atomic_load_explicit(&mid->chunks[mi], memory_order_relaxed);
+            if (c) free(c);
+        }
+        free(mid);
+        atomic_store_explicit(&p->top[ti], NULL, memory_order_relaxed);
+    }
+    free(p->free_chunk_ids);
+    size_t elem_size = p->elem_size;
+    slab_pool_init(p, elem_size);
+}
+
+/* --- Two-level pointer directory for heap overflow coins -------------------- */
+
+#define HEAP_DIR_SHIFT 10u
+#define HEAP_DIR_LEN   (1u << HEAP_DIR_SHIFT)
+#define HEAP_DIR_MASK  (HEAP_DIR_LEN - 1u)
+#define HEAP_TOP_LEN   1024u
+#define HEAP_MAX_ELEMS (HEAP_TOP_LEN * HEAP_DIR_LEN)
+
+typedef struct {
+    _Atomic(void *) ptrs[HEAP_DIR_LEN];
+} heap_mid_t;
+
+typedef struct {
+    _Atomic(heap_mid_t *) top[HEAP_TOP_LEN];
+    uint32_t next_id;
+    uint32_t *free_ids;
+    uint32_t free_len;
+    uint32_t free_cap;
+    size_t live_bytes;
+} heap_pool_t;
+
+static void heap_pool_init(heap_pool_t *hp) {
+    memset(hp, 0, sizeof(*hp));
+}
+
+static inline void *heap_pool_get_reader(const heap_pool_t *hp, uint32_t idx) {
+    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_DIR_SHIFT], memory_order_acquire);
+    return atomic_load_explicit(&mid->ptrs[idx & HEAP_DIR_MASK], memory_order_acquire);
+}
+
+static inline void *heap_pool_get_writer(const heap_pool_t *hp, uint32_t idx) {
+    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_DIR_SHIFT], memory_order_relaxed);
+    return atomic_load_explicit(&mid->ptrs[idx & HEAP_DIR_MASK], memory_order_relaxed);
+}
+
+static int heap_pool_put(heap_pool_t *hp, void *ptr, size_t alloc_bytes, uint32_t *out_idx) {
+    uint32_t idx;
+    int reused = 0;
+    if (hp->free_len > 0) {
+        idx = hp->free_ids[--hp->free_len];
+        reused = 1;
+    } else {
+        if (hp->next_id >= HEAP_MAX_ELEMS) return 0;
+        idx = hp->next_id;
+    }
+    uint32_t ti = idx >> HEAP_DIR_SHIFT;
+    uint32_t mi = idx & HEAP_DIR_MASK;
+    heap_mid_t *mid = atomic_load_explicit(&hp->top[ti], memory_order_relaxed);
+    if (!mid) {
+        mid = calloc(1, sizeof(heap_mid_t));
+        if (!mid) {
+            if (reused) hp->free_ids[hp->free_len++] = idx;
+            return 0;
+        }
+        atomic_store_explicit(&hp->top[ti], mid, memory_order_release);
+    }
+    atomic_store_explicit(&mid->ptrs[mi], ptr, memory_order_release);
+    if (!reused) hp->next_id++;
+    hp->live_bytes += alloc_bytes;
+    *out_idx = idx;
+    return 1;
+}
+
+static void heap_pool_free(heap_pool_t *hp, uint32_t idx, size_t alloc_bytes) {
+    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_DIR_SHIFT], memory_order_relaxed);
+    void *ptr = atomic_load_explicit(&mid->ptrs[idx & HEAP_DIR_MASK], memory_order_relaxed);
+    atomic_store_explicit(&mid->ptrs[idx & HEAP_DIR_MASK], NULL, memory_order_relaxed);
+    free(ptr);
+    hp->live_bytes -= alloc_bytes;
+    if (hp->free_len == hp->free_cap) {
+        uint32_t new_cap = hp->free_cap ? hp->free_cap * 2u : 64u;
+        uint32_t *nf = realloc(hp->free_ids, (size_t)new_cap * sizeof(uint32_t));
+        if (nf) {
+            hp->free_ids = nf;
+            hp->free_cap = new_cap;
+        }
+    }
+    if (hp->free_len < hp->free_cap) {
+        hp->free_ids[hp->free_len++] = idx;
+    }
+}
+
+static void heap_pool_clear(heap_pool_t *hp) {
+    for (uint32_t ti = 0; ti < HEAP_TOP_LEN; ti++) {
+        heap_mid_t *mid = atomic_load_explicit(&hp->top[ti], memory_order_relaxed);
+        if (!mid) continue;
+        for (uint32_t mi = 0; mi < HEAP_DIR_LEN; mi++) {
+            void *ptr = atomic_load_explicit(&mid->ptrs[mi], memory_order_relaxed);
+            if (ptr) free(ptr);
+        }
+        free(mid);
+        atomic_store_explicit(&hp->top[ti], NULL, memory_order_relaxed);
+    }
+    free(hp->free_ids);
+    heap_pool_init(hp);
+}
+
+/* --- Bump arena for uncommitted 32-byte spent outpoints --------------------- */
+
+#define SPENT_CHUNK_SHIFT 11u
+#define SPENT_CHUNK_LEN   (1u << SPENT_CHUNK_SHIFT) /* 2048 * 36B = 72 KiB */
+#define SPENT_CHUNK_MASK  (SPENT_CHUNK_LEN - 1u)
+
+typedef struct {
+    spent_32_t elems[SPENT_CHUNK_LEN];
+} spent32_chunk_t;
+
+typedef struct {
+    _Atomic(spent32_chunk_t *) chunks[SLAB_MID_LEN];
+} spent32_mid_t;
+
+typedef struct {
+    _Atomic(spent32_mid_t *) top[SLAB_TOP_LEN];
+    uint32_t next_idx;
+    size_t live_count;
+} spent32_pool_t;
+
+static void spent32_pool_init(spent32_pool_t *sp) {
+    memset(sp, 0, sizeof(*sp));
+}
+
+static inline const spent_32_t *spent32_get_reader(const spent32_pool_t *sp, uint32_t idx) {
+    uint32_t cid = idx >> SPENT_CHUNK_SHIFT;
+    spent32_mid_t *mid = atomic_load_explicit(&sp->top[cid >> SLAB_MID_SHIFT], memory_order_acquire);
+    spent32_chunk_t *c = atomic_load_explicit(&mid->chunks[cid & SLAB_MID_MASK], memory_order_acquire);
+    return &c->elems[idx & SPENT_CHUNK_MASK];
+}
+
+static int spent32_alloc(spent32_pool_t *sp, uint32_t *out_idx, spent_32_t **out_ptr) {
+    uint32_t idx = sp->next_idx;
+    uint32_t cid = idx >> SPENT_CHUNK_SHIFT;
+    uint32_t off = idx & SPENT_CHUNK_MASK;
+    if (cid >= SLAB_MAX_CHUNKS) return 0;
+    uint32_t ti = cid >> SLAB_MID_SHIFT;
+    uint32_t mi = cid & SLAB_MID_MASK;
+    spent32_mid_t *mid = atomic_load_explicit(&sp->top[ti], memory_order_relaxed);
+    if (!mid) {
+        mid = calloc(1, sizeof(spent32_mid_t));
+        if (!mid) return 0;
+        atomic_store_explicit(&sp->top[ti], mid, memory_order_release);
+    }
+    spent32_chunk_t *c = atomic_load_explicit(&mid->chunks[mi], memory_order_relaxed);
+    if (!c) {
+        c = malloc(sizeof(spent32_chunk_t));
+        if (!c) return 0;
+        atomic_store_explicit(&mid->chunks[mi], c, memory_order_release);
+    }
+    sp->next_idx = idx + 1u;
+    sp->live_count++;
+    *out_idx = idx;
+    *out_ptr = &c->elems[off];
+    return 1;
+}
+
+static void spent32_pool_clear(spent32_pool_t *sp) {
+    for (uint32_t ti = 0; ti < SLAB_TOP_LEN; ti++) {
+        spent32_mid_t *mid = atomic_load_explicit(&sp->top[ti], memory_order_relaxed);
+        if (!mid) continue;
+        for (uint32_t mi = 0; mi < SLAB_MID_LEN; mi++) {
+            spent32_chunk_t *c = atomic_load_explicit(&mid->chunks[mi], memory_order_relaxed);
+            if (c) free(c);
+        }
+        free(mid);
+        atomic_store_explicit(&sp->top[ti], NULL, memory_order_relaxed);
+    }
+    spent32_pool_init(sp);
+}
+
+/* --- Compact open-addressing shard tables ----------------------------------- */
+
+#define NUM_SHARDS    32u
+#define SHARD_SHIFT   59u
+#define SHARD_MIN_CAP 64u
+
+typedef struct {
+    uint32_t h32;
+    uint32_t handle; /* HANDLE_EMPTY, HANDLE_TOMB, or live handle */
+} slot_t; /* 8 bytes */
 
 typedef struct {
     slot_t *slots;
-    size_t cap;   /* power of two */
-    size_t size;  /* live entries */
+    size_t cap;
+    size_t size;
     size_t tombs;
-    size_t entry_bytes; /* aligned allocation footprint of live entries */
 } table_t;
-
-static inline size_t entry_alloc_size(const entry_t *e) {
-    return (sizeof(entry_t) + e->key_len + e->spk_len + 15u) & ~(size_t)15u;
-}
 
 typedef struct {
     ErlNifRWLock *lock;
     table_t coins;
     table_t spent;
-    uint64_t k0, k1; /* SipHash key */
+    /* Pad to 128 bytes (2 cache lines) to eliminate false sharing across shards. */
+    char pad[128 - (sizeof(ErlNifRWLock *) + 2 * sizeof(table_t)) % 128];
+} shard_t;
+
+typedef struct {
+    ErlNifMutex *write_lock;
+    uint64_t k0, k1; /* SipHash-1-3 key */
+
+    shard_t shards[NUM_SHARDS];
+
+    /* Global pools (allocated/freed under write_lock; read under shard rlock). */
+    slab_pool_t small_pool;
+    slab_pool_t med_pool;
+    heap_pool_t heap_coins;
+    spent32_pool_t spent32_pool;
+    heap_pool_t spent_var;
+
+    /* Global intrusive FIFO of live coins (accessed only under write_lock). */
+    uint32_t fifo_head;
+    uint32_t fifo_tail;
+    uint32_t last_inserted_gen;
+    uint32_t max_live_gen;
+    int out_of_order;
+
+    /* Exact live counters (updated under write_lock, read atomically by info). */
+    _Atomic size_t coins_size;
+    _Atomic size_t spent_size;
+    _Atomic size_t slot_bytes;
+    _Atomic size_t entry_bytes;
 } overlay_t;
 
 static ErlNifResourceType *overlay_type;
-static ERL_NIF_TERM atom_ok, atom_spent, atom_unknown, atom_busy, atom_true, atom_false;
+static ERL_NIF_TERM atom_ok, atom_spent, atom_unknown, atom_busy, atom_true, atom_false, atom_nil;
 static ERL_NIF_TERM k_output_id, k_value, k_script_pubkey, k_height, k_coinbase;
 
-/* --- SipHash-1-3 (Core crypto/siphash.h SipHasher13 role) ---------------- */
+/* --- SipHash-1-3 (Core crypto/siphash.h SipHasher13 role) ------------------- */
 
 #define ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
 #define SIPROUND                                                                  \
@@ -108,7 +599,7 @@ static ERL_NIF_TERM k_output_id, k_value, k_script_pubkey, k_height, k_coinbase;
         v2 += v1; v1 = ROTL(v1, 17); v1 ^= v2; v2 = ROTL(v2, 32);                 \
     } while (0)
 
-static uint64_t load64le(const unsigned char *p) {
+static inline uint64_t load64le(const unsigned char *p) {
     uint64_t v;
     memcpy(&v, p, 8);
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -117,16 +608,15 @@ static uint64_t load64le(const unsigned char *p) {
     return v;
 }
 
-/* SipHash-1-3 of key || vout (little-endian 32 bits). */
 static uint64_t hash_op(const overlay_t *ov, const unsigned char *key, size_t len, uint32_t vout) {
     uint64_t v0 = 0x736f6d6570736575ULL ^ ov->k0, v1 = 0x646f72616e646f6dULL ^ ov->k1;
     uint64_t v2 = 0x6c7967656e657261ULL ^ ov->k0, v3 = 0x7465646279746573ULL ^ ov->k1;
     unsigned char buf[256 + 4];
     memcpy(buf, key, len);
-    buf[len] = vout & 0xff;
-    buf[len + 1] = (vout >> 8) & 0xff;
-    buf[len + 2] = (vout >> 16) & 0xff;
-    buf[len + 3] = (vout >> 24) & 0xff;
+    buf[len]     = (unsigned char)(vout & 0xffu);
+    buf[len + 1] = (unsigned char)((vout >> 8) & 0xffu);
+    buf[len + 2] = (unsigned char)((vout >> 16) & 0xffu);
+    buf[len + 3] = (unsigned char)((vout >> 24) & 0xffu);
     size_t n = len + 4, i = 0;
     for (; i + 8 <= n; i += 8) {
         uint64_t m = load64le(buf + i);
@@ -144,129 +634,296 @@ static uint64_t hash_op(const overlay_t *ov, const unsigned char *key, size_t le
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-/* --- table ------------------------------------------------------------------ */
+/* --- Coin & spent entry accessors ------------------------------------------- */
 
-/* An empty table holds no slots (cap 0) until its first insert, so
- * creating or clearing one never allocates and cannot fail. */
+typedef struct {
+    const unsigned char *key;
+    const unsigned char *spk;
+    uint64_t output_id;
+    uint64_t value;
+    uint32_t gen;
+    uint32_t vout;
+    uint32_t height;
+    uint32_t spk_len;
+    uint8_t  coinbase;
+    uint8_t  key_len;
+} coin_view_t;
+
+static inline int coin_key_eq_reader(const overlay_t *ov, uint32_t h,
+                                     const unsigned char *key, size_t len, uint32_t vout) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == CLS_SMALL) {
+        if (len != 32) return 0;
+        const coin_small_t *e = slab_get_elem_reader(&ov->small_pool, idx);
+        return e->vout == vout && memcmp(e->key, key, 32) == 0;
+    } else if (cls == CLS_MED) {
+        if (len != 32) return 0;
+        const coin_med_t *e = slab_get_elem_reader(&ov->med_pool, idx);
+        return e->vout == vout && memcmp(e->key, key, 32) == 0;
+    } else {
+        const coin_heap_t *e = heap_pool_get_reader(&ov->heap_coins, idx);
+        return e->vout == vout && e->key_len == len && memcmp(e->data, key, len) == 0;
+    }
+}
+
+static inline void coin_view_reader(const overlay_t *ov, uint32_t h, coin_view_t *v) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == CLS_SMALL) {
+        const coin_small_t *e = slab_get_elem_reader(&ov->small_pool, idx);
+        v->key = e->key; v->key_len = 32;
+        v->spk = e->spk; v->spk_len = e->spk_len;
+        v->output_id = e->output_id; v->value = e->value;
+        v->gen = e->gen; v->vout = e->vout;
+        v->height = e->height; v->coinbase = e->coinbase;
+    } else if (cls == CLS_MED) {
+        const coin_med_t *e = slab_get_elem_reader(&ov->med_pool, idx);
+        v->key = e->key; v->key_len = 32;
+        v->spk = e->spk; v->spk_len = e->spk_len;
+        v->output_id = e->output_id; v->value = e->value;
+        v->gen = e->gen; v->vout = e->vout;
+        v->height = e->height; v->coinbase = e->coinbase;
+    } else {
+        const coin_heap_t *e = heap_pool_get_reader(&ov->heap_coins, idx);
+        v->key = e->data; v->key_len = e->key_len;
+        v->spk = e->data + e->key_len; v->spk_len = e->spk_len;
+        v->output_id = e->output_id; v->value = e->value;
+        v->gen = e->gen; v->vout = e->vout;
+        v->height = e->height; v->coinbase = e->coinbase;
+    }
+}
+
+static inline int spent_key_eq_reader(const overlay_t *ov, uint32_t h,
+                                      const unsigned char *key, size_t len, uint32_t vout) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == SPENT_CLS_32) {
+        if (len != 32) return 0;
+        const spent_32_t *e = spent32_get_reader(&ov->spent32_pool, idx);
+        return e->vout == vout && memcmp(e->key, key, 32) == 0;
+    } else {
+        const spent_var_t *e = heap_pool_get_reader(&ov->spent_var, idx);
+        return e->vout == vout && e->key_len == len && memcmp(e->key, key, len) == 0;
+    }
+}
+
+/* Writer-side FIFO link accessors (only called under write_lock). */
+static inline void coin_get_fifo(overlay_t *ov, uint32_t h, uint32_t **prev_p, uint32_t **next_p) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == CLS_SMALL) {
+        coin_small_t *e = slab_get_elem_writer(&ov->small_pool, idx);
+        *prev_p = &e->fifo_prev; *next_p = &e->fifo_next;
+    } else if (cls == CLS_MED) {
+        coin_med_t *e = slab_get_elem_writer(&ov->med_pool, idx);
+        *prev_p = &e->fifo_prev; *next_p = &e->fifo_next;
+    } else {
+        coin_heap_t *e = heap_pool_get_writer(&ov->heap_coins, idx);
+        *prev_p = &e->fifo_prev; *next_p = &e->fifo_next;
+    }
+}
+
+static void fifo_append(overlay_t *ov, uint32_t h) {
+    uint32_t *prev_p, *next_p;
+    coin_get_fifo(ov, h, &prev_p, &next_p);
+    *prev_p = ov->fifo_tail;
+    *next_p = HANDLE_NONE;
+    if (ov->fifo_tail != HANDLE_NONE) {
+        uint32_t *tp, *tn;
+        coin_get_fifo(ov, ov->fifo_tail, &tp, &tn);
+        *tn = h;
+    } else {
+        ov->fifo_head = h;
+    }
+    ov->fifo_tail = h;
+}
+
+static void fifo_unlink(overlay_t *ov, uint32_t h) {
+    uint32_t *prev_p, *next_p;
+    coin_get_fifo(ov, h, &prev_p, &next_p);
+    uint32_t prev = *prev_p;
+    uint32_t next = *next_p;
+    if (prev != HANDLE_NONE) {
+        uint32_t *pp, *pn;
+        coin_get_fifo(ov, prev, &pp, &pn);
+        *pn = next;
+    } else {
+        ov->fifo_head = next;
+    }
+    if (next != HANDLE_NONE) {
+        uint32_t *np, *nn;
+        coin_get_fifo(ov, next, &np, &nn);
+        (void)nn;
+        *np = prev;
+    } else {
+        ov->fifo_tail = prev;
+    }
+    *prev_p = HANDLE_NONE;
+    *next_p = HANDLE_NONE;
+}
+
+static size_t coin_free_handle(overlay_t *ov, uint32_t h) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == CLS_SMALL) {
+        slab_free(&ov->small_pool, idx);
+        return sizeof(coin_small_t);
+    } else if (cls == CLS_MED) {
+        slab_free(&ov->med_pool, idx);
+        return sizeof(coin_med_t);
+    } else {
+        coin_heap_t *e = heap_pool_get_writer(&ov->heap_coins, idx);
+        size_t sz = heap_coin_alloc_size(e);
+        heap_pool_free(&ov->heap_coins, idx, sz);
+        return sz;
+    }
+}
+
+static size_t spent_free_handle(overlay_t *ov, uint32_t h) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == SPENT_CLS_32) {
+        ov->spent32_pool.live_count--;
+        return sizeof(spent_32_t);
+    } else {
+        spent_var_t *e = heap_pool_get_writer(&ov->spent_var, idx);
+        size_t sz = spent_var_alloc_size(e);
+        heap_pool_free(&ov->spent_var, idx, sz);
+        return sz;
+    }
+}
+
+/* --- Open-addressing hash table ops (per shard) ----------------------------- */
+
 static void table_init(table_t *t) {
     t->slots = NULL;
     t->cap = 0;
-    t->size = t->tombs = t->entry_bytes = 0;
+    t->size = t->tombs = 0;
 }
 
-static void table_free_entries(table_t *t) {
-    for (size_t i = 0; i < t->cap; i++)
-        if (live(t->slots[i].e)) free(t->slots[i].e);
-}
-
-static int key_eq(const entry_t *e, const unsigned char *key, size_t len, uint32_t vout) {
-    return e->vout == vout && e->key_len == len && memcmp(e->data, key, len) == 0;
-}
-
-/* Slot index holding the key, or -1. */
-static long table_find(const table_t *t, uint64_t h, const unsigned char *key, size_t len, uint32_t vout) {
+static long table_find_coin(const overlay_t *ov, const table_t *t, uint32_t h32,
+                            const unsigned char *key, size_t len, uint32_t vout) {
     if (t->cap == 0) return -1;
-    size_t mask = t->cap - 1, i = h & mask;
+    size_t mask = t->cap - 1, i = h32 & mask;
     for (;;) {
-        entry_t *e = t->slots[i].e;
-        if (e == NULL) return -1;
-        if (e != TOMB && t->slots[i].h == h && key_eq(e, key, len, vout)) return (long)i;
+        uint32_t h = t->slots[i].handle;
+        if (h == HANDLE_EMPTY) return -1;
+        if (h != HANDLE_TOMB && t->slots[i].h32 == h32 &&
+            coin_key_eq_reader(ov, h, key, len, vout))
+            return (long)i;
         i = (i + 1) & mask;
     }
 }
 
-static int table_resize(table_t *t, size_t cap) {
+static long table_find_spent(const overlay_t *ov, const table_t *t, uint32_t h32,
+                             const unsigned char *key, size_t len, uint32_t vout) {
+    if (t->cap == 0) return -1;
+    size_t mask = t->cap - 1, i = h32 & mask;
+    for (;;) {
+        uint32_t h = t->slots[i].handle;
+        if (h == HANDLE_EMPTY) return -1;
+        if (h != HANDLE_TOMB && t->slots[i].h32 == h32 &&
+            spent_key_eq_reader(ov, h, key, len, vout))
+            return (long)i;
+        i = (i + 1) & mask;
+    }
+}
+
+static int table_resize(overlay_t *ov, table_t *t, size_t cap) {
     slot_t *s = calloc(cap, sizeof(slot_t));
     if (!s) return 0;
     size_t mask = cap - 1;
     for (size_t i = 0; i < t->cap; i++) {
-        entry_t *e = t->slots[i].e;
-        if (live(e)) {
-            size_t j = t->slots[i].h & mask;
-            while (s[j].e) j = (j + 1) & mask;
+        uint32_t h = t->slots[i].handle;
+        if (handle_live(h)) {
+            size_t j = t->slots[i].h32 & mask;
+            while (s[j].handle != HANDLE_EMPTY) j = (j + 1) & mask;
             s[j] = t->slots[i];
         }
     }
+    size_t old_bytes = t->cap * sizeof(slot_t);
+    size_t new_bytes = cap * sizeof(slot_t);
     free(t->slots);
     t->slots = s;
     t->cap = cap;
     t->tombs = 0;
+    size_t cur = atomic_load_explicit(&ov->slot_bytes, memory_order_relaxed);
+    atomic_store_explicit(&ov->slot_bytes, cur - old_bytes + new_bytes, memory_order_relaxed);
     return 1;
 }
 
-/* Room for one more entry: grow past 70% use, or rehash in place when
- * tombstones are most of it. */
-static int table_reserve(table_t *t) {
-    if (t->cap == 0) return table_resize(t, MIN_CAP);
-    if (t->cap > SIZE_MAX / 10) return 0;
-    if ((t->size + t->tombs + 1) * 10 <= t->cap * 7) return 1;
-    size_t cap;
-    if ((t->size + 1) * 10 > t->cap * 5) {
-        if (t->cap > SIZE_MAX / 2 / sizeof(slot_t)) return 0;
-        cap = t->cap * 2;
-    } else {
-        cap = t->cap;
+static void table_drop_slots(overlay_t *ov, table_t *t) {
+    if (t->slots) {
+        size_t old_bytes = t->cap * sizeof(slot_t);
+        free(t->slots);
+        size_t cur = atomic_load_explicit(&ov->slot_bytes, memory_order_relaxed);
+        atomic_store_explicit(&ov->slot_bytes, cur - old_bytes, memory_order_relaxed);
     }
-    return table_resize(t, cap);
-}
-
-static void table_remove_at(table_t *t, size_t i) {
-    entry_t *e = t->slots[i].e;
-    t->entry_bytes -= entry_alloc_size(e);
-    free(e);
-    t->size--;
-    /* The next slot empty: no probe sequence passes here, so empty it. */
-    if (t->slots[(i + 1) & (t->cap - 1)].e == NULL) {
-        t->slots[i].e = NULL;
-    } else {
-        t->slots[i].e = TOMB;
-        t->tombs++;
-    }
-}
-
-static int table_delete(table_t *t, uint64_t h, const unsigned char *key, size_t len, uint32_t vout) {
-    long i = table_find(t, h, key, len, vout);
-    if (i < 0) return 0;
-    table_remove_at(t, (size_t)i);
-    return 1;
-}
-
-/* Inserts or replaces (the key's old entry is freed). Returns 0 on ENOMEM. */
-static int table_put(table_t *t, uint64_t h, entry_t *e) {
-    long i = table_find(t, h, e->data, e->key_len, e->vout);
-    if (i >= 0) {
-        t->entry_bytes -= entry_alloc_size(t->slots[i].e);
-        free(t->slots[i].e);
-        t->slots[i].e = e;
-        t->entry_bytes += entry_alloc_size(e);
-        return 1;
-    }
-    if (!table_reserve(t)) return 0;
-    size_t mask = t->cap - 1, j = h & mask;
-    while (live(t->slots[j].e)) j = (j + 1) & mask;
-    if (t->slots[j].e == TOMB) t->tombs--;
-    t->slots[j].h = h;
-    t->slots[j].e = e;
-    t->size++;
-    t->entry_bytes += entry_alloc_size(e);
-    return 1;
-}
-
-static void table_clear(table_t *t) {
-    table_free_entries(t);
-    free(t->slots);
     table_init(t);
 }
 
-static size_t table_bytes(const table_t *t) { return t->cap * sizeof(slot_t) + t->entry_bytes; }
+static int table_reserve(overlay_t *ov, table_t *t) {
+    if (t->cap == 0) return table_resize(ov, t, SHARD_MIN_CAP);
+    if (t->cap > SIZE_MAX / 10) return 0;
+    if ((t->size + t->tombs + 1) * 10 <= t->cap * 7) return 1;
+    size_t cap;
+    if ((t->size + 1) * 10 > t->cap * 6) {
+        if (t->cap > SIZE_MAX / 2 / sizeof(slot_t)) return 0;
+        cap = t->cap * 2;
+    } else if (t->cap > SHARD_MIN_CAP && (t->size + 1) * 10 < t->cap * 3) {
+        cap = t->cap / 2;
+    } else {
+        cap = t->cap;
+    }
+    return table_resize(ov, t, cap);
+}
 
-/* --- packed records ------------------------------------------------------------ */
+static uint32_t table_unlink_slot(table_t *t, size_t i) {
+    uint32_t h = t->slots[i].handle;
+    t->size--;
+    if (t->slots[(i + 1) & (t->cap - 1)].handle == HANDLE_EMPTY) {
+        t->slots[i].handle = HANDLE_EMPTY;
+    } else {
+        t->slots[i].handle = HANDLE_TOMB;
+        t->tombs++;
+    }
+    return h;
+}
 
-static uint32_t be32(const unsigned char *p) {
+static void table_insert_new(table_t *t, uint32_t h32, uint32_t handle) {
+    size_t mask = t->cap - 1, j = h32 & mask;
+    while (handle_live(t->slots[j].handle)) j = (j + 1) & mask;
+    if (t->slots[j].handle == HANDLE_TOMB) t->tombs--;
+    t->slots[j].h32 = h32;
+    t->slots[j].handle = handle;
+    t->size++;
+}
+
+static inline void add_entry_bytes(overlay_t *ov, size_t delta) {
+    size_t cur = atomic_load_explicit(&ov->entry_bytes, memory_order_relaxed);
+    atomic_store_explicit(&ov->entry_bytes, cur + delta, memory_order_relaxed);
+}
+
+static inline void sub_entry_bytes(overlay_t *ov, size_t delta) {
+    size_t cur = atomic_load_explicit(&ov->entry_bytes, memory_order_relaxed);
+    atomic_store_explicit(&ov->entry_bytes, cur - delta, memory_order_relaxed);
+}
+
+static inline size_t overlay_total_bytes(const overlay_t *ov) {
+    return atomic_load_explicit(&ov->slot_bytes, memory_order_relaxed) +
+           atomic_load_explicit(&ov->entry_bytes, memory_order_relaxed);
+}
+
+/* --- Packed records --------------------------------------------------------- */
+
+static inline uint32_t be32(const unsigned char *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-static uint64_t be64(const unsigned char *p) { return ((uint64_t)be32(p) << 32) | be32(p + 4); }
+static inline uint64_t be64(const unsigned char *p) {
+    return ((uint64_t)be32(p) << 32) | be32(p + 4);
+}
 
 typedef struct {
     const unsigned char *key;
@@ -274,7 +931,6 @@ typedef struct {
     uint32_t vout;
 } op_t;
 
-/* Next outpoint record at *off; 0 when cut short. */
 static int next_op(const ErlNifBinary *b, size_t *off, op_t *op) {
     if (b->size - *off < 1) return 0;
     size_t len = b->data[*off];
@@ -326,37 +982,151 @@ static int valid_coins(const ErlNifBinary *b) {
     return 1;
 }
 
-static entry_t *new_entry(const op_t *op, uint32_t gen, const coin_rec_t *c) {
-    size_t spk = c ? c->spk_len : 0;
-    entry_t *e = malloc(sizeof(entry_t) + op->len + spk);
-    if (!e) return NULL;
-    e->vout = op->vout;
-    e->key_len = (uint8_t)op->len;
-    e->gen = gen;
-    memcpy(e->data, op->key, op->len);
-    if (c) {
+static int alloc_coin_handle(overlay_t *ov, uint32_t gen, const coin_rec_t *c,
+                             uint32_t *out_handle, size_t *out_bytes) {
+    if (c->op.len == 32 && c->spk_len <= SMALL_SPK_MAX) {
+        uint32_t idx;
+        void *ptr;
+        if (!slab_alloc(&ov->small_pool, &idx, &ptr)) return 0;
+        coin_small_t *e = ptr;
         e->output_id = c->output_id;
         e->value = c->value;
+        e->gen = gen;
+        e->vout = c->op.vout;
         e->height = c->height;
+        e->fifo_prev = HANDLE_NONE;
+        e->fifo_next = HANDLE_NONE;
         e->coinbase = c->coinbase;
-        e->spk_len = c->spk_len;
-        memcpy(e->data + op->len, c->spk, c->spk_len);
-    } else {
-        e->output_id = e->value = 0;
-        e->height = e->spk_len = 0;
-        e->coinbase = 0;
+        e->spk_len = (uint8_t)c->spk_len;
+        memcpy(e->key, c->op.key, 32);
+        if (c->spk_len > 0) memcpy(e->spk, c->spk, c->spk_len);
+        *out_handle = MAKE_HANDLE(CLS_SMALL, idx);
+        *out_bytes = sizeof(coin_small_t);
+        return 1;
     }
-    return e;
+    if (c->op.len == 32 && c->spk_len <= MED_SPK_MAX) {
+        uint32_t idx;
+        void *ptr;
+        if (!slab_alloc(&ov->med_pool, &idx, &ptr)) return 0;
+        coin_med_t *e = ptr;
+        e->output_id = c->output_id;
+        e->value = c->value;
+        e->gen = gen;
+        e->vout = c->op.vout;
+        e->height = c->height;
+        e->fifo_prev = HANDLE_NONE;
+        e->fifo_next = HANDLE_NONE;
+        e->coinbase = c->coinbase;
+        e->spk_len = (uint8_t)c->spk_len;
+        memcpy(e->key, c->op.key, 32);
+        memcpy(e->spk, c->spk, c->spk_len);
+        *out_handle = MAKE_HANDLE(CLS_MED, idx);
+        *out_bytes = sizeof(coin_med_t);
+        return 1;
+    }
+    coin_heap_t *e = malloc(sizeof(coin_heap_t) + c->op.len + c->spk_len);
+    if (!e) return 0;
+    e->output_id = c->output_id;
+    e->value = c->value;
+    e->gen = gen;
+    e->vout = c->op.vout;
+    e->height = c->height;
+    e->fifo_prev = HANDLE_NONE;
+    e->fifo_next = HANDLE_NONE;
+    e->spk_len = c->spk_len;
+    e->coinbase = c->coinbase;
+    e->key_len = (uint8_t)c->op.len;
+    memcpy(e->data, c->op.key, c->op.len);
+    if (c->spk_len > 0) memcpy(e->data + c->op.len, c->spk, c->spk_len);
+    size_t sz = heap_coin_alloc_size(e);
+    uint32_t idx;
+    if (!heap_pool_put(&ov->heap_coins, e, sz, &idx)) {
+        free(e);
+        return 0;
+    }
+    *out_handle = MAKE_HANDLE(CLS_HEAP, idx);
+    *out_bytes = sz;
+    return 1;
 }
 
-/* --- NIFs --------------------------------------------------------------------- */
+static int alloc_spent_handle(overlay_t *ov, const op_t *op,
+                              uint32_t *out_handle, size_t *out_bytes) {
+    if (op->len == 32) {
+        uint32_t idx;
+        spent_32_t *e;
+        if (!spent32_alloc(&ov->spent32_pool, &idx, &e)) return 0;
+        e->vout = op->vout;
+        memcpy(e->key, op->key, 32);
+        *out_handle = MAKE_HANDLE(SPENT_CLS_32, idx);
+        *out_bytes = sizeof(spent_32_t);
+        return 1;
+    }
+    spent_var_t *e = malloc(sizeof(spent_var_t) + op->len);
+    if (!e) return 0;
+    e->vout = op->vout;
+    e->key_len = (uint8_t)op->len;
+    memcpy(e->key, op->key, op->len);
+    size_t sz = spent_var_alloc_size(e);
+    uint32_t idx;
+    if (!heap_pool_put(&ov->spent_var, e, sz, &idx)) {
+        free(e);
+        return 0;
+    }
+    *out_handle = MAKE_HANDLE(SPENT_CLS_VAR, idx);
+    *out_bytes = sz;
+    return 1;
+}
+
+/* --- Whole-table clear helpers (caller holds write_lock) -------------------- */
+
+static void clear_spent_locked(overlay_t *ov) {
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) enif_rwlock_rwlock(ov->shards[s].lock);
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) table_drop_slots(ov, &ov->shards[s].spent);
+    size_t spent_bytes = ov->spent32_pool.live_count * sizeof(spent_32_t) + ov->spent_var.live_bytes;
+    spent32_pool_clear(&ov->spent32_pool);
+    heap_pool_clear(&ov->spent_var);
+    sub_entry_bytes(ov, spent_bytes);
+    atomic_store_explicit(&ov->spent_size, 0, memory_order_relaxed);
+    for (uint32_t s = NUM_SHARDS; s > 0; s--) enif_rwlock_rwunlock(ov->shards[s - 1].lock);
+}
+
+static size_t clear_coins_locked(overlay_t *ov) {
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) enif_rwlock_rwlock(ov->shards[s].lock);
+    size_t prev_coins = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) table_drop_slots(ov, &ov->shards[s].coins);
+    size_t coin_bytes = ov->small_pool.live_count * sizeof(coin_small_t) +
+                        ov->med_pool.live_count * sizeof(coin_med_t) +
+                        ov->heap_coins.live_bytes;
+    slab_pool_clear(&ov->small_pool);
+    slab_pool_clear(&ov->med_pool);
+    heap_pool_clear(&ov->heap_coins);
+    sub_entry_bytes(ov, coin_bytes);
+    atomic_store_explicit(&ov->coins_size, 0, memory_order_relaxed);
+    ov->fifo_head = HANDLE_NONE;
+    ov->fifo_tail = HANDLE_NONE;
+    ov->last_inserted_gen = 0;
+    ov->max_live_gen = 0;
+    ov->out_of_order = 0;
+    for (uint32_t s = NUM_SHARDS; s > 0; s--) enif_rwlock_rwunlock(ov->shards[s - 1].lock);
+    return prev_coins;
+}
+
+/* --- NIFs ------------------------------------------------------------------- */
 
 static void overlay_dtor(ErlNifEnv *env, void *obj) {
     (void)env;
     overlay_t *ov = obj;
-    table_clear(&ov->coins);
-    table_clear(&ov->spent);
-    if (ov->lock) enif_rwlock_destroy(ov->lock);
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) {
+        free(ov->shards[s].coins.slots);
+        free(ov->shards[s].spent.slots);
+        if (ov->shards[s].lock) enif_rwlock_destroy(ov->shards[s].lock);
+    }
+    slab_pool_clear(&ov->small_pool);
+    slab_pool_clear(&ov->med_pool);
+    heap_pool_clear(&ov->heap_coins);
+    spent32_pool_clear(&ov->spent32_pool);
+    heap_pool_clear(&ov->spent_var);
+    if (ov->write_lock) enif_mutex_destroy(ov->write_lock);
 }
 
 static ERL_NIF_TERM enomem(ErlNifEnv *env) {
@@ -372,11 +1142,28 @@ static ERL_NIF_TERM nif_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     overlay_t *ov = enif_alloc_resource(overlay_type, sizeof(overlay_t));
     if (!ov) return enomem(env);
     memset(ov, 0, sizeof(*ov));
+    slab_pool_init(&ov->small_pool, sizeof(coin_small_t));
+    slab_pool_init(&ov->med_pool, sizeof(coin_med_t));
+    heap_pool_init(&ov->heap_coins);
+    spent32_pool_init(&ov->spent32_pool);
+    heap_pool_init(&ov->spent_var);
+    ov->fifo_head = HANDLE_NONE;
+    ov->fifo_tail = HANDLE_NONE;
+    atomic_init(&ov->coins_size, 0);
+    atomic_init(&ov->spent_size, 0);
+    atomic_init(&ov->slot_bytes, 0);
+    atomic_init(&ov->entry_bytes, 0);
+
     uint64_t k[2];
-    ov->lock = enif_rwlock_create("exnode_overlay");
-    table_init(&ov->coins);
-    table_init(&ov->spent);
-    if (!ov->lock || !fill_random(k, sizeof(k))) {
+    ov->write_lock = enif_mutex_create("exnode_overlay_w");
+    int ok = (ov->write_lock != NULL) && fill_random(k, sizeof(k));
+    for (uint32_t s = 0; ok && s < NUM_SHARDS; s++) {
+        table_init(&ov->shards[s].coins);
+        table_init(&ov->shards[s].spent);
+        ov->shards[s].lock = enif_rwlock_create("exnode_overlay_s");
+        if (!ov->shards[s].lock) ok = 0;
+    }
+    if (!ok) {
         enif_release_resource(ov);
         return enomem(env);
     }
@@ -391,9 +1178,7 @@ static ERL_NIF_TERM nif_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
  * outpoints leave `coins` and join `spent`; then each created coin leaves
  * `spent` and goes into `coins` under `gen` (replacing an older entry: a
  * BIP30-allowed duplicate). Both binaries are checked first, so a malformed
- * one changes nothing. Out of memory it raises enomem with the block partly
- * applied; the owner must then discard the tables. Returns {ok, spent_us, created_us}: the two phases'
- * times. */
+ * one changes nothing. Returns {:ok, spent_us, created_us, spent_n}. */
 static ERL_NIF_TERM nif_apply(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
@@ -405,35 +1190,122 @@ static ERL_NIF_TERM nif_apply(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[
         return enif_make_badarg(env);
 
     int ok = 1;
-    enif_rwlock_rwlock(ov->lock);
+    uint64_t spent_n = 0;
+    enif_mutex_lock(ov->write_lock);
+
     ErlNifTime t0 = enif_monotonic_time(ERL_NIF_USEC);
     size_t off = 0;
     op_t op;
     while (ok && off < mask.size) {
         next_op(&mask, &off, &op);
+        spent_n++;
         uint64_t h = hash_op(ov, op.key, op.len, op.vout);
-        table_delete(&ov->coins, h, op.key, op.len, op.vout);
-        if (table_find(&ov->spent, h, op.key, op.len, op.vout) < 0) {
-            entry_t *e = new_entry(&op, 0, NULL);
-            ok = e && table_put(&ov->spent, h, e);
-            if (e && !ok) free(e);
+        uint32_t s = (uint32_t)(h >> SHARD_SHIFT);
+        uint32_t h32 = (uint32_t)h;
+        shard_t *sh = &ov->shards[s];
+        enif_rwlock_rwlock(sh->lock);
+        long ci = table_find_coin(ov, &sh->coins, h32, op.key, op.len, op.vout);
+        if (ci >= 0) {
+            uint32_t old_h = table_unlink_slot(&sh->coins, (size_t)ci);
+            fifo_unlink(ov, old_h);
+            size_t freed = coin_free_handle(ov, old_h);
+            sub_entry_bytes(ov, freed);
+            size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+            atomic_store_explicit(&ov->coins_size, cs - 1, memory_order_relaxed);
         }
+        if (table_find_spent(ov, &sh->spent, h32, op.key, op.len, op.vout) < 0) {
+            if (!table_reserve(ov, &sh->spent)) {
+                ok = 0;
+            } else {
+                uint32_t shandle;
+                size_t sbytes;
+                if (!alloc_spent_handle(ov, &op, &shandle, &sbytes)) {
+                    ok = 0;
+                } else {
+                    table_insert_new(&sh->spent, h32, shandle);
+                    add_entry_bytes(ov, sbytes);
+                    size_t ss = atomic_load_explicit(&ov->spent_size, memory_order_relaxed);
+                    atomic_store_explicit(&ov->spent_size, ss + 1, memory_order_relaxed);
+                }
+            }
+        }
+        enif_rwlock_rwunlock(sh->lock);
     }
+
     ErlNifTime t1 = enif_monotonic_time(ERL_NIF_USEC);
     off = 0;
     coin_rec_t c;
+    if (ok && coins.size > 0) {
+        size_t cur_coins = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+        if (cur_coins == 0) {
+            ov->last_inserted_gen = gen;
+            ov->max_live_gen = gen;
+            ov->out_of_order = 0;
+        } else {
+            if (gen < ov->last_inserted_gen) ov->out_of_order = 1;
+            ov->last_inserted_gen = gen;
+            if (gen > ov->max_live_gen) ov->max_live_gen = gen;
+        }
+    }
     while (ok && off < coins.size) {
         next_coin(&coins, &off, &c);
         uint64_t h = hash_op(ov, c.op.key, c.op.len, c.op.vout);
-        table_delete(&ov->spent, h, c.op.key, c.op.len, c.op.vout);
-        entry_t *e = new_entry(&c.op, gen, &c);
-        ok = e && table_put(&ov->coins, h, e);
-        if (e && !ok) free(e);
+        uint32_t s = (uint32_t)(h >> SHARD_SHIFT);
+        uint32_t h32 = (uint32_t)h;
+        shard_t *sh = &ov->shards[s];
+        enif_rwlock_rwlock(sh->lock);
+        long si = table_find_spent(ov, &sh->spent, h32, c.op.key, c.op.len, c.op.vout);
+        if (si >= 0) {
+            uint32_t old_sh = table_unlink_slot(&sh->spent, (size_t)si);
+            size_t freed = spent_free_handle(ov, old_sh);
+            sub_entry_bytes(ov, freed);
+            size_t ss = atomic_load_explicit(&ov->spent_size, memory_order_relaxed);
+            atomic_store_explicit(&ov->spent_size, ss - 1, memory_order_relaxed);
+        }
+        long ci = table_find_coin(ov, &sh->coins, h32, c.op.key, c.op.len, c.op.vout);
+        uint32_t new_h;
+        size_t new_bytes;
+        if (ci >= 0) {
+            if (!alloc_coin_handle(ov, gen, &c, &new_h, &new_bytes)) {
+                ok = 0;
+            } else {
+                uint32_t old_h = sh->coins.slots[ci].handle;
+                sh->coins.slots[ci].handle = new_h;
+                fifo_unlink(ov, old_h);
+                size_t old_bytes = coin_free_handle(ov, old_h);
+                fifo_append(ov, new_h);
+                sub_entry_bytes(ov, old_bytes);
+                add_entry_bytes(ov, new_bytes);
+            }
+        } else {
+            if (!table_reserve(ov, &sh->coins)) {
+                ok = 0;
+            } else if (!alloc_coin_handle(ov, gen, &c, &new_h, &new_bytes)) {
+                ok = 0;
+            } else {
+                table_insert_new(&sh->coins, h32, new_h);
+                fifo_append(ov, new_h);
+                add_entry_bytes(ov, new_bytes);
+                size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+                atomic_store_explicit(&ov->coins_size, cs + 1, memory_order_relaxed);
+            }
+        }
+        enif_rwlock_rwunlock(sh->lock);
     }
     ErlNifTime t2 = enif_monotonic_time(ERL_NIF_USEC);
-    enif_rwlock_rwunlock(ov->lock);
+
+    if (atomic_load_explicit(&ov->coins_size, memory_order_relaxed) == 0) {
+        ov->out_of_order = 0;
+        ov->last_inserted_gen = 0;
+        ov->max_live_gen = 0;
+    }
+
+    enif_mutex_unlock(ov->write_lock);
     if (!ok) return enomem(env);
-    return enif_make_tuple3(env, atom_ok, enif_make_int64(env, t1 - t0), enif_make_int64(env, t2 - t1));
+    return enif_make_tuple4(env, atom_ok,
+                            enif_make_int64(env, t1 - t0),
+                            enif_make_int64(env, t2 - t1),
+                            enif_make_uint64(env, spent_n));
 }
 
 static int get_op_args(ErlNifEnv *env, const ERL_NIF_TERM argv[], overlay_t **ov, ErlNifBinary *key,
@@ -442,116 +1314,252 @@ static int get_op_args(ErlNifEnv *env, const ERL_NIF_TERM argv[], overlay_t **ov
            enif_get_uint(env, argv[2], vout);
 }
 
-static ERL_NIF_TERM lookup_locked(ErlNifEnv *env, overlay_t *ov, const ErlNifBinary *key,
-                                  unsigned int vout) {
-    uint64_t h = hash_op(ov, key->data, key->size, vout);
-    long i = table_find(&ov->coins, h, key->data, key->size, vout);
+static ERL_NIF_TERM make_coin_tuple(ErlNifEnv *env, const coin_view_t *v) {
+    ERL_NIF_TERM spk;
+    unsigned char *p = enif_make_new_binary(env, v->spk_len, &spk);
+    if (!p) return enomem(env);
+    if (v->spk_len > 0) memcpy(p, v->spk, v->spk_len);
+    ERL_NIF_TERM keys[5] = {k_output_id, k_value, k_script_pubkey, k_height, k_coinbase};
+    ERL_NIF_TERM vals[5] = {
+        enif_make_uint64(env, v->output_id),
+        enif_make_uint64(env, v->value),
+        spk,
+        enif_make_uint(env, v->height),
+        v->coinbase ? atom_true : atom_false
+    };
+    ERL_NIF_TERM map;
+    enif_make_map_from_arrays(env, keys, vals, 5, &map);
+    return enif_make_tuple2(env, atom_ok, map);
+}
+
+static ERL_NIF_TERM lookup_shard_locked(ErlNifEnv *env, const overlay_t *ov, const shard_t *sh,
+                                        uint32_t h32, const unsigned char *key, size_t len,
+                                        uint32_t vout) {
+    long i = table_find_coin(ov, &sh->coins, h32, key, len, vout);
     if (i >= 0) {
-        entry_t *e = ov->coins.slots[i].e;
-        ERL_NIF_TERM spk;
-        unsigned char *p = enif_make_new_binary(env, e->spk_len, &spk);
-        if (!p) return enomem(env);
-        memcpy(p, e->data + e->key_len, e->spk_len);
-        ERL_NIF_TERM keys[5] = {k_output_id, k_value, k_script_pubkey, k_height, k_coinbase};
-        ERL_NIF_TERM vals[5] = {enif_make_uint64(env, e->output_id), enif_make_uint64(env, e->value), spk,
-                                enif_make_uint(env, e->height), e->coinbase ? atom_true : atom_false};
-        ERL_NIF_TERM map;
-        enif_make_map_from_arrays(env, keys, vals, 5, &map);
-        return enif_make_tuple2(env, atom_ok, map);
+        coin_view_t v;
+        coin_view_reader(ov, sh->coins.slots[i].handle, &v);
+        return make_coin_tuple(env, &v);
     }
-    if (table_find(&ov->spent, h, key->data, key->size, vout) >= 0) return atom_spent;
+    if (table_find_spent(ov, &sh->spent, h32, key, len, vout) >= 0) return atom_spent;
     return atom_unknown;
 }
 
-/* lookup(ov, txid, vout): {:ok, coin} | :spent | :unknown. */
 static ERL_NIF_TERM nif_lookup(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
     ErlNifBinary key;
     unsigned int vout;
     if (!get_op_args(env, argv, &ov, &key, &vout)) return enif_make_badarg(env);
-    enif_rwlock_rlock(ov->lock);
-    ERL_NIF_TERM res = lookup_locked(env, ov, &key, vout);
-    enif_rwlock_runlock(ov->lock);
+    uint64_t h = hash_op(ov, key.data, key.size, vout);
+    shard_t *sh = &ov->shards[h >> SHARD_SHIFT];
+    enif_rwlock_rlock(sh->lock);
+    ERL_NIF_TERM res = lookup_shard_locked(env, ov, sh, (uint32_t)h, key.data, key.size, vout);
+    enif_rwlock_runlock(sh->lock);
     return res;
 }
 
-/* try_lookup(ov, txid, vout): {:ok, coin} | :spent | :unknown | :busy.
- * Non-blocking counterpart to nif_lookup for non-owner processes running on
- * normal BEAM schedulers (e.g. lock-free Chain.View reads): returns :busy if
- * the owner holds the write lock on a dirty CPU scheduler so the caller can
- * retry/fall back without stalling a normal scheduler. */
 static ERL_NIF_TERM nif_try_lookup(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
     ErlNifBinary key;
     unsigned int vout;
     if (!get_op_args(env, argv, &ov, &key, &vout)) return enif_make_badarg(env);
-    if (enif_rwlock_tryrlock(ov->lock) != 0) return atom_busy;
-    ERL_NIF_TERM res = lookup_locked(env, ov, &key, vout);
-    enif_rwlock_runlock(ov->lock);
+    uint64_t h = hash_op(ov, key.data, key.size, vout);
+    shard_t *sh = &ov->shards[h >> SHARD_SHIFT];
+    if (enif_rwlock_tryrlock(sh->lock) != 0) return atom_busy;
+    ERL_NIF_TERM res = lookup_shard_locked(env, ov, sh, (uint32_t)h, key.data, key.size, vout);
+    enif_rwlock_runlock(sh->lock);
     return res;
 }
 
-/* member(ov, txid, vout): lookup answers it (a coin or a spend). Called
- * by other processes (prefetch) on normal schedulers, where waiting out a
- * dirty writer (a resize rehashes every entry) would stall the scheduler:
- * with the lock taken it answers false. The answer is advisory anyway (the
- * owner may change the tables right after), and false only means the
- * caller fetches that outpoint itself. */
 static ERL_NIF_TERM nif_member(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
     ErlNifBinary key;
     unsigned int vout;
     if (!get_op_args(env, argv, &ov, &key, &vout)) return enif_make_badarg(env);
-    if (enif_rwlock_tryrlock(ov->lock) != 0) return atom_false;
     uint64_t h = hash_op(ov, key.data, key.size, vout);
-    int found = table_find(&ov->coins, h, key.data, key.size, vout) >= 0 ||
-                table_find(&ov->spent, h, key.data, key.size, vout) >= 0;
-    enif_rwlock_runlock(ov->lock);
+    shard_t *sh = &ov->shards[h >> SHARD_SHIFT];
+    if (enif_rwlock_tryrlock(sh->lock) != 0) return atom_false;
+    uint32_t h32 = (uint32_t)h;
+    int found = table_find_coin(ov, &sh->coins, h32, key.data, key.size, vout) >= 0 ||
+                table_find_spent(ov, &sh->spent, h32, key.data, key.size, vout) >= 0;
+    enif_rwlock_runlock(sh->lock);
     return found ? atom_true : atom_false;
 }
 
-/* gen_of(ov, txid, vout): the coin's generation, or nil (tests). */
 static ERL_NIF_TERM nif_gen_of(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
     ErlNifBinary key;
     unsigned int vout;
     if (!get_op_args(env, argv, &ov, &key, &vout)) return enif_make_badarg(env);
-    enif_rwlock_rlock(ov->lock);
-    long i = table_find(&ov->coins, hash_op(ov, key.data, key.size, vout), key.data, key.size, vout);
-    ERL_NIF_TERM r = i >= 0 ? enif_make_uint(env, ov->coins.slots[i].e->gen) : enif_make_atom(env, "nil");
-    enif_rwlock_runlock(ov->lock);
+    uint64_t h = hash_op(ov, key.data, key.size, vout);
+    shard_t *sh = &ov->shards[h >> SHARD_SHIFT];
+    enif_rwlock_rlock(sh->lock);
+    long i = table_find_coin(ov, &sh->coins, (uint32_t)h, key.data, key.size, vout);
+    ERL_NIF_TERM r;
+    if (i >= 0) {
+        coin_view_t v;
+        coin_view_reader(ov, sh->coins.slots[i].handle, &v);
+        r = enif_make_uint(env, v.gen);
+    } else {
+        r = atom_nil;
+    }
+    enif_rwlock_runlock(sh->lock);
     return r;
 }
 
-/* evict(ov, gen, ops): removes each outpoint's coin if it still belongs to
- * `gen` (it may have been spent, or replaced by a later block). Returns
- * how many were removed. */
-static ERL_NIF_TERM nif_evict(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+/* evict_to_budget(ov, flushed, max_bytes): evicts oldest committed live coins
+ * (`gen <= flushed`) in FIFO order until overlay_total_bytes <= max_bytes.
+ * Returns {evicted_count, cleared_all?}. */
+static ERL_NIF_TERM nif_evict_to_budget(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
-    unsigned int gen;
-    ErlNifBinary ops;
-    if (!get_ov(env, argv[0], &ov) || !enif_get_uint(env, argv[1], &gen) ||
-        !enif_inspect_binary(env, argv[2], &ops) || !valid_ops(&ops))
+    int64_t flushed_i64;
+    uint64_t max_bytes;
+    if (!get_ov(env, argv[0], &ov) ||
+        !enif_get_int64(env, argv[1], &flushed_i64) ||
+        !enif_get_uint64(env, argv[2], &max_bytes))
         return enif_make_badarg(env);
+
+    if (flushed_i64 < 0) {
+        return enif_make_tuple2(env, enif_make_uint64(env, 0), atom_false);
+    }
+    uint32_t flushed = (uint32_t)flushed_i64;
+
+    enif_mutex_lock(ov->write_lock);
+
+    size_t cur_coins = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+    if (cur_coins == 0) {
+        if (overlay_total_bytes(ov) > max_bytes) clear_coins_locked(ov);
+        enif_mutex_unlock(ov->write_lock);
+        return enif_make_tuple2(env, enif_make_uint64(env, 0), atom_false);
+    }
+
+    /* Fast path: budget 0 and every live coin is committed -> bulk clear. */
+    if (max_bytes == 0 && ov->max_live_gen <= flushed) {
+        size_t evicted = clear_coins_locked(ov);
+        enif_mutex_unlock(ov->write_lock);
+        return enif_make_tuple2(env, enif_make_uint64(env, evicted), atom_true);
+    }
+
+    uint64_t evicted = 0;
+    uint32_t cur = ov->fifo_head;
+    while (cur != HANDLE_NONE && overlay_total_bytes(ov) > max_bytes) {
+        coin_view_t v;
+        coin_view_reader(ov, cur, &v);
+        uint32_t *pp, *np;
+        coin_get_fifo(ov, cur, &pp, &np);
+        uint32_t next = *np;
+
+        if (v.gen > flushed) {
+            if (!ov->out_of_order) break;
+            cur = next;
+            continue;
+        }
+
+        uint64_t h = hash_op(ov, v.key, v.key_len, v.vout);
+        shard_t *sh = &ov->shards[h >> SHARD_SHIFT];
+        uint32_t h32 = (uint32_t)h;
+        enif_rwlock_rwlock(sh->lock);
+        long i = table_find_coin(ov, &sh->coins, h32, v.key, v.key_len, v.vout);
+        if (i >= 0 && sh->coins.slots[i].handle == cur) {
+            table_unlink_slot(&sh->coins, (size_t)i);
+            fifo_unlink(ov, cur);
+            size_t freed = coin_free_handle(ov, cur);
+            sub_entry_bytes(ov, freed);
+            size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+            atomic_store_explicit(&ov->coins_size, cs - 1, memory_order_relaxed);
+            if (sh->coins.size == 0) {
+                table_drop_slots(ov, &sh->coins);
+            } else if (sh->coins.cap > SHARD_MIN_CAP && sh->coins.size * 4 < sh->coins.cap) {
+                (void)table_resize(ov, &sh->coins, sh->coins.cap / 2);
+            }
+            evicted++;
+        }
+        enif_rwlock_rwunlock(sh->lock);
+        cur = next;
+    }
+
+    /* Reclaim oversized or tombstone-heavy shard slot tables left behind by
+     * heavy spending or eviction so RAM tracks live coins tightly. */
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) {
+        shard_t *sh = &ov->shards[s];
+        if (sh->coins.cap == 0) continue;
+        if (sh->coins.size == 0) {
+            enif_rwlock_rwlock(sh->lock);
+            if (sh->coins.size == 0) table_drop_slots(ov, &sh->coins);
+            enif_rwlock_rwunlock(sh->lock);
+        } else if (sh->coins.cap > SHARD_MIN_CAP && sh->coins.size * 4 < sh->coins.cap) {
+            size_t target = SHARD_MIN_CAP;
+            while (target < sh->coins.size * 2 && target < sh->coins.cap) target *= 2;
+            if (target < sh->coins.cap) {
+                enif_rwlock_rwlock(sh->lock);
+                (void)table_resize(ov, &sh->coins, target);
+                enif_rwlock_rwunlock(sh->lock);
+            }
+        } else if (sh->coins.tombs > sh->coins.size &&
+                   (sh->coins.size + sh->coins.tombs) * 10 > sh->coins.cap * 6) {
+            enif_rwlock_rwlock(sh->lock);
+            (void)table_resize(ov, &sh->coins, sh->coins.cap);
+            enif_rwlock_rwunlock(sh->lock);
+        }
+    }
+
+    if (atomic_load_explicit(&ov->coins_size, memory_order_relaxed) == 0) {
+        ov->out_of_order = 0;
+        ov->last_inserted_gen = 0;
+        ov->max_live_gen = 0;
+    }
+
+    enif_mutex_unlock(ov->write_lock);
+    return enif_make_tuple2(env, enif_make_uint64(env, evicted), atom_false);
+}
+
+/* drop(ov, ops): drops matching coin entries regardless of gen (used by tests). */
+static ERL_NIF_TERM nif_drop(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    overlay_t *ov;
+    ErlNifBinary ops;
+    if (!get_ov(env, argv[0], &ov) ||
+        !enif_inspect_binary(env, argv[1], &ops) || !valid_ops(&ops))
+        return enif_make_badarg(env);
+
     size_t off = 0, n = 0;
     op_t op;
-    enif_rwlock_rwlock(ov->lock);
+    enif_mutex_lock(ov->write_lock);
     while (off < ops.size) {
         next_op(&ops, &off, &op);
         uint64_t h = hash_op(ov, op.key, op.len, op.vout);
-        long i = table_find(&ov->coins, h, op.key, op.len, op.vout);
-        if (i >= 0 && ov->coins.slots[i].e->gen == gen) {
-            table_remove_at(&ov->coins, (size_t)i);
+        shard_t *sh = &ov->shards[h >> SHARD_SHIFT];
+        uint32_t h32 = (uint32_t)h;
+        enif_rwlock_rwlock(sh->lock);
+        long i = table_find_coin(ov, &sh->coins, h32, op.key, op.len, op.vout);
+        if (i >= 0) {
+            uint32_t old_h = table_unlink_slot(&sh->coins, (size_t)i);
+            fifo_unlink(ov, old_h);
+            size_t freed = coin_free_handle(ov, old_h);
+            sub_entry_bytes(ov, freed);
+            size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+            atomic_store_explicit(&ov->coins_size, cs - 1, memory_order_relaxed);
+            if (sh->coins.size == 0) {
+                table_drop_slots(ov, &sh->coins);
+            } else if (sh->coins.cap > SHARD_MIN_CAP && sh->coins.size * 4 < sh->coins.cap) {
+                (void)table_resize(ov, &sh->coins, sh->coins.cap / 2);
+            }
             n++;
         }
+        enif_rwlock_rwunlock(sh->lock);
     }
-    if (ov->coins.size == 0 && ov->coins.cap > MIN_CAP) table_clear(&ov->coins);
-    enif_rwlock_rwunlock(ov->lock);
+
+    if (atomic_load_explicit(&ov->coins_size, memory_order_relaxed) == 0) {
+        ov->out_of_order = 0;
+        ov->last_inserted_gen = 0;
+        ov->max_live_gen = 0;
+    }
+    enif_mutex_unlock(ov->write_lock);
     return enif_make_uint64(env, n);
 }
 
@@ -562,25 +1570,25 @@ static ERL_NIF_TERM nif_clear(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[
     if (!get_ov(env, argv[0], &ov)) return enif_make_badarg(env);
     int all = enif_is_identical(argv[1], enif_make_atom(env, "all"));
     if (!all && !enif_is_identical(argv[1], atom_spent)) return enif_make_badarg(env);
-    enif_rwlock_rwlock(ov->lock);
-    table_clear(&ov->spent);
-    if (all) table_clear(&ov->coins);
-    enif_rwlock_rwunlock(ov->lock);
+    enif_mutex_lock(ov->write_lock);
+    clear_spent_locked(ov);
+    if (all) clear_coins_locked(ov);
+    enif_mutex_unlock(ov->write_lock);
     return atom_ok;
 }
 
-/* info(ov): {coins, spent, bytes}; bytes counts both tables' slots and
- * their entries' allocations. */
+/* info(ov): {coins, spent, bytes}; lock-free relaxed atomic read. */
 static ERL_NIF_TERM nif_info(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
     if (!get_ov(env, argv[0], &ov)) return enif_make_badarg(env);
-    enif_rwlock_rlock(ov->lock);
-    ERL_NIF_TERM r = enif_make_tuple3(env, enif_make_uint64(env, ov->coins.size),
-                                      enif_make_uint64(env, ov->spent.size),
-                                      enif_make_uint64(env, table_bytes(&ov->coins) + table_bytes(&ov->spent)));
-    enif_rwlock_runlock(ov->lock);
-    return r;
+    size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+    size_t ss = atomic_load_explicit(&ov->spent_size, memory_order_relaxed);
+    size_t bytes = overlay_total_bytes(ov);
+    return enif_make_tuple3(env,
+                            enif_make_uint64(env, cs),
+                            enif_make_uint64(env, ss),
+                            enif_make_uint64(env, bytes));
 }
 
 static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
@@ -593,6 +1601,7 @@ static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
     atom_busy = enif_make_atom(env, "busy");
     atom_true = enif_make_atom(env, "true");
     atom_false = enif_make_atom(env, "false");
+    atom_nil = enif_make_atom(env, "nil");
     k_output_id = enif_make_atom(env, "output_id");
     k_value = enif_make_atom(env, "value");
     k_script_pubkey = enif_make_atom(env, "script_pubkey");
@@ -608,7 +1617,8 @@ static ErlNifFunc funcs[] = {
     {"try_lookup_nif", 3, nif_try_lookup, 0},
     {"member_nif", 3, nif_member, 0},
     {"gen_of_nif", 3, nif_gen_of, 0},
-    {"evict_nif", 3, nif_evict, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"evict_to_budget_nif", 3, nif_evict_to_budget, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"drop_nif", 2, nif_drop, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"clear_nif", 2, nif_clear, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"info_nif", 1, nif_info, 0},
 };
