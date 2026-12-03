@@ -5,11 +5,12 @@ defmodule Exnode.Chain.IbdPhaseATest do
   use ExUnit.Case, async: true
 
   alias Exnode.ChainParams
-  alias Exnode.Chain.{Headers, Prefetch, State, View}
+  alias Exnode.Chain.{HeaderIndex, Headers, Prefetch, State, View}
   alias Exnode.Codec.{Block, Tx}
   alias Exnode.Mempool
   alias Exnode.Store.KV
   alias Exnode.Test.BlockBuilder, as: BB
+  alias Exnode.Validation.Block, as: BlockRules
 
   @moduletag :tmp_dir
   @p ChainParams.get(:regtest)
@@ -135,6 +136,53 @@ defmodule Exnode.Chain.IbdPhaseATest do
     assert {:ok, :connected} = State.submit_block(cs_name, b2)
     assert :ok = Mempool.sync_to(mp, b2.header.hash)
     assert_receive {:mempool_block, :connected, [_ | _], _tip}, 500
+  end
+
+  test "submit_raw_block validates, stores, and connects deferred IBD blocks without %Block{} txs",
+       %{tmp_dir: dir} do
+    bs = for raw <- BB.read_chain(@chain) |> Enum.take(15), do: elem(Block.decode_exact(raw), 1)
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    {:ok, _} = Headers.process_headers(hs, Enum.map(bs, & &1.header))
+
+    {:ok, cs} =
+      State.start_link(
+        params: @p,
+        headers: hs,
+        kv: kv,
+        hot: Path.join(dir, "hot"),
+        batch_blocks: 100,
+        prefetch_depth: 4
+      )
+
+    idx = Headers.index(hs)
+
+    for b <- bs do
+      prev = HeaderIndex.lookup(idx, b.header.prev_hash)
+      checked = State.check_block(b, @p, check_merkle: false)
+      ctx = {prev.hash, BlockRules.contextual_check_block(b, prev, @p, idx, check_witness: false)}
+
+      assert {:ok, :stored} =
+               State.submit_raw_block(cs, b.header, b.raw,
+                 checked: checked,
+                 contextual: ctx,
+                 requested: true
+               )
+    end
+
+    wait_until(fn -> State.tip(cs).height == 15 end)
+
+    b1 = hd(bs)
+
+    assert {:ok, :duplicate} =
+             State.submit_raw_block(cs, b1.header, b1.raw, checked: :ok, requested: true)
+  end
+
+  test "BlockRules.total_size uses raw binary size in O(1)", _ctx do
+    [raw | _] = BB.read_chain(@chain)
+    {:ok, b} = Block.decode_exact(raw)
+    assert BlockRules.total_size(b) == byte_size(raw)
+    assert BlockRules.total_size(%{b | raw: nil}) == byte_size(raw)
   end
 
   defp wait_until(pred, timeout_ms \\ 5_000) do

@@ -110,6 +110,8 @@ defmodule Exnode.Validation.Block do
   def base_size(%Block{txs: txs}),
     do: 80 + CompactSize.size(length(txs)) + Enum.reduce(txs, 0, &(&2 + Tx.base_size(&1)))
 
+  def total_size(%Block{raw: raw}) when is_binary(raw), do: byte_size(raw)
+
   def total_size(%Block{txs: txs}),
     do: 80 + CompactSize.size(length(txs)) + Enum.reduce(txs, 0, &(&2 + Tx.total_size(&1)))
 
@@ -121,7 +123,7 @@ defmodule Exnode.Validation.Block do
   `prev` is the parent's index entry (nil only for genesis).
   """
   # Core: ContextualCheckBlock (validation.cpp)
-  def contextual_check_block(%Block{} = b, prev, %ChainParams{} = p, %Index{} = idx) do
+  def contextual_check_block(%Block{} = b, prev, %ChainParams{} = p, %Index{} = idx, opts \\ []) do
     height = if prev, do: prev.height + 1, else: 0
 
     # DeploymentActiveAfter(pindexPrev, X) == height >= DeploymentHeight(X)
@@ -138,7 +140,11 @@ defmodule Exnode.Validation.Block do
         {:error, {:consensus, "bad-cb-height"}}
 
       true ->
-        with :ok <- check_witness_malleation(b, height >= p.segwit_height) do
+        with :ok <-
+               if(Keyword.get(opts, :check_witness, true),
+                 do: check_witness_malleation(b, height >= p.segwit_height),
+                 else: :ok
+               ) do
           if weight(b) > Consensus.max_block_weight(),
             do: {:error, {:consensus, "bad-blk-weight"}},
             else: :ok

@@ -155,12 +155,37 @@ defmodule Exnode.Chain.State do
   def submit_block(server, %Block{} = b, opts \\ []) do
     o = %{
       checked: Keyword.get(opts, :checked),
+      contextual: Keyword.get(opts, :contextual),
       defer: Keyword.get(opts, :defer, false),
       requested: Keyword.get(opts, :requested, false),
       source: Keyword.get(opts, :source)
     }
 
     GenServer.call(server, {:submit, b, o}, Keyword.get(opts, :timeout, :infinity))
+  end
+
+  @doc """
+  Deferred IBD submission of an already-checked raw block: sends only
+  `header` and `raw` (not the multi-MB decoded `%Block{}` struct tree) so
+  `Chain.State` avoids copying and GC-scanning decoded blocks on receipt.
+  `opts` must include `:checked` and (when `:checked == :ok`) `:contextual`
+  as `{prev_hash, :ok | {:error, reason}}`.
+  """
+  def submit_raw_block(server, %Exnode.Codec.Header{} = header, raw, opts \\ [])
+      when is_binary(raw) do
+    o = %{
+      checked: Keyword.fetch!(opts, :checked),
+      contextual: Keyword.get(opts, :contextual),
+      defer: true,
+      requested: Keyword.get(opts, :requested, false),
+      source: Keyword.get(opts, :source)
+    }
+
+    GenServer.call(
+      server,
+      {:submit, %Block{header: header, txs: nil, raw: raw}, o},
+      Keyword.get(opts, :timeout, :infinity)
+    )
   end
 
   @doc """
@@ -174,8 +199,13 @@ defmodule Exnode.Chain.State do
   Core `CheckBlock` for `b`, run by the caller (a peer process, in parallel
   with other peers) instead of the chain state.
   """
-  def check_block(%Block{} = b, p),
-    do: BlockRules.check_block(b, p, signet_check: &Exnode.Validation.Signet.check(&1, p))
+  def check_block(%Block{} = b, p, opts \\ []),
+    do:
+      BlockRules.check_block(
+        b,
+        p,
+        Keyword.put(opts, :signet_check, &Exnode.Validation.Signet.check(&1, p))
+      )
 
   @doc """
   Prefetch counters since start (tests, diagnostics): blocks whose answers
@@ -1116,7 +1146,7 @@ defmodule Exnode.Chain.State do
 
     case submission_entry(st, b.header, opts.requested) do
       {:ok, entry, idx} ->
-        case run_submit_checks(b, entry, idx, checked, st.p) do
+        case run_submit_checks(b, entry, idx, checked, Map.get(opts, :contextual), st.p) do
           :ok ->
             st = hold(st, hash, b)
             st = %{st | checked: MapSet.put(st.checked, hash)}
@@ -1184,17 +1214,31 @@ defmodule Exnode.Chain.State do
         idx = Headers.index(st.headers)
         tip = HeaderIndex.lookup(idx, Archive.tip(st.a).hash)
 
-        with {:ok, _} <-
-               Headers.process_headers(st.headers, [header],
-                 min_pow_checked: min_pow_checked?(idx, header, tip, st.p)
-               ),
-             idx = Headers.index(st.headers),
-             entry = HeaderIndex.lookup(idx, hash),
-             :store <- accept_unrequested(entry, tip, requested, st.p) do
-          {:ok, entry, idx}
-        else
-          :skip -> {:ok, :skipped}
-          {:error, reason, _last} -> {:error, reason}
+        # Fast path: during IBD, headers are already in the lock-free ETS
+        # HeaderIndex, avoiding a synchronous GenServer.call to Headers.
+        case HeaderIndex.lookup(idx, hash) do
+          %HeaderIndex.Entry{status: :failed} when hash != st.p.genesis_hash ->
+            {:error, {:cached_invalid, "duplicate-invalid"}}
+
+          %HeaderIndex.Entry{} = entry ->
+            case accept_unrequested(entry, tip, requested, st.p) do
+              :store -> {:ok, entry, idx}
+              :skip -> {:ok, :skipped}
+            end
+
+          nil ->
+            with {:ok, _} <-
+                   Headers.process_headers(st.headers, [header],
+                     min_pow_checked: min_pow_checked?(idx, header, tip, st.p)
+                   ),
+                 idx = Headers.index(st.headers),
+                 entry = HeaderIndex.lookup(idx, hash),
+                 :store <- accept_unrequested(entry, tip, requested, st.p) do
+              {:ok, entry, idx}
+            else
+              :skip -> {:ok, :skipped}
+              {:error, reason, _last} -> {:error, reason}
+            end
         end
     end
   end
@@ -1225,10 +1269,22 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp run_submit_checks(b, entry, idx, checked, p) do
+  defp run_submit_checks(b, entry, idx, checked, contextual, p) do
     case checked || check_block(b, p) do
       :ok ->
-        case BlockRules.contextual_check_block(b, HeaderIndex.prev(idx, entry), p, idx) do
+        prev = HeaderIndex.prev(idx, entry)
+
+        ctx_res =
+          case {contextual, prev} do
+            {{prev_hash, res}, %{hash: prev_hash}} ->
+              res
+
+            _ ->
+              decoded = if b.txs == nil, do: elem(Block.decode_exact(b.raw), 1), else: b
+              BlockRules.contextual_check_block(decoded, prev, p, idx)
+          end
+
+        case ctx_res do
           :ok -> :ok
           {:error, reason} -> {:error, :contextual, reason}
         end
@@ -1937,12 +1993,7 @@ defmodule Exnode.Chain.State do
                  :ok <-
                    tag_stage(
                      :contextual,
-                     BlockRules.contextual_check_block(
-                       block,
-                       HeaderIndex.prev(idx, entry),
-                       st.p,
-                       idx
-                     )
+                     unchecked_contextual_check_block(st, entry, block, idx)
                    ),
                  :ok <- tag_stage(:connect, override(st, block, entry)),
                  _ <-
@@ -2025,6 +2076,14 @@ defmodule Exnode.Chain.State do
         {:error, {:crash, r}} -> raise Scripts.LocalError, reason: r
         other -> other
       end
+    end
+  end
+
+  defp unchecked_contextual_check_block(st, entry, block, idx) do
+    if MapSet.member?(st.checked, entry.hash) do
+      :ok
+    else
+      BlockRules.contextual_check_block(block, HeaderIndex.prev(idx, entry), st.p, idx)
     end
   end
 

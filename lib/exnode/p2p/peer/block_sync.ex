@@ -17,6 +17,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
   alias Exnode.P2P.{BlockDownload, CompactBlock, DecodeBudget, HighBandwidth, Message, Peer}
   alias Exnode.P2P.Peer.{Data, HeadersHandler}
   alias Exnode.P2P.Peer.Data.Proto
+  alias Exnode.Validation.Block, as: BlockRules
 
   @max_partials 16
   @max_cmpct_seen 16
@@ -75,9 +76,10 @@ defmodule Exnode.P2P.Peer.BlockSync do
 
         {:ok, %Block{} = b} ->
           idx = Headers.index(headers_name)
+          prev = HeaderIndex.lookup(idx, b.header.prev_hash)
 
           mutated? =
-            case HeaderIndex.lookup(idx, b.header.prev_hash) do
+            case prev do
               nil -> false
               prev -> CompactBlock.mutated?(b, prev.height + 1 >= params.segwit_height)
             end
@@ -89,7 +91,8 @@ defmodule Exnode.P2P.Peer.BlockSync do
               bd != nil and
                 BlockDownload.received(bd, peer, b.header.hash, byte_size(b.raw))
 
-            outcome = submit_decoded_block(cs, b, params, ibd, in_flight, peer)
+            outcome =
+              submit_decoded_block(cs, b, params, ibd, in_flight, peer, idx, prev)
 
             if bd != nil,
               do:
@@ -170,17 +173,37 @@ defmodule Exnode.P2P.Peer.BlockSync do
     finalize_block_outcome(data, b.header.hash, outcome, rebuilt)
   end
 
-  defp submit_decoded_block(nil, _b, _params, _ibd, _requested, _peer), do: nil
+  defp submit_decoded_block(cs, b, params, ibd, requested, peer, idx \\ nil, prev \\ nil)
+  defp submit_decoded_block(nil, _b, _params, _ibd, _requested, _peer, _idx, _prev), do: nil
 
-  defp submit_decoded_block(cs, %Block{} = b, params, ibd, requested, peer) do
+  defp submit_decoded_block(cs, %Block{} = b, params, ibd, requested, peer, idx, prev) do
     case ChainState.precheck_block(cs, b.header, requested) do
       :check ->
-        ChainState.submit_block(cs, b,
-          checked: ChainState.check_block(b, params),
-          defer: ibd,
-          requested: requested,
-          source: peer
-        )
+        # When `prev != nil`, `CompactBlock.mutated?/2` already verified both
+        # the tx merkle root and witness malleation in this worker.
+        checked = ChainState.check_block(b, params, check_merkle: prev == nil)
+
+        if ibd and prev != nil and idx != nil and is_binary(b.raw) do
+          contextual =
+            if checked == :ok do
+              {prev.hash,
+               BlockRules.contextual_check_block(b, prev, params, idx, check_witness: false)}
+            end
+
+          ChainState.submit_raw_block(cs, b.header, b.raw,
+            checked: checked,
+            contextual: contextual,
+            requested: requested,
+            source: peer
+          )
+        else
+          ChainState.submit_block(cs, b,
+            checked: checked,
+            defer: ibd,
+            requested: requested,
+            source: peer
+          )
+        end
 
       reply ->
         reply
