@@ -38,7 +38,7 @@ NIF_LDFLAGS := $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS) -L$(KERNEL_LIB) -lbitcoin
 SECP_INC := $(CORE_DIR)/src/secp256k1/include
 SECP_LIB := $(CORE_DIR)/build-kernel/src/secp256k1/lib/libsecp256k1.a
 
-all: $(PRIV)/kernel_nif.so $(PRIV)/shadow_validator $(PRIV)/secp_nif.so $(PRIV)/sort_nif.so $(PRIV)/overlay_nif.so $(KERNEL_BUNDLED)
+all: $(PRIV)/kernel_nif.so $(PRIV)/shadow_validator $(PRIV)/secp_nif.so $(PRIV)/sort_nif.so $(PRIV)/overlay_nif.so $(PRIV)/bitset_nif.so $(KERNEL_BUNDLED)
 
 # A regular file (cp -L): no symlinks in the release.
 ifeq ($(BUNDLE_KERNEL),1)
@@ -62,6 +62,11 @@ $(PRIV)/sort_nif.so: native/sort_nif/sort_nif.c
 $(PRIV)/overlay_nif.so: native/overlay_nif/overlay_nif.c
 	@mkdir -p $(PRIV)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -D_DEFAULT_SOURCE -I$(ERTS_INCLUDE_DIR) $< -o $@ $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS)
+
+# Lock-free committed spent-output bitset (Exnode.Archive.SpentBitset): no libraries.
+$(PRIV)/bitset_nif.so: native/bitset_nif/bitset_nif.c
+	@mkdir -p $(PRIV)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -I$(ERTS_INCLUDE_DIR) $< -o $@ $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS)
 
 $(PRIV)/kernel_nif.so: native/kernel_nif/kernel_nif.c $(KERNEL_INC)/bitcoinkernel.h
 	@mkdir -p $(PRIV)
