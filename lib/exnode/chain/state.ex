@@ -91,6 +91,7 @@ defmodule Exnode.Chain.State do
     :availability,
     :last_failure,
     :mempool,
+    :mempool_activity,
     :reorg_work,
     :plan,
     :pf_wait_since,
@@ -412,6 +413,7 @@ defmodule Exnode.Chain.State do
       listeners: Keyword.get(opts, :listeners, []),
       availability: :ets.new(:block_availability, [:set, :private]),
       mempool: Keyword.get(opts, :mempool),
+      mempool_activity: Keyword.get(opts, :mempool_activity),
       gc_probe: gc_probe,
       halted: Quarantine.load_halt(kv, view),
       poisoned: Quarantine.load_poisoned(kv, view)
@@ -1053,6 +1055,17 @@ defmodule Exnode.Chain.State do
 
   defp mempool_event(%__MODULE__{mempool: nil} = st, _ev), do: st
   defp mempool_event(st, ev), do: %{st | mempool_events: [ev | st.mempool_events]}
+
+  defp ibd_mempool_idle?(%__MODULE__{mempool: nil}, _height), do: false
+  defp ibd_mempool_idle?(%__MODULE__{mempool_activity: nil}, _height), do: false
+
+  defp ibd_mempool_idle?(%__MODULE__{mempool_activity: ref} = st, height) do
+    :atomics.get(ref, 1) == 0 and
+      case HeaderIndex.best(Headers.index(st.headers)) do
+        nil -> false
+        best -> best.height - height >= st.near_tip_blocks
+      end
+  end
 
   defp flush_round(%__MODULE__{round_connected: [], round_rejected: []} = st), do: st
 
@@ -2530,18 +2543,22 @@ defmodule Exnode.Chain.State do
     notify(st, {:block_connected, entry.hash, entry.height})
 
     st =
-      mempool_event(
-        st,
-        {:connected,
-         for(
-           tx <- block.txs,
-           do: %{
-             txid: tx.txid,
-             wtxid: tx.wtxid,
-             prevouts: for(i <- tx.inputs, do: {i.prev_hash, i.prev_index})
-           }
-         )}
-      )
+      if ibd_mempool_idle?(st, entry.height) do
+        mempool_event(st, {:connected_tip_only})
+      else
+        mempool_event(
+          st,
+          {:connected,
+           for(
+             tx <- block.txs,
+             do: %{
+               txid: tx.txid,
+               wtxid: tx.wtxid,
+               prevouts: for(i <- tx.inputs, do: {i.prev_hash, i.prev_index})
+             }
+           )}
+        )
+      end
 
     st = %{
       st

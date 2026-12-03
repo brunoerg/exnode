@@ -6,7 +6,8 @@ defmodule Exnode.Chain.IbdPhaseATest do
 
   alias Exnode.ChainParams
   alias Exnode.Chain.{Headers, Prefetch, State, View}
-  alias Exnode.Codec.Block
+  alias Exnode.Codec.{Block, Tx}
+  alias Exnode.Mempool
   alias Exnode.Store.KV
   alias Exnode.Test.BlockBuilder, as: BB
 
@@ -84,6 +85,56 @@ defmodule Exnode.Chain.IbdPhaseATest do
     pf = %Prefetch{}
     refute Prefetch.has_epoch?(pf, 0)
     refute Prefetch.has_epoch?(nil, 0)
+  end
+
+  test "IBD skips per-tx mempool events while mempool is idle and resumes on activity or near tip",
+       %{tmp_dir: dir} do
+    bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    {:ok, _} = Headers.process_headers(hs, Enum.map(bs, & &1.header))
+
+    activity = :atomics.new(1, signed: false)
+    cs_name = :"cs_mp_idle_#{System.unique_integer([:positive])}"
+    mp_name = :"mp_idle_#{System.unique_integer([:positive])}"
+
+    {:ok, _cs} =
+      State.start_link(
+        name: cs_name,
+        params: @p,
+        headers: hs,
+        kv: kv,
+        hot: Path.join(dir, "hot"),
+        mempool: mp_name,
+        mempool_activity: activity,
+        near_tip_blocks: 128,
+        batch_blocks: 500,
+        commit_at_tip: false
+      )
+
+    {:ok, mp} =
+      Mempool.start_link(
+        name: mp_name,
+        chain_state: cs_name,
+        headers: hs,
+        params: @p,
+        mempool_activity: activity,
+        listeners: [self()]
+      )
+
+    b1 = hd(bs)
+    assert {:ok, :connected} = State.submit_block(cs_name, b1)
+    assert :ok = Mempool.sync_to(mp, b1.header.hash)
+    refute_receive {:mempool_block, :connected, _, _}, 50
+
+    bad_tx = BB.finalize(%Tx{version: 2, inputs: [], outputs: [], locktime: 0})
+    {:error, _} = Mempool.accept(mp, bad_tx)
+    assert :atomics.get(activity, 1) == 1
+
+    b2 = Enum.at(bs, 1)
+    assert {:ok, :connected} = State.submit_block(cs_name, b2)
+    assert :ok = Mempool.sync_to(mp, b2.header.hash)
+    assert_receive {:mempool_block, :connected, [_ | _], _tip}, 500
   end
 
   defp wait_until(pred, timeout_ms \\ 5_000) do
