@@ -22,9 +22,9 @@ defmodule Mix.Tasks.Exnode.Node do
   blocks only), `--dbcache <MiB>` (coin cache budget, default 450 as Core's
   `DEFAULT_KERNEL_CACHE`), `--kv-cache-mib <MiB>` (RocksDB block cache budget,
   default 256), `--batch-blocks <n>` / `--batch-mib <MiB>` (commit
-  batch limits, default 128 blocks / 64 MiB; larger values cut sync overhead
+  batch limits, default 1024 blocks / 64 MiB; larger values cut sync overhead
   during IBD at the cost of memory and crash replay), `--snapshot-every <n>`
-  (take a canonical snapshot every `n` commits during IBD, default 1; near tip
+  (take a canonical snapshot every `n` commits during IBD, default 16; near tip
   and on clean shutdown a snapshot is always taken), `--chain-state-heap-mib
   <MiB>` (the chain state's minimum heap, default 384; during IBD its live
   data is hundreds of MiB, and a larger floor means fewer collections).

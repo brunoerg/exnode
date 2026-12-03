@@ -14,6 +14,11 @@ defmodule Exnode.Chain.IbdPhaseATest do
   @p ChainParams.get(:regtest)
   @chain Path.expand("../../fixtures/regtest/chain150.bin", __DIR__)
 
+  test "default batch and snapshot limits allow byte-driven IBD commits", _ctx do
+    assert {1024, 67_108_864} == State.default_batch_limits()
+    assert 16 == State.default_snapshot_every_commits()
+  end
+
   test "View.publish_meta preserves incremental batch_txs across drive turns", %{tmp_dir: dir} do
     {:ok, kv} = KV.open(Path.join(dir, "kv"))
     {:ok, hs} = Headers.start_link(params: @p, kv: kv)

@@ -55,8 +55,9 @@ defmodule Exnode.Chain.State do
   alias Exnode.Validation.Block, as: BlockRules
   alias Exnode.Validation.{Connect, ScriptExec, Scripts}
 
-  @batch_blocks 128
+  @batch_blocks 1024
   @batch_bytes 64 * 1024 * 1024
+  @snapshot_every_commits 16
   @batch_ms 5_000
   @batch_ms_behind 300_000
   @near_tip_blocks 128
@@ -110,7 +111,7 @@ defmodule Exnode.Chain.State do
     batch_ms_behind: @batch_ms_behind,
     near_tip_blocks: @near_tip_blocks,
     snapshots: true,
-    snapshot_every_commits: 1,
+    snapshot_every_commits: @snapshot_every_commits,
     commits_since_snapshot: 0,
     prefetch_depth: @prefetch_depth,
     pf_stats: %{used: 0, revalidated: 0, reval_dropped: 0, stale: 0, none: 0},
@@ -193,6 +194,9 @@ defmodule Exnode.Chain.State do
 
   @doc "Default commit batch limits: `{blocks, bytes}`."
   def default_batch_limits, do: {@batch_blocks, @batch_bytes}
+
+  @doc "Default IBD canonical snapshot cadence in commits (always 1 near tip and on clean shutdown)."
+  def default_snapshot_every_commits, do: @snapshot_every_commits
 
   @doc "The node's chain-state minimum heap (words, 384 MiB)."
   def default_min_heap_size, do: div(384 * 1024 * 1024, :erlang.system_info(:wordsize))
@@ -395,7 +399,8 @@ defmodule Exnode.Chain.State do
       batch_ms_behind: Keyword.get(opts, :batch_ms_behind, @batch_ms_behind),
       near_tip_blocks: Keyword.get(opts, :near_tip_blocks, @near_tip_blocks),
       snapshots: snapshots?,
-      snapshot_every_commits: max(1, Keyword.get(opts, :snapshot_every_commits, 1)),
+      snapshot_every_commits:
+        max(1, Keyword.get(opts, :snapshot_every_commits, @snapshot_every_commits)),
       prefetch_depth: Keyword.get(opts, :prefetch_depth, @prefetch_depth),
       catch_up_chunk: Keyword.get(opts, :catch_up_chunk, 128),
       commit_at_tip: Keyword.get(opts, :commit_at_tip, true),
@@ -533,7 +538,7 @@ defmodule Exnode.Chain.State do
     %{
       st
       | canonical_headers_count: new_headers_count,
-        round_connected: st.uncommitted ++ st.round_connected,
+        round_connected: if(st.monitor, do: st.uncommitted ++ st.round_connected, else: []),
         uncommitted: []
     }
   end
@@ -2525,7 +2530,7 @@ defmodule Exnode.Chain.State do
         sources: Map.delete(st.sources, entry.hash),
         disconnected: MapSet.delete(st.disconnected, entry.hash),
         checked: MapSet.delete(st.checked, entry.hash),
-        uncommitted: [{entry.hash, block.raw} | st.uncommitted]
+        uncommitted: [{entry.hash, if(st.monitor, do: block.raw, else: nil)} | st.uncommitted]
     }
 
     {n, bytes} = Archive.batch_size(a)

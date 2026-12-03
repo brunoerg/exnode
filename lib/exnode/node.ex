@@ -545,7 +545,12 @@ defmodule Exnode.Node do
             batch_bytes:
               Keyword.get(opts, :batch_bytes, elem(ChainState.default_batch_limits(), 1)),
             snapshots: snapshots?,
-            snapshot_every_commits: Keyword.get(opts, :snapshot_every_commits, 1),
+            snapshot_every_commits:
+              Keyword.get(
+                opts,
+                :snapshot_every_commits,
+                ChainState.default_snapshot_every_commits()
+              ),
             prefetch_depth:
               Keyword.get(opts, :prefetch_depth, Exnode.Chain.State.default_prefetch_depth()),
             mempool: n.mempool,
