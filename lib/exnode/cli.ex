@@ -8,7 +8,7 @@ defmodule Exnode.CLI do
 
   alias Exnode.Chain.Headers
   alias Exnode.Crypto.Hash
-  alias Exnode.P2P.{Connman, Peer}
+  alias Exnode.P2P.{ASMap, Connman, Peer}
   alias Exnode.Store.KV
 
   @switches [
@@ -42,7 +42,8 @@ defmodule Exnode.CLI do
     peerblockfilters: :boolean,
     indexscripthash: :boolean,
     restport: :integer,
-    v2transport: :boolean
+    v2transport: :boolean,
+    asmap: :string
   ]
 
   @doc "`mix exnode.node` and `bin/exnoded`: runs a node until it stops."
@@ -58,6 +59,8 @@ defmodule Exnode.CLI do
 
     params = Exnode.ChainParams.get(chain)
     datadir = opts |> Keyword.get(:datadir, Path.expand("~/.exnode")) |> Path.expand()
+
+    asmap = load_asmap_opt(opts[:asmap], Path.join(datadir, Atom.to_string(chain)))
 
     connect =
       for c <- Keyword.get_values(opts, :connect) do
@@ -123,7 +126,8 @@ defmodule Exnode.CLI do
         peer_block_filters: Keyword.get(opts, :peerblockfilters, false),
         index_scripthash: Keyword.get(opts, :indexscripthash, false),
         rest_port: opts[:restport],
-        v2_transport: Keyword.get(opts, :v2transport, true)
+        v2_transport: Keyword.get(opts, :v2transport, true),
+        asmap: asmap
       ] ++
         if(connect == [], do: [], else: [connect: connect]) ++
         if(opts[:listen], do: [listen: opts[:listen]], else: []) ++
@@ -282,6 +286,30 @@ defmodule Exnode.CLI do
     case Integer.parse(p) do
       {port, ""} when port in 1..65_535 -> {:ok, {host, port}}
       _ -> :error
+    end
+  end
+
+  defp load_asmap_opt(nil, _chain_dir), do: nil
+
+  defp load_asmap_opt(path, chain_dir) do
+    full_path =
+      case Path.type(path) do
+        :absolute -> path
+        _ -> Path.join(chain_dir, path)
+      end
+
+    case ASMap.load(full_path) do
+      {:ok, asmap} ->
+        asmap
+
+      {:error, {:file, :enoent}} ->
+        fail("could not find asmap file #{inspect(full_path)}")
+
+      {:error, {:file, reason}} ->
+        fail("could not read asmap file #{inspect(full_path)}: #{:file.format_error(reason)}")
+
+      {:error, :invalid_asmap} ->
+        fail("could not parse asmap file #{inspect(full_path)}")
     end
   end
 

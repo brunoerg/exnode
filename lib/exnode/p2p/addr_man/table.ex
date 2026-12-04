@@ -23,9 +23,8 @@ defmodule Exnode.P2P.AddrMan.Table do
     and position, accepted with probability `GetChance` (lower after recent
     tries and each failure), raised 1.2× per rejection.
 
-  Not ported: ASMap (Core's default is off), and Core's `vRandom` index
-  (random sampling uses `Enum.shuffle`). Times are Unix seconds and passed
-  in, so tests control the clock.
+  Not ported: Core's `vRandom` index (random sampling uses `Enum.shuffle`).
+  Times are Unix seconds and passed in, so tests control the clock.
 
   Entry: `%{addr: %{net, addr, port}, services, time, source: %{net, addr},
   last_success, last_try, last_count_attempt, attempts, refs, in_tried}`,
@@ -35,7 +34,7 @@ defmodule Exnode.P2P.AddrMan.Table do
   import Bitwise
 
   alias Exnode.Codec.CompactSize
-  alias Exnode.P2P.NetAddr
+  alias Exnode.P2P.{ASMap, NetAddr}
 
   @tried_bucket_count 256
   @new_bucket_count 1024
@@ -55,6 +54,7 @@ defmodule Exnode.P2P.AddrMan.Table do
   @time_init 100_000_000
 
   defstruct key: nil,
+            asmap: nil,
             info: %{},
             ids: %{},
             new: %{},
@@ -66,8 +66,9 @@ defmodule Exnode.P2P.AddrMan.Table do
             last_good: 1,
             net_counts: %{}
 
-  def new(key \\ :crypto.strong_rand_bytes(32)) when byte_size(key) == 32,
-    do: %__MODULE__{key: key}
+  def new(key \\ :crypto.strong_rand_bytes(32), asmap \\ nil)
+      when byte_size(key) == 32 and (is_nil(asmap) or is_struct(asmap, ASMap)),
+      do: %__MODULE__{key: key, asmap: asmap}
 
   def time_init, do: @time_init
 
@@ -90,13 +91,13 @@ defmodule Exnode.P2P.AddrMan.Table do
   defp vec(bin), do: CompactSize.encode_bytes(bin)
 
   @doc "Core `AddrInfo::GetTriedBucket`."
-  def tried_bucket(key, addr) do
+  def tried_bucket(key, addr, asmap \\ nil) do
     h1 = cheap_hash([key, vec(NetAddr.service_key(addr))])
 
     h2 =
       cheap_hash([
         key,
-        vec(NetAddr.group(addr)),
+        vec(NetAddr.group(addr, asmap)),
         <<rem(h1, @tried_buckets_per_group)::little-64>>
       ])
 
@@ -104,9 +105,9 @@ defmodule Exnode.P2P.AddrMan.Table do
   end
 
   @doc "Core `AddrInfo::GetNewBucket`."
-  def new_bucket(key, addr, source) do
-    src_group = NetAddr.group(source)
-    h1 = cheap_hash([key, vec(NetAddr.group(addr)), vec(src_group)])
+  def new_bucket(key, addr, source, asmap \\ nil) do
+    src_group = NetAddr.group(source, asmap)
+    h1 = cheap_hash([key, vec(NetAddr.group(addr, asmap)), vec(src_group)])
     h2 = cheap_hash([key, vec(src_group), <<rem(h1, @new_buckets_per_source_group)::little-64>>])
     rem(h2, @new_bucket_count)
   end
@@ -226,7 +227,7 @@ defmodule Exnode.P2P.AddrMan.Table do
 
   defp place_new(t, id, source, now) do
     info = t.info[id]
-    b = new_bucket(t.key, info.addr, source)
+    b = new_bucket(t.key, info.addr, source, t.asmap)
     p = bucket_position(t.key, true, b, info.addr)
 
     case t.new[{b, p}] do
@@ -313,7 +314,7 @@ defmodule Exnode.P2P.AddrMan.Table do
             {t, false}
 
           true ->
-            tb = tried_bucket(t.key, info.addr)
+            tb = tried_bucket(t.key, info.addr, t.asmap)
             tp = bucket_position(t.key, false, tb, info.addr)
 
             if test_before_evict and Map.has_key?(t.tried, {tb, tp}) do
@@ -336,7 +337,7 @@ defmodule Exnode.P2P.AddrMan.Table do
     t = %{t | new: new, n_new: t.n_new - 1} |> count(info.addr.net, :new, -1)
     t = put_in(t.info[id].refs, MapSet.new())
 
-    tb = tried_bucket(t.key, info.addr)
+    tb = tried_bucket(t.key, info.addr, t.asmap)
     tp = bucket_position(t.key, false, tb, info.addr)
 
     t =
@@ -353,7 +354,7 @@ defmodule Exnode.P2P.AddrMan.Table do
             |> count(old.addr.net, :tried, -1)
 
           t = put_in(t.info[old_id].in_tried, false)
-          nb = new_bucket(t.key, old.addr, old.source)
+          nb = new_bucket(t.key, old.addr, old.source, t.asmap)
           np = bucket_position(t.key, true, nb, old.addr)
           t = clear_new(t, nb, np)
           t = put_in(t.info[old_id].refs, MapSet.new([{nb, np}]))
@@ -509,7 +510,7 @@ defmodule Exnode.P2P.AddrMan.Table do
             {%{t | collisions: MapSet.delete(t.collisions, id)}, nil}
 
           info ->
-            tb = tried_bucket(t.key, info.addr)
+            tb = tried_bucket(t.key, info.addr, t.asmap)
             tp = bucket_position(t.key, false, tb, info.addr)
             {t, (old = t.tried[{tb, tp}]) && t.info[old]}
         end
@@ -529,7 +530,7 @@ defmodule Exnode.P2P.AddrMan.Table do
           erase_collision(t, id)
 
         info_new ->
-          tb = tried_bucket(t.key, info_new.addr)
+          tb = tried_bucket(t.key, info_new.addr, t.asmap)
           tp = bucket_position(t.key, false, tb, info_new.addr)
 
           case t.tried[{tb, tp}] do
@@ -575,7 +576,7 @@ defmodule Exnode.P2P.AddrMan.Table do
         nil
 
       %{in_tried: true} = i ->
-        b = tried_bucket(t.key, i.addr)
+        b = tried_bucket(t.key, i.addr, t.asmap)
 
         %{
           tried: true,
@@ -585,7 +586,7 @@ defmodule Exnode.P2P.AddrMan.Table do
         }
 
       i ->
-        b = new_bucket(t.key, i.addr, i.source)
+        b = new_bucket(t.key, i.addr, i.source, t.asmap)
 
         %{
           tried: false,
@@ -596,32 +597,59 @@ defmodule Exnode.P2P.AddrMan.Table do
     end
   end
 
+  @doc """
+  Core `NetGroupManager::ASMapHealthCheck`: counts clearnet entries in the
+  table, distinct non-zero ASNs, and unmapped clearnet entries. Returns `nil`
+  when ASMap is not active.
+  """
+  def asmap_health(%__MODULE__{asmap: nil}), do: nil
+
+  def asmap_health(%__MODULE__{asmap: %ASMap{} = asmap, info: info}) do
+    {clearnet, asns, unmapped} =
+      Enum.reduce(info, {0, MapSet.new(), 0}, fn {_id, %{addr: addr}}, {c, asns, u} ->
+        if addr.net in [:ipv4, :ipv6] do
+          case NetAddr.mapped_as(addr, asmap) do
+            0 -> {c + 1, asns, u + 1}
+            asn -> {c + 1, MapSet.put(asns, asn), u}
+          end
+        else
+          {c, asns, u}
+        end
+      end)
+
+    %{clearnet: clearnet, asns: MapSet.size(asns), unmapped: unmapped}
+  end
+
   # --- persistence (the contents of Core's Serialize / Unserialize) ------------
 
-  @doc "The table as a plain term: the key, and each entry with its new buckets."
+  @doc "The table as a plain term: the key, asmap version, and each entry with its new buckets."
   def to_term(%__MODULE__{} = t) do
     entries =
       for {_id, i} <- t.info do
         %{i | refs: Enum.map(i.refs, &elem(&1, 0))}
       end
 
-    %{key: t.key, entries: entries}
+    %{key: t.key, asmap_version: t.asmap && t.asmap.version, entries: entries}
   end
 
   @doc """
-  Rebuilds a table from `to_term/1`, as Core's `Unserialize`: tried
-  entries go back to their tried slot (lost if it is taken or the address is
-  invalid), new entries to their saved buckets (at most 8, positions
-  recomputed), and new entries left without a bucket are dropped.
+  Rebuilds a table from `to_term/1`, as Core's `Unserialize`: tried entries
+  go back to their tried slot (recomputed with `asmap`; lost if taken or
+  invalid). New entries restore their saved buckets when the saved
+  `asmap_version` matches `asmap`; otherwise they are re-bucketed into their
+  primary new bucket (`new_bucket/4`) from their stored source.
   """
-  def from_term(%{key: key, entries: entries}) when byte_size(key) == 32 do
-    t = new(key)
+  def from_term(%{key: key, entries: entries} = term, asmap \\ nil)
+      when byte_size(key) == 32 and (is_nil(asmap) or is_struct(asmap, ASMap)) do
+    t = new(key, asmap)
+    expected_version = asmap && asmap.version
+    restore_bucketing? = Map.get(term, :asmap_version) == expected_version
 
     {tried, new} = Enum.split_with(entries, & &1.in_tried)
 
     t =
       Enum.reduce(tried, t, fn e, t ->
-        tb = tried_bucket(key, e.addr)
+        tb = tried_bucket(key, e.addr, asmap)
         tp = bucket_position(key, false, tb, e.addr)
 
         if NetAddr.valid?(e.addr) and not Map.has_key?(t.tried, {tb, tp}) and
@@ -646,11 +674,18 @@ defmodule Exnode.P2P.AddrMan.Table do
 
     Enum.reduce(new, t, fn e, t ->
       if NetAddr.valid?(e.addr) and not Map.has_key?(t.ids, key(e.addr)) do
+        buckets =
+          if restore_bucketing? do
+            e.refs
+            |> Enum.uniq()
+            |> Enum.filter(&(&1 in 0..(@new_bucket_count - 1)))
+            |> Enum.take(@new_buckets_per_address)
+          else
+            [new_bucket(key, e.addr, e.source, asmap)]
+          end
+
         refs =
-          e.refs
-          |> Enum.uniq()
-          |> Enum.filter(&(&1 in 0..(@new_bucket_count - 1)))
-          |> Enum.take(@new_buckets_per_address)
+          buckets
           |> Enum.map(&{&1, bucket_position(key, true, &1, e.addr)})
           |> Enum.reject(&Map.has_key?(t.new, &1))
 

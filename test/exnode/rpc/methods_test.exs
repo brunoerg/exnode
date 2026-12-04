@@ -23,6 +23,7 @@ defmodule Exnode.RPC.MethodsTest do
   alias Exnode.Crypto.Hash
   alias Exnode.Index.BlockFilter
   alias Exnode.Node.Runtime
+  alias Exnode.P2P.{ASMap, Connman}
   alias Exnode.REST.Esplora
   alias Exnode.RPC.Methods
   alias Exnode.Store.KV
@@ -31,6 +32,7 @@ defmodule Exnode.RPC.MethodsTest do
   @moduletag :tmp_dir
   @p ChainParams.get(:regtest)
   @chain Path.expand("../../fixtures/regtest/chain150.bin", __DIR__)
+  @asmap_raw_path Path.expand("../../../vendor/bitcoin/src/test/data/asmap.raw", __DIR__)
   @coin 100_000_000
 
   defp start_env(dir, cs_opts \\ []) do
@@ -238,6 +240,156 @@ defmodule Exnode.RPC.MethodsTest do
     for path <- ["/blocks/tip/height", "/mempool"] do
       conn = Plug.Test.conn(:get, path) |> Esplora.call(Esplora.init(%{ctx: ctx}))
       assert conn.status == 503
+    end
+  end
+
+  test "getnetworkinfo reports asmap_version and getpeerinfo reports mapped_as when ASMap is enabled",
+       %{tmp_dir: dir} do
+    {:ok, asmap} = ASMap.load(@asmap_raw_path)
+    # Core feature_asmap.py VERSION for vendor/bitcoin/src/test/data/asmap.raw
+    expected_version = "55dcec00c72b8a33a271dad20271e14cfbe5526aa1dc12e2559f30c376d85a35"
+
+    sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+    am = start_supervised!({Exnode.P2P.AddrMan, path: Path.join(dir, "peers.dat"), asmap: asmap})
+
+    node = %{
+      params: @p,
+      addrman: am,
+      asmap: asmap,
+      services: 9,
+      user_agent: "/exnode:0.1.0/",
+      headers: nil,
+      sync: nil
+    }
+
+    cm =
+      start_supervised!(
+        {Connman,
+         node: node,
+         peer_sup: sup,
+         max_outbound_full_relay: 0,
+         max_block_relay: 0,
+         max_connections: 10}
+      )
+
+    p_as1000 = spawn_info_stub()
+    p_as2 = spawn_info_stub()
+    p_local = spawn_info_stub()
+    on_exit(fn -> for p <- [p_as1000, p_as2, p_local], do: Process.exit(p, :kill) end)
+
+    Connman.register_inbound(cm, p_as1000, {"250.1.0.1", 50_001})
+    Connman.register_inbound(cm, p_as2, {"101.2.0.1", 50_002})
+    Connman.register_inbound(cm, p_local, {"127.0.0.1", 50_003})
+
+    base_ctx = %{
+      connman: cm,
+      params: @p,
+      services: 9,
+      user_agent: "/exnode:0.1.0/"
+    }
+
+    # Without asmap: asmap_version and mapped_as are omitted.
+    assert {:ok, net_no_asmap} = decode_rpc(Methods.call("getnetworkinfo", [], base_ctx))
+    refute Map.has_key?(net_no_asmap, "asmap_version")
+
+    assert {:ok, peers_no_asmap} = decode_rpc(Methods.call("getpeerinfo", [], base_ctx))
+    assert length(peers_no_asmap) == 3
+    refute Enum.any?(peers_no_asmap, &Map.has_key?(&1, "mapped_as"))
+
+    # With asmap: getnetworkinfo includes asmap_version and getpeerinfo includes mapped_as
+    # only for peers that map to a non-zero ASN.
+    asmap_ctx = Map.put(base_ctx, :asmap, asmap)
+    assert {:ok, net_asmap} = decode_rpc(Methods.call("getnetworkinfo", [], asmap_ctx))
+    assert net_asmap["asmap_version"] == expected_version
+
+    assert {:ok, peers_asmap} = decode_rpc(Methods.call("getpeerinfo", [], asmap_ctx))
+    by_addr = Map.new(peers_asmap, &{&1["addr"], &1})
+    assert by_addr["250.1.0.1:50001"]["mapped_as"] == 1000
+    assert by_addr["101.2.0.1:50002"]["mapped_as"] == 2
+    refute Map.has_key?(by_addr["127.0.0.1:50003"], "mapped_as")
+  end
+
+  test "Exnode.Node boots with asmap: path and exposes asmap_version via RPC", %{tmp_dir: dir} do
+    u = System.unique_integer([:positive])
+    node_name = :"AsmapNode#{u}"
+    rpc_port = 18_500 + rem(u, 1000)
+
+    # Copy asmap.raw into <datadir>/regtest/custom.asmap to exercise relative path resolution.
+    chain_dir = Path.join(dir, "regtest")
+    File.mkdir_p!(chain_dir)
+    File.cp!(@asmap_raw_path, Path.join(chain_dir, "custom.asmap"))
+
+    {:ok, _pid} =
+      start_supervised!(
+        {Exnode.Node,
+         name: node_name,
+         chain: :regtest,
+         datadir: dir,
+         asmap: "custom.asmap",
+         connect: [],
+         max_outbound_full_relay: 0,
+         max_block_relay: 0,
+         snapshots: false,
+         gc_probe: false,
+         rpc_port: rpc_port,
+         rpc_user: "u",
+         rpc_password: "p"}
+      )
+      |> then(&{:ok, &1})
+
+    n = Exnode.Node.names(node_name)
+    {:ok, asmap} = ASMap.load(@asmap_raw_path)
+
+    # Verify via direct HTTP JSON-RPC against the running node's RPC server.
+    %{"result" => result} = rpc_call(rpc_port, "getnetworkinfo", [])
+    assert result["asmap_version"] == ASMap.version_hex(asmap)
+
+    # Also confirm Connman received the ASMap by registering an inbound peer and checking its group.
+    p = spawn_info_stub()
+    on_exit(fn -> Process.exit(p, :kill) end)
+    Connman.register_inbound(n.connman, p, {"250.1.0.1", 50_010})
+    assert Connman.peers(n.connman)[p].group == <<2, 1000::little-32>>
+
+    # Confirm getpeerinfo via live RPC also reports mapped_as == 1000.
+    %{"result" => peers} = rpc_call(rpc_port, "getpeerinfo", [])
+    assert [%{"addr" => "250.1.0.1:50010", "mapped_as" => 1000}] = peers
+  end
+
+  defp spawn_info_stub do
+    spawn(fn -> info_stub_loop() end)
+  end
+
+  defp info_stub_loop do
+    receive do
+      {:"$gen_call", from, :info} ->
+        GenServer.reply(from, %{})
+        info_stub_loop()
+    end
+  end
+
+  defp rpc_call(port, method, params) do
+    body = Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: params})
+    auth = "Basic " <> Base.encode64("u:p")
+
+    {:ok, sock} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 2_000)
+
+    req =
+      "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: #{auth}\r\n" <>
+        "Content-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\n" <>
+        "Connection: close\r\n\r\n" <> body
+
+    :ok = :gen_tcp.send(sock, req)
+    resp = recv_all(sock, "")
+    :gen_tcp.close(sock)
+
+    [_headers, json_body] = String.split(resp, "\r\n\r\n", parts: 2)
+    Jason.decode!(json_body)
+  end
+
+  defp recv_all(sock, acc) do
+    case :gen_tcp.recv(sock, 0, 2_000) do
+      {:ok, chunk} -> recv_all(sock, acc <> chunk)
+      {:error, :closed} -> acc
     end
   end
 end

@@ -43,6 +43,9 @@ defmodule Exnode.Node do
     * `:listen`: port to accept inbound peers on (default: none); `0` binds
       a free port, reported by `listen_port/1`
     * `:max_outbound_full_relay`, `:max_block_relay`, `:max_connections`
+    * `:asmap`: optional `%Exnode.P2P.ASMap{}` or path to an ASMap file
+      (relative paths resolve under `<datadir>/<chain>`) for ASN-based IP
+      bucketing and peer selection
     * `:decode_budget_bytes`: payload bytes of large peer messages decoded and
       handled at once, node-wide (default `Exnode.P2P.DecodeBudget.default_bytes/0`)
     * `:assume_valid`: block hash (display hex), `"0"` to verify every script, default: the chain's
@@ -79,7 +82,7 @@ defmodule Exnode.Node do
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Node.Runtime
   alias Exnode.P2P.BlockDownload
-  alias Exnode.P2P.{AddrMan, Connman, Listener, SyncState}
+  alias Exnode.P2P.{AddrMan, ASMap, Connman, Listener, SyncState}
   alias Exnode.Store.Guard
 
   def start_link(opts),
@@ -212,6 +215,7 @@ defmodule Exnode.Node do
           params: params,
           services: node.services,
           user_agent: node.user_agent,
+          asmap: node.asmap,
           prune_witness: Keyword.get(opts, :prune_witness, false),
           clock: node.clock,
           started_at: Exnode.Clock.now(node.clock),
@@ -265,6 +269,7 @@ defmodule Exnode.Node do
     datadir = Keyword.fetch!(opts, :datadir)
     budget = fd_budget!(opts)
     chain_dir = Path.join(datadir, Atom.to_string(chain))
+    asmap = resolve_asmap!(opts[:asmap], chain_dir)
     File.mkdir_p!(chain_dir)
 
     want_filters? = Keyword.get(opts, :block_filter_index, false)
@@ -391,9 +396,14 @@ defmodule Exnode.Node do
             else: 0
           ),
       filter_index: if(Keyword.get(opts, :block_filter_index, false), do: n.filter_index),
+      asmap: asmap,
       user_agent: "/exnode:0.1.0/",
       serve_headers: Keyword.get(opts, :serve_headers, true)
     }
+
+    if asmap do
+      Logger.info("Using asmap version #{ASMap.version_hex(asmap)} for IP bucketing")
+    end
 
     connman_opts =
       [
@@ -596,6 +606,7 @@ defmodule Exnode.Node do
                  name: n.addrman,
                  path: Path.join([datadir, Atom.to_string(chain), "peers.dat"]),
                  magic: params.magic,
+                 asmap: asmap,
                  clock: fn -> Exnode.Clock.now(clock) end}
               ]),
               {SyncState, name: n.sync},
@@ -653,6 +664,32 @@ defmodule Exnode.Node do
 
       {:error, msg} ->
         raise ArgumentError, msg
+    end
+  end
+
+  defp resolve_asmap!(nil, _chain_dir), do: nil
+  defp resolve_asmap!(%ASMap{} = asmap, _chain_dir), do: asmap
+
+  defp resolve_asmap!(path, chain_dir) when is_binary(path) do
+    full_path =
+      case Path.type(path) do
+        :absolute -> path
+        _ -> Path.join(chain_dir, path)
+      end
+
+    case ASMap.load(full_path) do
+      {:ok, asmap} ->
+        asmap
+
+      {:error, {:file, :enoent}} ->
+        raise ArgumentError, "could not find asmap file #{inspect(full_path)}"
+
+      {:error, {:file, reason}} ->
+        raise ArgumentError,
+              "could not read asmap file #{inspect(full_path)}: #{:file.format_error(reason)}"
+
+      {:error, :invalid_asmap} ->
+        raise ArgumentError, "could not parse asmap file #{inspect(full_path)}"
     end
   end
 

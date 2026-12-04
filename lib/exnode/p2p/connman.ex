@@ -237,6 +237,7 @@ defmodule Exnode.P2P.Connman do
       add_fixed_seeds: true,
       seed_fun: Keyword.get(opts, :seed_fun, &AddrMan.seed_from_dns/4),
       addr_call_timeout_ms: Keyword.get(opts, :addr_call_timeout_ms, 5_000),
+      asmap: Keyword.get(opts, :asmap, node[:asmap]),
       # Core nKeyedNetGroup: netgroups hashed with a secret, so which groups
       # eviction protects cannot be predicted.
       netgroup_key: :crypto.strong_rand_bytes(32)
@@ -847,7 +848,7 @@ defmodule Exnode.P2P.Connman do
 
     if NetAddr.valid?(a) and not NetAddr.local?(a) and a.net in [:ipv4, :ipv6] and
          desirable?(a.services) and not already_connected?(connected_targets(st), k) and
-         AddrMan.group(a) not in outbound_groups(st) do
+         AddrMan.group(a, st.asmap) not in outbound_groups(st) do
       ip_str = NetAddr.ip_string(a)
       Logger.info("reconnecting anchor #{inspect(ip_str)}:#{a.port}")
       AddrMan.attempt(st.node.addrman, k, count_failures?(st))
@@ -878,7 +879,7 @@ defmodule Exnode.P2P.Connman do
         cond do
           info == nil -> {:halt, nil}
           # Outbound IPv4/IPv6 connections (not feelers) to distinct groups.
-          not feeler and AddrMan.group(info) in groups -> {:cont, nil}
+          not feeler and AddrMan.group(info, st.asmap) in groups -> {:cont, nil}
           not NetAddr.valid?(info) or NetAddr.local?(info) -> {:halt, nil}
           # Only very recently tried addresses after 30 picks.
           now - info.last_try < 600 and tries < 30 -> {:cont, nil}
@@ -1099,7 +1100,7 @@ defmodule Exnode.P2P.Connman do
       end
 
     key = target && addr_key(target)
-    group = if key, do: AddrMan.group(key), else: nil
+    group = if target, do: AddrMan.group(key, st.asmap), else: nil
     id = st.next_peer_id
 
     %{st | next_peer_id: id + 1}
