@@ -80,6 +80,9 @@ static int fill_random(void *buf, size_t len) {
 #define HANDLE_CLS(h) ((h) >> 30)
 #define HANDLE_IDX(h) (((h) & 0x3FFFFFFFu) - 2u)
 #define MAKE_HANDLE(cls, idx) (((uint32_t)(cls) << 30) | ((uint32_t)(idx) + 2u))
+/* Largest idx where (idx + 2) fits inside the 30-bit index field without
+ * overflowing into the 2-bit class tag (1,073,741,821 entries per class). */
+#define MAX_HANDLE_IDX ((1u << 30) - 3u)
 
 static inline int handle_live(uint32_t h) {
     return h != HANDLE_EMPTY && h != HANDLE_TOMB;
@@ -166,7 +169,8 @@ static inline size_t spent_var_alloc_size(const spent_var_t *e) {
 #define SLAB_MID_LEN     (1u << SLAB_MID_SHIFT)
 #define SLAB_MID_MASK    (SLAB_MID_LEN - 1u)
 #define SLAB_TOP_LEN     1024u
-#define SLAB_MAX_CHUNKS  (SLAB_TOP_LEN * SLAB_MID_LEN)
+/* Leave out the very last chunk so every slot idx <= MAX_HANDLE_IDX. */
+#define SLAB_MAX_CHUNKS  ((SLAB_TOP_LEN * SLAB_MID_LEN) - 1u)
 
 typedef struct {
     uint16_t used;
@@ -363,16 +367,27 @@ static void slab_pool_clear(slab_pool_t *p) {
     slab_pool_init(p, elem_size);
 }
 
-/* --- Two-level pointer directory for heap overflow coins -------------------- */
+/* --- Three-level pointer directory for heap overflow coins ------------------ */
 
-#define HEAP_DIR_SHIFT 10u
-#define HEAP_DIR_LEN   (1u << HEAP_DIR_SHIFT)
-#define HEAP_DIR_MASK  (HEAP_DIR_LEN - 1u)
-#define HEAP_TOP_LEN   1024u
-#define HEAP_MAX_ELEMS (HEAP_TOP_LEN * HEAP_DIR_LEN)
+/* 1024 top x 1024 mid x 1024 leaf = up to MAX_HANDLE_IDX (~1.07B) entries,
+ * matching the slab pools so mainnet P2PK / bare-multisig / Stamps UTXOs
+ * (spk_len > 34) can never hit a low fixed cap. Allocated lazily (8 KiB/node). */
+#define HEAP_LEAF_SHIFT 10u
+#define HEAP_LEAF_LEN   (1u << HEAP_LEAF_SHIFT)
+#define HEAP_LEAF_MASK  (HEAP_LEAF_LEN - 1u)
+#define HEAP_MID_SHIFT  10u
+#define HEAP_MID_LEN    (1u << HEAP_MID_SHIFT)
+#define HEAP_MID_MASK   (HEAP_MID_LEN - 1u)
+#define HEAP_TOP_SHIFT  (HEAP_MID_SHIFT + HEAP_LEAF_SHIFT)
+#define HEAP_TOP_LEN    1024u
+#define HEAP_MAX_ELEMS  MAX_HANDLE_IDX
 
 typedef struct {
-    _Atomic(void *) ptrs[HEAP_DIR_LEN];
+    _Atomic(void *) ptrs[HEAP_LEAF_LEN];
+} heap_leaf_t;
+
+typedef struct {
+    _Atomic(heap_leaf_t *) leaves[HEAP_MID_LEN];
 } heap_mid_t;
 
 typedef struct {
@@ -389,13 +404,17 @@ static void heap_pool_init(heap_pool_t *hp) {
 }
 
 static inline void *heap_pool_get_reader(const heap_pool_t *hp, uint32_t idx) {
-    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_DIR_SHIFT], memory_order_acquire);
-    return atomic_load_explicit(&mid->ptrs[idx & HEAP_DIR_MASK], memory_order_acquire);
+    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_TOP_SHIFT], memory_order_acquire);
+    heap_leaf_t *leaf =
+        atomic_load_explicit(&mid->leaves[(idx >> HEAP_LEAF_SHIFT) & HEAP_MID_MASK], memory_order_acquire);
+    return atomic_load_explicit(&leaf->ptrs[idx & HEAP_LEAF_MASK], memory_order_acquire);
 }
 
 static inline void *heap_pool_get_writer(const heap_pool_t *hp, uint32_t idx) {
-    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_DIR_SHIFT], memory_order_relaxed);
-    return atomic_load_explicit(&mid->ptrs[idx & HEAP_DIR_MASK], memory_order_relaxed);
+    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_TOP_SHIFT], memory_order_relaxed);
+    heap_leaf_t *leaf =
+        atomic_load_explicit(&mid->leaves[(idx >> HEAP_LEAF_SHIFT) & HEAP_MID_MASK], memory_order_relaxed);
+    return atomic_load_explicit(&leaf->ptrs[idx & HEAP_LEAF_MASK], memory_order_relaxed);
 }
 
 static int heap_pool_put(heap_pool_t *hp, void *ptr, size_t alloc_bytes, uint32_t *out_idx) {
@@ -408,8 +427,9 @@ static int heap_pool_put(heap_pool_t *hp, void *ptr, size_t alloc_bytes, uint32_
         if (hp->next_id >= HEAP_MAX_ELEMS) return 0;
         idx = hp->next_id;
     }
-    uint32_t ti = idx >> HEAP_DIR_SHIFT;
-    uint32_t mi = idx & HEAP_DIR_MASK;
+    uint32_t ti = idx >> HEAP_TOP_SHIFT;
+    uint32_t mi = (idx >> HEAP_LEAF_SHIFT) & HEAP_MID_MASK;
+    uint32_t li = idx & HEAP_LEAF_MASK;
     heap_mid_t *mid = atomic_load_explicit(&hp->top[ti], memory_order_relaxed);
     if (!mid) {
         mid = calloc(1, sizeof(heap_mid_t));
@@ -419,7 +439,16 @@ static int heap_pool_put(heap_pool_t *hp, void *ptr, size_t alloc_bytes, uint32_
         }
         atomic_store_explicit(&hp->top[ti], mid, memory_order_release);
     }
-    atomic_store_explicit(&mid->ptrs[mi], ptr, memory_order_release);
+    heap_leaf_t *leaf = atomic_load_explicit(&mid->leaves[mi], memory_order_relaxed);
+    if (!leaf) {
+        leaf = calloc(1, sizeof(heap_leaf_t));
+        if (!leaf) {
+            if (reused) hp->free_ids[hp->free_len++] = idx;
+            return 0;
+        }
+        atomic_store_explicit(&mid->leaves[mi], leaf, memory_order_release);
+    }
+    atomic_store_explicit(&leaf->ptrs[li], ptr, memory_order_release);
     if (!reused) hp->next_id++;
     hp->live_bytes += alloc_bytes;
     *out_idx = idx;
@@ -427,9 +456,12 @@ static int heap_pool_put(heap_pool_t *hp, void *ptr, size_t alloc_bytes, uint32_
 }
 
 static void heap_pool_free(heap_pool_t *hp, uint32_t idx, size_t alloc_bytes) {
-    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_DIR_SHIFT], memory_order_relaxed);
-    void *ptr = atomic_load_explicit(&mid->ptrs[idx & HEAP_DIR_MASK], memory_order_relaxed);
-    atomic_store_explicit(&mid->ptrs[idx & HEAP_DIR_MASK], NULL, memory_order_relaxed);
+    heap_mid_t *mid = atomic_load_explicit(&hp->top[idx >> HEAP_TOP_SHIFT], memory_order_relaxed);
+    heap_leaf_t *leaf =
+        atomic_load_explicit(&mid->leaves[(idx >> HEAP_LEAF_SHIFT) & HEAP_MID_MASK], memory_order_relaxed);
+    uint32_t li = idx & HEAP_LEAF_MASK;
+    void *ptr = atomic_load_explicit(&leaf->ptrs[li], memory_order_relaxed);
+    atomic_store_explicit(&leaf->ptrs[li], NULL, memory_order_relaxed);
     free(ptr);
     hp->live_bytes -= alloc_bytes;
     if (hp->free_len == hp->free_cap) {
@@ -449,9 +481,14 @@ static void heap_pool_clear(heap_pool_t *hp) {
     for (uint32_t ti = 0; ti < HEAP_TOP_LEN; ti++) {
         heap_mid_t *mid = atomic_load_explicit(&hp->top[ti], memory_order_relaxed);
         if (!mid) continue;
-        for (uint32_t mi = 0; mi < HEAP_DIR_LEN; mi++) {
-            void *ptr = atomic_load_explicit(&mid->ptrs[mi], memory_order_relaxed);
-            if (ptr) free(ptr);
+        for (uint32_t mi = 0; mi < HEAP_MID_LEN; mi++) {
+            heap_leaf_t *leaf = atomic_load_explicit(&mid->leaves[mi], memory_order_relaxed);
+            if (!leaf) continue;
+            for (uint32_t li = 0; li < HEAP_LEAF_LEN; li++) {
+                void *ptr = atomic_load_explicit(&leaf->ptrs[li], memory_order_relaxed);
+                if (ptr) free(ptr);
+            }
+            free(leaf);
         }
         free(mid);
         atomic_store_explicit(&hp->top[ti], NULL, memory_order_relaxed);
@@ -493,6 +530,7 @@ static inline const spent_32_t *spent32_get_reader(const spent32_pool_t *sp, uin
 
 static int spent32_alloc(spent32_pool_t *sp, uint32_t *out_idx, spent_32_t **out_ptr) {
     uint32_t idx = sp->next_idx;
+    if (idx >= MAX_HANDLE_IDX) return 0;
     uint32_t cid = idx >> SPENT_CHUNK_SHIFT;
     uint32_t off = idx & SPENT_CHUNK_MASK;
     if (cid >= SLAB_MAX_CHUNKS) return 0;

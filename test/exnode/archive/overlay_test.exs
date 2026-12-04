@@ -271,6 +271,59 @@ defmodule Exnode.Archive.OverlayTest do
     assert Overlay.size(ov) == 50_000
   end
 
+  test "heap overflow pool exceeds 1,048,576 live spk_len > 34 coins (Bitcoin Stamps / P2PK regression)" do
+    # 1,050,000 coins with 35-byte scripts (> MED_SPK_MAX=34) crosses the old
+    # 1,048,576 (1024*1024) 2-level heap directory ceiling into top[1].
+    ov = Overlay.new(2 * 1024 * 1024 * 1024)
+    spk35 = :binary.copy(<<0x51>>, 35)
+    batch_size = 50_000
+    total_batches = 21
+
+    ov =
+      Enum.reduce(1..total_batches, ov, fn b, ov ->
+        base = (b - 1) * batch_size
+
+        coins_bin =
+          for i <- 0..(batch_size - 1), into: <<>> do
+            id = base + i
+            <<32, id::32, 0::224, 0::32, id::64, 1_000::64, b::32, 0::8, 35::32, spk35::binary>>
+          end
+
+        ov
+        |> Overlay.apply_prepared(%{gen: b, mask: <<>>, coins: coins_bin, n: batch_size})
+        |> Overlay.committed(b)
+      end)
+
+    assert Overlay.size(ov) == 1_050_000
+
+    for id <- [0, 1_023, 1_024, 1_048_575, 1_048_576, 1_049_999] do
+      assert {:ok, %{output_id: ^id, script_pubkey: ^spk35}} =
+               Overlay.lookup(ov, {<<id::32, 0::224>>, 0})
+    end
+
+    # Spend across top[0]/top[1] boundary and re-insert to verify free_ids reuse.
+    ov =
+      ov
+      |> Overlay.apply_block(
+        total_batches + 1,
+        %{
+          {<<2_000_000::32, 0::224>>, 0} => %{coin(2_000_000) | script_pubkey: spk35},
+          {<<2_000_001::32, 0::224>>, 0} => %{coin(2_000_001) | script_pubkey: spk35}
+        },
+        [{<<1_048_575::32, 0::224>>, 0}, {<<1_048_576::32, 0::224>>, 0}]
+      )
+      |> Overlay.committed(total_batches + 1)
+
+    assert Overlay.size(ov) == 1_050_000
+    assert Overlay.lookup(ov, {<<1_048_575::32, 0::224>>, 0}) == :unknown
+    assert Overlay.lookup(ov, {<<1_048_576::32, 0::224>>, 0}) == :unknown
+    assert {:ok, %{output_id: 2_000_000}} = Overlay.lookup(ov, {<<2_000_000::32, 0::224>>, 0})
+    assert {:ok, %{output_id: 2_000_001}} = Overlay.lookup(ov, {<<2_000_001::32, 0::224>>, 0})
+
+    Overlay.close(ov)
+    assert Overlay.native_bytes(ov) == 0
+  end
+
   test "clear drops everything" do
     ov = Overlay.new(1_000_000)
     ov = Overlay.apply_block(ov, 1, %{{"a", 0} => coin(1)}, [{"z", 1}])
