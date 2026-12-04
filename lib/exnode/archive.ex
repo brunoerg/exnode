@@ -1818,6 +1818,52 @@ defmodule Exnode.Archive do
     end
   end
 
+  @doc "Subset of `hashes` whose block data is present in the archive (batched `:blockhash` lookup)."
+  def have_block_data_many(%__MODULE__{}, []), do: MapSet.new()
+
+  def have_block_data_many(%__MODULE__{kv: kv, batch: batch} = a, hashes) do
+    {in_batch, lookup} =
+      Enum.reduce(hashes, {[], []}, fn h, {ib, lk} ->
+        case batch.blockhash do
+          %{^h => id} -> {[{h, id} | ib], lk}
+          _ -> {ib, [h | lk]}
+        end
+      end)
+
+    found =
+      if lookup == [] do
+        in_batch
+      else
+        uniq = lookup |> Enum.sort() |> Enum.dedup()
+
+        uniq
+        |> Enum.zip(KV.multi_get(kv, :blockhash, uniq))
+        |> Enum.reduce(in_batch, fn
+          {h, {:ok, <<id::32>>}}, acc ->
+            [{h, id} | acc]
+
+          {_h, {:ok, bad}}, _acc ->
+            StorageError.raise_and_latch!(
+              kv.guard,
+              :archive,
+              {:corrupt_blockhash, byte_size(bad)},
+              "corrupt blockhash row (#{byte_size(bad)} bytes)"
+            )
+
+          {_h, :not_found}, acc ->
+            acc
+        end)
+      end
+
+    pruned = witness_pruned(a)
+
+    Enum.reduce(found, MapSet.new(), fn {h, id}, acc ->
+      if on_chain?(a, id) or pruned < 0 or not witness_pruned?(a, id),
+        do: MapSet.put(acc, h),
+        else: acc
+    end)
+  end
+
   @doc "Whether block `id`'s witness data is pruned (now)."
   def witness_pruned?(%__MODULE__{} = a, id), do: rec_pruned?(a, block_record!(a, id))
 

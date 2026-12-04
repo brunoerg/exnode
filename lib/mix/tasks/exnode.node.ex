@@ -6,8 +6,10 @@ defmodule Mix.Tasks.Exnode.Node do
       mix exnode.node --chain mainnet --datadir ~/.exnode [--connect host:port]... [--listen 8333]
                       [--status-file path]
 
-  Validation options: `--assumevalid <hash>|0`, `--shadow` (cross-check every
-  verdict with Core's engine), `--no-halt-on-divergence`.
+  Validation options: `--assumevalid <hash>|0`, `--script-workers <n>` (native
+  script worker cap; defaults to dirty CPU schedulers minus headroom for chain
+  state NIFs), `--shadow` (cross-check every verdict with Core's engine),
+  `--no-halt-on-divergence`.
 
   Service options: `--rpcport <port>` (default: Core's port for the chain),
   `--rpcuser` / `--rpcpassword` (besides the `.cookie` file), `--norpc`,
@@ -26,8 +28,7 @@ defmodule Mix.Tasks.Exnode.Node do
   during IBD at the cost of memory and crash replay), `--snapshot-every <n>`
   (take a canonical snapshot every `n` commits during IBD, default 16; near tip
   and on clean shutdown a snapshot is always taken), `--chain-state-heap-mib
-  <MiB>` (the chain state's minimum heap, default 384; during IBD its live
-  data is hundreds of MiB, and a larger floor means fewer collections).
+  <MiB>` (the chain state's minimum heap, default 128).
 
   `--decode-budget-mib <MiB>`: payload bytes of large peer messages (64 KiB
   or more) decoded and handled at once across all peers (default 32). A

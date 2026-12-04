@@ -230,8 +230,8 @@ defmodule Exnode.Chain.State do
   @doc "Default IBD canonical snapshot cadence in commits (always 1 near tip and on clean shutdown)."
   def default_snapshot_every_commits, do: @snapshot_every_commits
 
-  @doc "The node's chain-state minimum heap (words, 384 MiB)."
-  def default_min_heap_size, do: div(384 * 1024 * 1024, :erlang.system_info(:wordsize))
+  @doc "The node's chain-state minimum heap (words, 128 MiB)."
+  def default_min_heap_size, do: div(128 * 1024 * 1024, :erlang.system_info(:wordsize))
 
   @doc "The node's chain-state minimum binary virtual heap (words)."
   def default_min_bin_vheap_size, do: 10_000_000_000
@@ -823,10 +823,21 @@ defmodule Exnode.Chain.State do
 
   defp do_handle_call({:have?, hash}, _from, st), do: {:reply, have?(st, hash), st}
 
-  defp do_handle_call({:have_many, hashes}, _from, st),
-    do:
-      {:reply,
-       MapSet.new(Enum.filter(hashes, &(have?(st, &1) or MapSet.member?(st.poisoned, &1)))), st}
+  defp do_handle_call({:have_many, hashes}, _from, st) do
+    {known, rest} =
+      Enum.reduce(hashes, {MapSet.new(), []}, fn h, {k, r} ->
+        if MapSet.member?(st.blocks, h) or MapSet.member?(st.poisoned, h),
+          do: {MapSet.put(k, h), r},
+          else: {k, [h | r]}
+      end)
+
+    res =
+      if rest == [],
+        do: known,
+        else: MapSet.union(known, Archive.have_block_data_many(st.a, rest))
+
+    {:reply, res, st}
+  end
 
   defp do_handle_call({:with_archive, fun}, _from, st) do
     st = commit(st)
@@ -2149,7 +2160,7 @@ defmodule Exnode.Chain.State do
     case result do
       {:ok, res} ->
         checks = res.checks || []
-        chunks = Enum.chunk_every(checks, Scripts.chunk_size())
+        chunks = Scripts.chunk_checks(checks)
         item = %{item | res: res, new_outputs: res.n_outputs, bytes: item_bytes(block, res)}
 
         if chunks == [] do
