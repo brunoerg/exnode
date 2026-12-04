@@ -46,6 +46,14 @@ defmodule Exnode.FdBudgetTest do
     assert t == 1024 - 150 - 11 - @reads - @api
   end
 
+  test "prefetch_read_handles/3 stays at default when tight and scales up with surplus FDs" do
+    assert FdBudget.prefetch_read_handles(1024, 200, 12) == Segments.read_handles()
+    assert FdBudget.prefetch_read_handles(:unknown, 200, 12) == Segments.read_handles()
+    assert FdBudget.prefetch_read_handles(:infinity, 200, 12) == 256
+    assert FdBudget.prefetch_read_handles(8192, 200, 12) == 256
+    assert FdBudget.prefetch_read_handles(FdBudget.recommended(200) + 120, 200, 12) == 26
+  end
+
   test "recommended/1 is the limit at which the store gets its whole share" do
     rec = FdBudget.recommended(200)
     assert {:ok, %{table_files: 4096}} = FdBudget.plan(rec, 200)

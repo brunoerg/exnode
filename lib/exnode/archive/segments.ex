@@ -28,6 +28,7 @@ defmodule Exnode.Archive.Segments do
 
   import Bitwise
 
+  alias Exnode.Archive.Fadvise
   alias Exnode.StorageError
   alias Exnode.Store.Guard
 
@@ -186,6 +187,7 @@ defmodule Exnode.Archive.Segments do
 
     io_ok!(st.guard, {:sync, st.kind, st.seg}, :file.sync(st.fd))
     io_ok!(st.guard, {:close, st.kind, st.seg}, :file.close(st.fd))
+    if st.kind in [:inputs, :witness], do: Fadvise.dontneed(path(st.dir, st.seg))
 
     fd =
       io_ok!(
@@ -206,9 +208,11 @@ defmodule Exnode.Archive.Segments do
     Guard.sync_dir!(dir, guard)
   end
 
-  def sync(%__MODULE__{fd: fd, guard: guard, kind: kind, seg: seg}) do
+  def sync(%__MODULE__{dir: dir, fd: fd, guard: guard, kind: kind, seg: seg}) do
     Guard.check!(guard)
-    io_ok!(guard, {:sync, kind, seg}, :file.sync(fd))
+    :ok = io_ok!(guard, {:sync, kind, seg}, :file.sync(fd))
+    if kind in [:inputs, :witness], do: Fadvise.dontneed(path(dir, seg))
+    :ok
   end
 
   @doc """

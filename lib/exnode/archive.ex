@@ -26,10 +26,10 @@ defmodule Exnode.Archive do
   segment readers it holds are raw file handles of that process.
   """
 
-  alias Exnode.Archive.{Codec, Overlay, Query, Segments}
+  alias Exnode.Archive.{Codec, Overlay, Query, Segments, SpentBitset}
   alias Exnode.Codec.{Block, Header}
   alias Exnode.{Script, StorageError}
-  alias Exnode.Store.KV
+  alias Exnode.Store.{Guard, KV}
 
   @sparse 64
   @format_version 2
@@ -61,6 +61,7 @@ defmodule Exnode.Archive do
     :onchain,
     :genesis_hash,
     :overlay,
+    spent_bitset: nil,
     batch: nil,
     prune_keep: nil,
     defer_prune: false,
@@ -214,7 +215,7 @@ defmodule Exnode.Archive do
 
     case meta do
       nil ->
-        a = %{a | next: %{block: 0, out: 0, inp: 0}, tip: nil}
+        a = %{a | next: %{block: 0, out: 0, inp: 0}, tip: nil, spent_bitset: SpentBitset.new()}
         archive_genesis(a, genesis)
 
       %{next: next, ends: ends, tip: tip_id} ->
@@ -463,6 +464,7 @@ defmodule Exnode.Archive do
       next: a.committed_next || a.next,
       epoch: a.epoch,
       overwritten: a.overwritten,
+      spent_bitset: a.spent_bitset,
       segwit_height: a.segwit_height
     }
 
@@ -555,17 +557,21 @@ defmodule Exnode.Archive do
   answer first, so uncommitted blocks are seen exactly as without them.
   """
   def resolve_many(%__MODULE__{} = a, outpoints, committed \\ nil) do
+    ops = Enum.uniq(outpoints)
+    {coins, spent_ops, unknown} = Overlay.lookup_many(a.overlay, ops)
+
+    known = Enum.reduce(spent_ops, coins, fn op, acc -> Map.put(acc, op, :missing) end)
+
     {known, rest} =
-      outpoints
-      |> Enum.uniq()
-      |> Enum.reduce({%{}, []}, fn {txid, _} = op, {known, rest} ->
-        case Overlay.lookup(a.overlay, op) do
-          {:ok, coin} -> {Map.put(known, op, {:ok, coin}), rest}
-          :spent -> {Map.put(known, op, :missing), rest}
-          :unknown when is_map_key(a.batch.txindex, txid) -> {Map.put(known, op, :missing), rest}
-          :unknown -> {known, [op | rest]}
-        end
-      end)
+      if map_size(a.batch.txindex) == 0 do
+        {known, unknown}
+      else
+        Enum.reduce(unknown, {known, []}, fn {txid, _} = op, {k, r} ->
+          if is_map_key(a.batch.txindex, txid),
+            do: {Map.put(k, op, :missing), r},
+            else: {k, [op | r]}
+        end)
+      end
 
     {given, missing} =
       case committed do
@@ -634,7 +640,7 @@ defmodule Exnode.Archive do
   def prefetch_answers(%__MODULE__{} = a, outpoints, hint) do
     a = live_chain(a)
     ops = Enum.uniq(outpoints)
-    sent = if hint, do: Enum.reject(ops, &Overlay.answerable?(hint, &1)), else: ops
+    sent = if hint, do: Overlay.filter_unknown(hint, ops), else: ops
     n = length(ops)
     s = length(sent)
     {resolve_committed(a, sent), %{considered: n, omitted: n - s, sent: s}}
@@ -649,7 +655,7 @@ defmodule Exnode.Archive do
   def prefetch_block(%__MODULE__{} = a, outpoints, hint, txids) do
     a = live_chain(a)
     ops = Enum.uniq(outpoints)
-    sent = if hint, do: Enum.reject(ops, &Overlay.answerable?(hint, &1)), else: ops
+    sent = if hint, do: Overlay.filter_unknown(hint, ops), else: ops
     n = length(ops)
     s = length(sent)
     lookup = sent |> Enum.map(&elem(&1, 0)) |> Enum.sort() |> Enum.dedup()
@@ -886,10 +892,33 @@ defmodule Exnode.Archive do
     end
   end
 
-  @doc "Output ids (of `ids`) that have a spend record in an on-chain block. Uses a single `multi_get`."
+  @doc "Output ids (of `ids`) that have a spend record in an on-chain block. Uses the native spent bitset when active, else a single `multi_get`."
   def spent_many(_a, []), do: MapSet.new()
 
-  def spent_many(a, ids) do
+  def spent_many(%__MODULE__{spent_bitset: bs} = a, ids) when bs != nil do
+    Guard.check!(a.kv.guard)
+
+    case SpentBitset.filter_spent(bs, ids) do
+      {:ok, spent_ids} ->
+        base =
+          if MapSet.size(a.overwritten) == 0 do
+            MapSet.new()
+          else
+            Enum.reduce(ids, MapSet.new(), fn id, acc ->
+              if MapSet.member?(a.overwritten, id), do: MapSet.put(acc, id), else: acc
+            end)
+          end
+
+        Enum.reduce(spent_ids, base, &MapSet.put(&2, &1))
+
+      :fallback ->
+        spent_many_kv(a, ids)
+    end
+  end
+
+  def spent_many(a, ids), do: spent_many_kv(a, ids)
+
+  defp spent_many_kv(a, ids) do
     u = ids |> Enum.sort() |> Enum.dedup()
     keys = for id <- u, do: <<id::64>>
     base = MapSet.intersection(a.overwritten, MapSet.new(u))
@@ -1203,15 +1232,21 @@ defmodule Exnode.Archive do
     t_lc = System.monotonic_time(:microsecond)
 
     retain_last? = Keyword.get(opts, :retain_last_commit, true)
+    need_last? = not a.batch.reconnected and retain_last?
+
+    batch_spent =
+      if a.spent_bitset != nil or need_last?,
+        do: for({_, rec} <- a.batch.blocks, id <- rec.undo, do: id),
+        else: []
 
     last_commit =
-      if a.batch.reconnected or not retain_last?,
-        do: nil,
-        else: %{
+      if need_last?,
+        do: %{
           from: a.epoch,
           txids: a.batch.txindex,
-          spent: MapSet.new(for {_, rec} <- a.batch.blocks, id <- rec.undo, do: id)
-        }
+          spent: MapSet.new(batch_spent)
+        },
+        else: nil
 
     count(:commit_last_us, System.monotonic_time(:microsecond) - t_lc)
 
@@ -1221,6 +1256,17 @@ defmodule Exnode.Archive do
 
     a =
       on_swap.(fn ->
+        spent_bitset =
+          case a.spent_bitset do
+            nil ->
+              nil
+
+            bs ->
+              if batch_spent == [] or SpentBitset.set_many(bs, batch_spent) == :ok,
+                do: bs,
+                else: nil
+          end
+
         :atomics.put(a.committed_live, 1, a.tip.height)
         if deferred_segs != [], do: :atomics.put(a.wpruned_live, 1, a.wpruned)
 
@@ -1228,6 +1274,7 @@ defmodule Exnode.Archive do
           a
           | batch: empty_batch(),
             overlay: Overlay.committed(a.overlay, a.next.block - 1),
+            spent_bitset: spent_bitset,
             committed: a.tip,
             committed_next: a.next,
             epoch: a.epoch + 1,
@@ -1285,6 +1332,10 @@ defmodule Exnode.Archive do
     lost = Map.get_lazy(rec, :overwritten, fn -> legacy_overwritten(a, rec) end)
     a = %{a | overwritten: MapSet.union(a.overwritten, MapSet.new(lost))}
     prev = block_record!(a, rec.prev_id)
+
+    if a.spent_bitset != nil and rec.undo != [],
+      do: :ok = SpentBitset.clear_many(a.spent_bitset, rec.undo)
+
     :atomics.put(a.committed_live, 1, prev.height)
 
     a =

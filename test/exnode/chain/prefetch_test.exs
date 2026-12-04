@@ -444,4 +444,84 @@ defmodule Exnode.Chain.PrefetchTest do
              idx
            )
   end
+
+  test "persistent prefetch workers reuse their PIDs and cached segment FDs across blocks", %{
+    tmp_dir: dir
+  } do
+    alias Exnode.Chain.Prefetch
+
+    bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
+
+    n =
+      node(dir, "pool",
+        batch_blocks: 1000,
+        prefetch_depth: 2,
+        commit_at_tip: false,
+        cache_bytes: 0
+      )
+
+    for b <- bs, do: {:ok, :connected} = State.submit_block(n.cs, b)
+    State.commit_now(n.cs)
+
+    cb = fn h -> hd(Enum.at(bs, h - 1).txs).txid end
+    t = fn txid, v -> BB.spend_op_true(txid, v, 50 * @coin) end
+    blocks = chain(List.last(bs).header, 150, for(i <- 1..12, do: [t.(cb.(i), 0)]))
+
+    {:ok, _} = Headers.process_headers(n.hs, Enum.map(blocks, & &1.header))
+    kv = State.peek_archive(n.cs, & &1.kv)
+    for b <- blocks, do: :ok = KV.write(kv, [{:put, :pending, b.header.hash, b.raw}])
+
+    idx = Headers.index(n.hs)
+    entries = for b <- blocks, do: HeaderIndex.lookup(idx, b.header.hash)
+    reader = State.peek_archive(n.cs, &Archive.reader/1)
+    ctx = %{kv: kv, params: @p, idx: idx, current: nil, hint: nil, read_handles: 32}
+
+    pf = Prefetch.start(entries, 2, reader, ctx)
+    initial_pids = pf.busy |> Map.values() |> Enum.map(&elem(&1, 0)) |> MapSet.new()
+    assert MapSet.size(initial_pids) == 2
+
+    # Drain all 12 blocks through the 2-worker pool; workers must never be respawned.
+    drain_one = fn drain_one, pf, entry ->
+      case Prefetch.take(pf, entry, reader, fn _ -> true end) do
+        {:wait, pf} ->
+          receive do
+            {:prefetch_done, tag, res} ->
+              {:ok, pf} = Prefetch.reply(pf, tag, res)
+              drain_one.(drain_one, pf, entry)
+          after
+            10_000 -> flunk("timed out waiting for prefetch_done")
+          end
+
+        {res, pf} ->
+          {res, pf}
+      end
+    end
+
+    {pf, seen_pids, total_opens} =
+      Enum.reduce(entries, {pf, initial_pids, 0}, fn entry, {pf, pids, opens} ->
+        {{:ok, _b, _epoch, _ans, _hist, stats}, pf} = drain_one.(drain_one, pf, entry)
+
+        all_pids =
+          (Map.values(pf.busy) ++ pf.idle)
+          |> Enum.map(&elem(&1, 0))
+          |> Enum.into(pids)
+
+        {pf, all_pids, opens + Map.get(stats, :read_opens, 0)}
+      end)
+
+    # All 12 blocks were served by the exact same 2 persistent workers.
+    assert MapSet.size(seen_pids) == 2
+
+    # Each of the 2 workers opened the single output segment at most once (<= 2 total opens vs 12 previously).
+    assert total_opens <= 2
+
+    # Clean shutdown kills both idle workers and waits for their exit.
+    :ok = Prefetch.stop(pf, wait?: true)
+    for pid <- seen_pids, do: refute(Process.alive?(pid))
+
+    # Idempotent: a second `stop(..., wait?: true)` on the same struct (as in
+    # GenServer `terminate/2` after an earlier `cancel_plan/1`) returns promptly.
+    {us, :ok} = :timer.tc(fn -> Prefetch.stop(pf, wait?: true) end)
+    assert us < 100_000
+  end
 end

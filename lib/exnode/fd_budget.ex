@@ -117,6 +117,30 @@ defmodule Exnode.FdBudget do
       @reserve + max_connections + 1 + @readers * Segments.read_handles() + api() +
         @max_table_files
 
+  @max_prefetch_read_handles 256
+
+  @doc """
+  Segment read handles each persistent prefetch worker may cache. Defaults to
+  `Segments.read_handles/0` (16) when descriptors are tight, scaling up to
+  `#{@max_prefetch_read_handles}` (enough for all mainnet output segments) when
+  the OS limit has surplus beyond `recommended/1`.
+  """
+  def prefetch_read_handles(:infinity, _max_connections, depth) when depth > 0,
+    do: @max_prefetch_read_handles
+
+  def prefetch_read_handles(limit, max_connections, depth)
+      when is_integer(limit) and depth > 0 do
+    surplus = limit - recommended(max_connections)
+
+    if surplus > 0 do
+      min(@max_prefetch_read_handles, Segments.read_handles() + div(surplus, depth))
+    else
+      Segments.read_handles()
+    end
+  end
+
+  def prefetch_read_handles(_limit, _max_connections, _depth), do: Segments.read_handles()
+
   @doc "Concurrent connections each API server (RPC, REST) accepts; more wait, then are closed."
   def api_connections, do: @api_connections
 

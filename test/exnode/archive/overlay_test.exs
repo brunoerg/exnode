@@ -94,17 +94,52 @@ defmodule Exnode.Archive.OverlayTest do
     assert Overlay.lookup(ov, {spent100, 8}) == :spent
     assert Overlay.size(ov) == 5
     assert Overlay.spent_size(ov) == 2
-    assert {:value, {1, 5, packed}} = :queue.peek(ov.gens)
-    assert own?.(packed)
-    assert byte_size(packed) == 4 * (5 + 32) + (5 + 100)
-    assert Overlay.memory(ov) == Overlay.native_bytes(ov) + byte_size(packed) + 64
+    assert Overlay.memory(ov) == Overlay.native_bytes(ov)
   end
 
-  test "the budget bounds real memory: native tables plus the packed queue" do
+  test "spending coins reclaims all memory with zero dead-outpoint retention" do
+    ov = Overlay.new(64 * 1024 * 1024)
+
+    {ov, created_ops} =
+      Enum.reduce(1..20, {ov, []}, fn gen, {ov, acc} ->
+        created =
+          Map.new(1..1_000, fn i ->
+            spk = :crypto.strong_rand_bytes(if rem(i, 3) == 0, do: 34, else: 22)
+            {{:crypto.strong_rand_bytes(32), rem(i, 4)}, %{coin(gen) | script_pubkey: spk}}
+          end)
+
+        ov = Overlay.apply_block(ov, gen, created, [])
+        {ov, Map.keys(created) ++ acc}
+      end)
+
+    ov = Overlay.committed(ov, 20)
+    full_mem = Overlay.memory(ov)
+    assert Overlay.size(ov) == 20_000
+    # Compact slab + 8-byte slots: ~110-120 B/live coin (zero ov.gens queue).
+    assert full_mem / Overlay.size(ov) < 130
+
+    # Spend 90% of the coins and commit: memory drops proportionally instead of
+    # being pinned by dead outpoints.
+    {to_spend, survivors} = Enum.split(created_ops, 18_000)
+    ov = ov |> Overlay.apply_block(21, %{}, to_spend) |> Overlay.committed(21)
+    assert Overlay.size(ov) == 2_000
+    assert Overlay.memory(ov) < full_mem * 0.5
+
+    for op <- survivors do
+      assert {:ok, _} = Overlay.lookup(ov, op)
+    end
+
+    # Spend the remaining 10% and commit with budget 0: drops all memory to 0.
+    ov = %{ov | max: 0} |> Overlay.apply_block(22, %{}, survivors) |> Overlay.committed(22)
+    assert Overlay.size(ov) == 0
+    assert Overlay.memory(ov) == 0
+  end
+
+  test "the budget bounds real memory: compact native slabs and slots" do
     budget = 8 * 1024 * 1024
 
     ov =
-      Enum.reduce(1..60, Overlay.new(budget), fn gen, ov ->
+      Enum.reduce(1..100, Overlay.new(budget), fn gen, ov ->
         created =
           Map.new(1..2_000, fn i ->
             spk = :crypto.strong_rand_bytes(if rem(i, 3) == 0, do: 34, else: 22)
@@ -119,8 +154,8 @@ defmodule Exnode.Archive.OverlayTest do
     # Evicting kept it under budget, and with most of it in use.
     assert Overlay.memory(ov) <= budget
     assert Overlay.memory(ov) >= 0.5 * budget
-    # Much denser than the ETS tables' ~320 bytes per coin.
-    assert Overlay.native_bytes(ov) / Overlay.size(ov) < 200
+    # Compact slabs + 8-byte slots: < 130 B/live coin (vs ~380 B/coin previously).
+    assert Overlay.native_bytes(ov) / Overlay.size(ov) < 130
   end
 
   test "a malformed packed block is badarg and changes nothing" do
@@ -164,6 +199,129 @@ defmodule Exnode.Archive.OverlayTest do
 
     for _ <- readers, do: assert_receive({:reader, n} when is_integer(n), 10_000)
     assert Overlay.size(ov) == 100_000
+  end
+
+  test "filter_unknown/2 and lookup_many/2 match per-op calls (including >512 batch & duplicates)" do
+    ov = Overlay.new(10_000_000)
+
+    created =
+      Map.new(1..800, fn i ->
+        spk = :crypto.strong_rand_bytes(if rem(i, 3) == 0, do: 34, else: 22)
+        {{<<i::32, 0::224>>, rem(i, 4)}, %{coin(i) | script_pubkey: spk}}
+      end)
+
+    spent = for i <- 801..1000, do: {<<i::32, 0::224>>, 0}
+    unknown = for i <- 1001..1300, do: {<<i::32, 0::224>>, 0}
+
+    ov = Overlay.apply_block(ov, 1, created, spent)
+    hint = Overlay.hint(ov)
+
+    all_ops = Map.keys(created) ++ spent ++ unknown
+    assert Overlay.filter_unknown(hint, []) == []
+    assert Overlay.filter_unknown(hint, all_ops) == unknown
+
+    assert Overlay.lookup_many(ov, []) == {%{}, [], []}
+    {coins_map, spent_list, unknown_list} = Overlay.lookup_many(ov, all_ops)
+    assert map_size(coins_map) == map_size(created)
+
+    for {op, c} <- created do
+      assert Map.fetch!(coins_map, op) == {:ok, c}
+    end
+
+    assert spent_list == spent
+    assert unknown_list == unknown
+
+    # Duplicate outpoints handled safely (fallback path in lookup_many).
+    [first_created | _] = Map.keys(created)
+    [first_spent | _] = spent
+    [first_unknown | _] = unknown
+    dup = [first_created, first_created, first_spent, first_unknown]
+    {dc, ds, du} = Overlay.lookup_many(ov, dup)
+    assert map_size(dc) == 1
+    assert ds == [first_spent]
+    assert du == [first_unknown]
+  end
+
+  test "other processes call filter_unknown/2 concurrently while the owner writes" do
+    ov = Overlay.new(0)
+    hint = Overlay.hint(ov)
+    parent = self()
+
+    readers =
+      for r <- 1..8 do
+        spawn_link(fn ->
+          ops = for i <- 1..2_000, do: {<<i::32, 0::224>>, r}
+
+          unk =
+            Enum.reduce(1..20, 0, fn _, acc -> acc + length(Overlay.filter_unknown(hint, ops)) end)
+
+          send(parent, {:reader, unk})
+        end)
+      end
+
+    ov =
+      Enum.reduce(1..50, ov, fn gen, ov ->
+        created =
+          Map.new(1..1_000, &{{<<&1 + gen * 1_000::32, 0::224>>, rem(&1, 8) + 1}, coin(gen)})
+
+        Overlay.apply_block(ov, gen, created, [])
+      end)
+
+    for _ <- readers, do: assert_receive({:reader, n} when is_integer(n), 10_000)
+    assert Overlay.size(ov) == 50_000
+  end
+
+  test "heap overflow pool exceeds 1,048,576 live spk_len > 34 coins (Bitcoin Stamps / P2PK regression)" do
+    # 1,050,000 coins with 35-byte scripts (> MED_SPK_MAX=34) crosses the old
+    # 1,048,576 (1024*1024) 2-level heap directory ceiling into top[1].
+    ov = Overlay.new(2 * 1024 * 1024 * 1024)
+    spk35 = :binary.copy(<<0x51>>, 35)
+    batch_size = 50_000
+    total_batches = 21
+
+    ov =
+      Enum.reduce(1..total_batches, ov, fn b, ov ->
+        base = (b - 1) * batch_size
+
+        coins_bin =
+          for i <- 0..(batch_size - 1), into: <<>> do
+            id = base + i
+            <<32, id::32, 0::224, 0::32, id::64, 1_000::64, b::32, 0::8, 35::32, spk35::binary>>
+          end
+
+        ov
+        |> Overlay.apply_prepared(%{gen: b, mask: <<>>, coins: coins_bin, n: batch_size})
+        |> Overlay.committed(b)
+      end)
+
+    assert Overlay.size(ov) == 1_050_000
+
+    for id <- [0, 1_023, 1_024, 1_048_575, 1_048_576, 1_049_999] do
+      assert {:ok, %{output_id: ^id, script_pubkey: ^spk35}} =
+               Overlay.lookup(ov, {<<id::32, 0::224>>, 0})
+    end
+
+    # Spend across top[0]/top[1] boundary and re-insert to verify free_ids reuse.
+    ov =
+      ov
+      |> Overlay.apply_block(
+        total_batches + 1,
+        %{
+          {<<2_000_000::32, 0::224>>, 0} => %{coin(2_000_000) | script_pubkey: spk35},
+          {<<2_000_001::32, 0::224>>, 0} => %{coin(2_000_001) | script_pubkey: spk35}
+        },
+        [{<<1_048_575::32, 0::224>>, 0}, {<<1_048_576::32, 0::224>>, 0}]
+      )
+      |> Overlay.committed(total_batches + 1)
+
+    assert Overlay.size(ov) == 1_050_000
+    assert Overlay.lookup(ov, {<<1_048_575::32, 0::224>>, 0}) == :unknown
+    assert Overlay.lookup(ov, {<<1_048_576::32, 0::224>>, 0}) == :unknown
+    assert {:ok, %{output_id: 2_000_000}} = Overlay.lookup(ov, {<<2_000_000::32, 0::224>>, 0})
+    assert {:ok, %{output_id: 2_000_001}} = Overlay.lookup(ov, {<<2_000_001::32, 0::224>>, 0})
+
+    Overlay.close(ov)
+    assert Overlay.native_bytes(ov) == 0
   end
 
   test "clear drops everything" do
@@ -259,25 +417,15 @@ defmodule Exnode.Archive.OverlayModelTest do
       coinbase: false
     }
 
-  # The model: coins op => {gen, coin}; spent mask; queue of {gen, ops};
+  # The model: coins op => {gen, coin}; spent mask; live coin FIFO order;
   # `max` in bytes. The overlay measures its native tables' real memory,
   # which a model cannot predict byte for byte (allocation sizes, slot
   # arrays), so the property runs budgets whose outcome does not depend on
-  # it: 0 (no cache), 1 byte (over budget while anything is queued: every
-  # committed block is evicted) and 1 GB (nothing is). Eviction stopping
-  # part-way through the queue is OverlayTest's eviction test.
+  # it: 0 (no cache), 1 byte (over budget while any committed coin is live:
+  # every committed coin is evicted) and 1 GB (nothing is). Eviction stopping
+  # part-way through the FIFO is OverlayTest's eviction test.
   defp m_new(max),
-    do: %{coins: %{}, spent: MapSet.new(), gens: [], queued: 0, flushed: -1, max: max}
-
-  # A stand-in charge (320 bytes per coin entry, the packed outpoints and 64
-  # bytes per queued block): with the budgets above only its being positive
-  # while anything is queued matters, as for the real overlay.
-  defp m_memory(m) do
-    packed =
-      for {_, ops} <- m.gens, {txid, _} <- ops, reduce: 0, do: (b -> b + 5 + byte_size(txid))
-
-    map_size(m.coins) * 320 + packed + length(m.gens) * 64
-  end
+    do: %{coins: %{}, spent: MapSet.new(), flushed: -1, max: max}
 
   defp m_apply(m, gen, created, spent) do
     m =
@@ -285,35 +433,20 @@ defmodule Exnode.Archive.OverlayModelTest do
         %{m | coins: Map.delete(m.coins, op), spent: MapSet.put(m.spent, op)}
       end)
 
-    m =
-      Enum.reduce(created, m, fn {op, c}, m ->
-        %{m | spent: MapSet.delete(m.spent, op), coins: Map.put(m.coins, op, {gen, c})}
-      end)
-
-    ops = Map.keys(created)
-    %{m | gens: m.gens ++ [{gen, ops}], queued: m.queued + length(ops)}
+    Enum.reduce(created, m, fn {op, c}, m ->
+      %{m | spent: MapSet.delete(m.spent, op), coins: Map.put(m.coins, op, {gen, c})}
+    end)
   end
 
-  defp m_committed(m, gen), do: m_evict(%{m | spent: MapSet.new(), flushed: gen})
+  defp m_committed(m, gen) do
+    m = %{m | spent: MapSet.new(), flushed: gen}
 
-  defp m_evict(m) do
-    case m.gens do
-      [{g, ops} | rest]
-      when g <= m.flushed ->
-        if m_memory(m) > m.max, do: m_evict_first(m, g, ops, rest), else: m
-
-      _ ->
-        m
+    if m.max <= 1 do
+      coins = :maps.filter(fn _op, {g, _c} -> g > gen end, m.coins)
+      %{m | coins: coins}
+    else
+      m
     end
-  end
-
-  defp m_evict_first(m, g, ops, rest) do
-    coins =
-      Enum.reduce(ops, m.coins, fn op, cs ->
-        if match?(%{^op => {^g, _}}, cs), do: Map.delete(cs, op), else: cs
-      end)
-
-    m_evict(%{m | coins: coins, gens: rest, queued: m.queued - length(ops)})
   end
 
   defp m_lookup(m, op) do
@@ -362,8 +495,7 @@ defmodule Exnode.Archive.OverlayModelTest do
                 {Overlay.committed(ov, gen), m_committed(m, gen), top}
 
               {:clear} ->
-                {Overlay.clear(ov), %{m | coins: %{}, spent: MapSet.new(), gens: [], queued: 0},
-                 top}
+                {Overlay.clear(ov), %{m | coins: %{}, spent: MapSet.new()}, top}
             end
 
           for op <- @ops,

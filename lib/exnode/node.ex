@@ -492,6 +492,17 @@ defmodule Exnode.Node do
     ]
 
     runtime_boot_open = :atomics.new(1, [])
+
+    prefetch_depth =
+      Keyword.get(opts, :prefetch_depth, Exnode.Chain.State.default_prefetch_depth())
+
+    max_conn = Keyword.get(opts, :max_connections, Exnode.P2P.Connman.default_max_connections())
+
+    prefetch_read_handles =
+      Keyword.get_lazy(opts, :prefetch_read_handles, fn ->
+        Exnode.FdBudget.prefetch_read_handles(budget.limit, max_conn, prefetch_depth)
+      end)
+
     mempool_activity = :atomics.new(1, signed: false)
 
     runtime_spec =
@@ -552,8 +563,8 @@ defmodule Exnode.Node do
                 :snapshot_every_commits,
                 ChainState.default_snapshot_every_commits()
               ),
-            prefetch_depth:
-              Keyword.get(opts, :prefetch_depth, Exnode.Chain.State.default_prefetch_depth()),
+            prefetch_depth: prefetch_depth,
+            prefetch_read_handles: prefetch_read_handles,
             mempool: n.mempool,
             mempool_activity: mempool_activity,
             cache_bytes: Keyword.get(opts, :cache_bytes, 450 * 1024 * 1024),
