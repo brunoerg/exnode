@@ -41,6 +41,7 @@ defmodule Exnode.Chain.State do
     Headers,
     Outcome,
     Prefetch,
+    Provenance,
     Quarantine,
     Telemetry,
     View
@@ -51,9 +52,8 @@ defmodule Exnode.Chain.State do
   alias Exnode.Crypto.Hash
   alias Exnode.StorageError
   alias Exnode.Store.{Guard, KV, Snapshot}
-  alias Exnode.Validation.AssumeValid
   alias Exnode.Validation.Block, as: BlockRules
-  alias Exnode.Validation.{Connect, ScriptExec, Scripts}
+  alias Exnode.Validation.{Connect, Milestone, Policy, ScriptExec, Scripts}
 
   @batch_blocks 1024
   @batch_bytes 64 * 1024 * 1024
@@ -82,6 +82,7 @@ defmodule Exnode.Chain.State do
     :exec,
     :exec_private,
     :assume_valid,
+    :policy,
     :rule_override,
     :test_script_hook,
     :test_archive_hook,
@@ -125,6 +126,8 @@ defmodule Exnode.Chain.State do
     catch_up_chunk: 128,
     commit_at_tip: true,
     checked: MapSet.new(),
+    authenticated: MapSet.new(),
+    provenance: nil,
     activation_step: @activation_step,
     turn_ms: @turn_ms,
     pipeline_depth: @pipeline_depth,
@@ -157,6 +160,7 @@ defmodule Exnode.Chain.State do
     o = %{
       checked: Keyword.get(opts, :checked),
       contextual: Keyword.get(opts, :contextual),
+      authenticated: Keyword.get(opts, :authenticated),
       defer: Keyword.get(opts, :defer, false),
       requested: Keyword.get(opts, :requested, false),
       source: Keyword.get(opts, :source)
@@ -169,14 +173,15 @@ defmodule Exnode.Chain.State do
   Deferred IBD submission of an already-checked raw block: sends only
   `header` and `raw` (not the multi-MB decoded `%Block{}` struct tree) so
   `Chain.State` avoids copying and GC-scanning decoded blocks on receipt.
-  `opts` must include `:checked` and (when `:checked == :ok`) `:contextual`
-  as `{prev_hash, :ok | {:error, reason}}`.
+  `opts` must include `:checked` (and `:contextual` when `:checked == :ok`)
+  or `:authenticated` (for milestone blocks).
   """
   def submit_raw_block(server, %Exnode.Codec.Header{} = header, raw, opts \\ [])
       when is_binary(raw) do
     o = %{
-      checked: Keyword.fetch!(opts, :checked),
+      checked: Keyword.get(opts, :checked),
       contextual: Keyword.get(opts, :contextual),
+      authenticated: Keyword.get(opts, :authenticated),
       defer: true,
       requested: Keyword.get(opts, :requested, false),
       source: Keyword.get(opts, :source)
@@ -190,8 +195,10 @@ defmodule Exnode.Chain.State do
   end
 
   @doc """
-  Cheap P2P preflight before parallel CheckBlock: `:check`, or the duplicate,
-  quarantine, header-error or storage-gate reply submission would return.
+  Cheap P2P preflight before parallel `CheckBlock` or `authenticate_block`:
+  returns `:check` (full validation), `{:authenticate, prev, check_witness?}`
+  (milestone authentication), or the duplicate/quarantine/header-error/storage-gate
+  reply submission would return.
   """
   def precheck_block(server, header, requested),
     do: GenServer.call(server, {:precheck_block, header, requested}, :infinity)
@@ -207,6 +214,36 @@ defmodule Exnode.Chain.State do
         p,
         Keyword.put(opts, :signet_check, &Exnode.Validation.Signet.check(&1, p))
       )
+
+  @doc """
+  Milestone block authentication for `b` (PoW, structural safety, Merkle root,
+  CVE-2012-2459 / 64-byte leaf ambiguity, and witness commitment), run by the
+  caller in parallel before submission.
+
+  When `check_witness: false` (opt-in `--prune-witness` + `MSG_BLOCK` mode),
+  witness commitment verification is skipped only when the block carries no
+  witness data; blocks arriving with witness data still verify it.
+  """
+  def authenticate_block(%Block{} = b, prev, p, opts \\ []) do
+    check_witness =
+      if Keyword.get(opts, :witness_checked, false) do
+        false
+      else
+        Keyword.get(opts, :check_witness, true) or Enum.any?(b.txs, & &1.has_witness)
+      end
+
+    BlockRules.authenticate_block(b, prev, p,
+      check_pow: Keyword.get(opts, :check_pow, true),
+      check_merkle: Keyword.get(opts, :check_merkle, true),
+      check_witness: check_witness
+    )
+  end
+
+  @doc "Returns the durable canonical validation provenance map."
+  def provenance(server), do: GenServer.call(server, :provenance, 5_000)
+
+  @doc "Returns the active `Exnode.Validation.Policy`."
+  def sync_policy(server), do: GenServer.call(server, :sync_policy, 5_000)
 
   @doc """
   Prefetch counters since start (tests, diagnostics): blocks whose answers
@@ -249,6 +286,7 @@ defmodule Exnode.Chain.State do
   defdelegate reader(server), to: View
   defdelegate view_committed(view), to: View
   defdelegate view_halted(view), to: View
+  defdelegate view_policy(view), to: View
   defdelegate view_tip(view), to: View
   defdelegate view_ibd?(view, idx, now, params), to: View
   defdelegate view_have?(view, hash), to: View
@@ -355,7 +393,7 @@ defmodule Exnode.Chain.State do
         [
           max: opts[:segment_max],
           cache_bytes: opts[:cache_bytes],
-          prune_keep: if(opts[:prune_witness], do: Keyword.get(opts, :prune_keep, 288)),
+          prune_keep: if(opts[:prune_witness], do: opts[:prune_keep] || 288),
           segwit_height: p.segwit_height,
           strict_clean: strict_clean?,
           defer_prune: snapshots?
@@ -401,6 +439,33 @@ defmodule Exnode.Chain.State do
 
     view = View.new(kv, opts[:name])
 
+    policy = Policy.new(opts, p)
+    View.put_policy(view, policy)
+    provenance = Provenance.load(kv)
+
+    if policy.sync_mode == :milestone do
+      if policy.milestone_skip_witness do
+        cutoff = max(policy.milestone.height - policy.prune_keep, 0)
+
+        Logger.info(
+          "milestone synchronization enabled: milestone=#{Milestone.format(policy.milestone)} " <>
+            "(opt-in MSG_BLOCK witness-skip mode active for authenticated ancestors at height <= #{cutoff}; " <>
+            "last #{policy.prune_keep} block(s) before milestone retain full witness verification)"
+        )
+      else
+        Logger.info(
+          "milestone synchronization enabled: milestone=#{Milestone.format(policy.milestone)} " <>
+            "(historical consensus validation bypassed only for authenticated ancestors on the best header chain)"
+        )
+      end
+    else
+      if msg = Provenance.warning(provenance) do
+        Logger.warning(
+          "#{msg} Starting in :full mode validates new blocks beyond tip without retroactively validating historical blocks."
+        )
+      end
+    end
+
     st = %__MODULE__{
       p: p,
       headers: headers,
@@ -414,7 +479,9 @@ defmodule Exnode.Chain.State do
       view: view,
       exec: exec,
       exec_private: private && {exec, private},
-      assume_valid: AssumeValid.resolve(Keyword.get(opts, :assume_valid), p),
+      assume_valid: policy.assume_valid,
+      policy: policy,
+      provenance: provenance,
       rule_override: Keyword.get(opts, :rule_override),
       test_skip_scripts: Keyword.get(opts, :test_skip_scripts, false),
       test_script_hook: Keyword.get(opts, :test_script_hook),
@@ -552,6 +619,8 @@ defmodule Exnode.Chain.State do
 
     retain_last? =
       st.plan != nil and Prefetch.has_epoch?(st.plan.pf, Archive.epoch(st.a))
+
+    extra_ops = [Provenance.encode_op(st.provenance) | extra_ops]
 
     a =
       Archive.flush(st.a, extra_ops,
@@ -794,6 +863,8 @@ defmodule Exnode.Chain.State do
 
   defp do_handle_call(:script_stats, _from, st), do: {:reply, st.script_stats, st}
   defp do_handle_call(:prefetch_stats, _from, st), do: {:reply, st.pf_stats, st}
+  defp do_handle_call(:provenance, _from, st), do: {:reply, st.provenance, st}
+  defp do_handle_call(:sync_policy, _from, st), do: {:reply, st.policy, st}
 
   defp do_handle_call(:work_stats, _from, st) do
     st = Telemetry.take_cs_work(st)
@@ -852,8 +923,16 @@ defmodule Exnode.Chain.State do
   defp do_handle_call({:precheck_block, header, requested}, _from, st) do
     reply =
       case submission_entry(st, header, requested) do
-        {:ok, _, _} -> :check
-        other -> other
+        {:ok, entry, idx} ->
+          if Policy.milestone_eligible?(st.policy, idx, entry) do
+            skip_wit = Policy.skip_witness?(st.policy, idx, entry)
+            {:authenticate, HeaderIndex.prev(idx, entry), not skip_wit}
+          else
+            :check
+          end
+
+        other ->
+          other
       end
 
     {:reply, reply, st}
@@ -1156,13 +1235,37 @@ defmodule Exnode.Chain.State do
 
   defp do_submit(st, %Block{} = b, %{checked: checked} = opts) do
     hash = b.header.hash
+    authenticated = Map.get(opts, :authenticated)
 
     case submission_entry(st, b.header, opts.requested) do
       {:ok, entry, idx} ->
-        case run_submit_checks(b, entry, idx, checked, Map.get(opts, :contextual), st.p) do
+        milestone? = Policy.milestone_eligible?(st.policy, idx, entry)
+        skip_wit? = Policy.skip_witness?(st.policy, idx, entry)
+
+        case run_submit_checks(
+               b,
+               entry,
+               idx,
+               checked,
+               Map.get(opts, :contextual),
+               authenticated,
+               milestone?,
+               skip_wit?,
+               st.p
+             ) do
           :ok ->
             st = hold(st, hash, b)
-            st = %{st | checked: MapSet.put(st.checked, hash)}
+
+            st =
+              if milestone? do
+                %{st | authenticated: MapSet.put(st.authenticated, hash)}
+              else
+                %{
+                  st
+                  | checked: MapSet.put(st.checked, hash),
+                    authenticated: MapSet.put(st.authenticated, hash)
+                }
+              end
 
             if opts.defer do
               st =
@@ -1200,8 +1303,9 @@ defmodule Exnode.Chain.State do
         # A mutated duplicate (e.g. a peer re-sending the current tip with
         # corrupted txs) is rejected back to the caller, never invalidated and
         # never sent to Shadow.Monitor as a consensus rejection.
-        case checked || check_block(b, st.p) do
+        case checked || authenticated || check_block(b, st.p) do
           :ok -> {reply, st}
+          {:ok, _} -> {reply, st}
           {:error, reason} -> {{:error, reason}, st}
         end
 
@@ -1282,7 +1386,33 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp run_submit_checks(b, entry, idx, checked, contextual, p) do
+  defp run_submit_checks(b, entry, idx, _checked, _contextual, authenticated, true, skip_wit?, p) do
+    prev = HeaderIndex.prev(idx, entry)
+    need_witness? = not skip_wit? or (is_list(b.txs) and Enum.any?(b.txs, & &1.has_witness))
+
+    res =
+      case authenticated do
+        {:ok, checked_witness?} when checked_witness? or not need_witness? ->
+          :ok
+
+        :ok when not need_witness? ->
+          :ok
+
+        {:error, _} = err ->
+          err
+
+        _ ->
+          decoded = if b.txs == nil, do: elem(Block.decode_exact(b.raw), 1), else: b
+          authenticate_block(decoded, prev, p, check_witness: not skip_wit?)
+      end
+
+    case res do
+      :ok -> :ok
+      {:error, reason} -> {:error, :check_block, reason}
+    end
+  end
+
+  defp run_submit_checks(b, entry, idx, checked, contextual, _authenticated, false, _skip_wit?, p) do
     case checked || check_block(b, p) do
       :ok ->
         prev = HeaderIndex.prev(idx, entry)
@@ -1573,6 +1703,7 @@ defmodule Exnode.Chain.State do
           kv: st.staging_kv,
           params: st.p,
           idx: idx,
+          policy: st.policy,
           current: current_block(st),
           hint: Archive.overlay_hint(st.a),
           read_handles: st.prefetch_read_handles
@@ -1702,6 +1833,7 @@ defmodule Exnode.Chain.State do
 
     body = if is_binary(block.raw), do: {:raw, block.raw}, else: {:decoded, block}
     %{spent: spent, delta: %{created: created, spent: sp}} = res
+    witness_omitted = Map.get(res, :witness_omitted, false)
     delta = %{created: created, spent: sp}
     height = entry.height
     hook = st.test_archive_prep_hook
@@ -1718,7 +1850,11 @@ defmodule Exnode.Chain.State do
               end
 
             if hook, do: hook.(block)
-            p = Archive.prepare_append(block, height, spent, ids, delta, reader, history)
+
+            p =
+              Archive.prepare_append(block, height, spent, ids, delta, reader, history,
+                witness_omitted: witness_omitted
+              )
 
             {:ok,
              Map.merge(p, %{
@@ -1904,7 +2040,7 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp take_prefetched(st, entry) do
+  defp take_prefetched(st, entry, expected_mode) do
     {result, pf} = Prefetch.take(st.plan.pf, entry, Archive.reader(st.a), admit_fun(st))
     st = put_in(st.plan.pf, pf)
 
@@ -1912,35 +2048,51 @@ defmodule Exnode.Chain.State do
       :wait ->
         {:wait, st}
 
-      {:ok, block, epoch, answers, history, stats} ->
+      {:ok, block, epoch, tagged_answers, history, stats} ->
         st = %{
           st
           | pf_work: Telemetry.add_counts(st.pf_work, stats),
             pf_window: Telemetry.add_counts(st.pf_window, stats)
         }
 
-        if epoch == Archive.epoch(st.a) do
-          {block, answers, history,
-           maybe_clear_last_commit(update_in(st.pf_stats.used, &(&1 + 1)))}
-        else
-          case Archive.revalidate(st.a, epoch, answers, history) do
-            {:ok, answers, history, dropped} ->
-              st =
-                %{
-                  st
-                  | pf_stats: %{
-                      st.pf_stats
-                      | revalidated: st.pf_stats.revalidated + 1,
-                        reval_dropped: st.pf_stats.reval_dropped + dropped
-                    }
-                }
-                |> maybe_clear_last_commit()
+        {pf_mode, answers} = unwrap_prefetch_answers(tagged_answers)
 
-              {block, answers, history, st}
+        cond do
+          pf_mode != expected_mode ->
+            # Validation mode changed (e.g. header reorg away from milestone)
+            # while prefetch was in flight: keep decoded block, discard answers.
+            {block, nil, history,
+             maybe_clear_last_commit(update_in(st.pf_stats.stale, &(&1 + 1)))}
 
-            :stale ->
-              {block, nil, nil, maybe_clear_last_commit(update_in(st.pf_stats.stale, &(&1 + 1)))}
-          end
+          epoch == Archive.epoch(st.a) ->
+            {block, answers, history,
+             maybe_clear_last_commit(update_in(st.pf_stats.used, &(&1 + 1)))}
+
+          true ->
+            reval =
+              if expected_mode == :milestone,
+                do: Archive.revalidate_ids(st.a, epoch, answers, history),
+                else: Archive.revalidate(st.a, epoch, answers, history)
+
+            case reval do
+              {:ok, answers, history, dropped} ->
+                st =
+                  %{
+                    st
+                    | pf_stats: %{
+                        st.pf_stats
+                        | revalidated: st.pf_stats.revalidated + 1,
+                          reval_dropped: st.pf_stats.reval_dropped + dropped
+                      }
+                  }
+                  |> maybe_clear_last_commit()
+
+                {block, answers, history, st}
+
+              :stale ->
+                {block, nil, nil,
+                 maybe_clear_last_commit(update_in(st.pf_stats.stale, &(&1 + 1)))}
+            end
         end
 
       :none ->
@@ -1952,13 +2104,19 @@ defmodule Exnode.Chain.State do
     end
   end
 
+  defp unwrap_prefetch_answers({:ids, answers}), do: {:milestone, answers}
+  defp unwrap_prefetch_answers({:full, answers}), do: {:full, answers}
+  defp unwrap_prefetch_answers(answers) when is_map(answers), do: {:full, answers}
+
   defp prepare_next(st) do
     [entry | rest] = st.plan.todo
     idx = Headers.index(st.headers)
+    block_policy = Policy.for_block(st.policy, idx, entry, st.p)
+    expected_mode = if block_policy == :milestone, do: :milestone, else: :full
 
     loaded =
       try do
-        take_prefetched(st, entry)
+        take_prefetched(st, entry, expected_mode)
       rescue
         e -> {:crash, {:crash, e, __STACKTRACE__}, st}
       catch
@@ -2000,38 +2158,80 @@ defmodule Exnode.Chain.State do
 
         result =
           try do
-            tc = System.monotonic_time(:microsecond)
+            case block_policy do
+              :milestone ->
+                ta = System.monotonic_time(:microsecond)
+                prev = HeaderIndex.prev(idx, entry)
+                skip_wit? = Policy.skip_witness?(st.policy, idx, entry)
 
-            with :ok <- tag_stage(:check_block, unchecked_check_block(st, entry, block)),
-                 _ <- add_us(:perf_checkblock_us, tc),
-                 :ok <-
-                   tag_stage(
-                     :contextual,
-                     unchecked_contextual_check_block(st, entry, block, idx)
-                   ),
-                 :ok <- tag_stage(:connect, override(st, block, entry)),
-                 _ <-
-                   Process.put(
-                     :perf_rules_us,
-                     (Process.get(:perf_rules_us) || 0) + System.monotonic_time(:microsecond) - tc
-                   ) do
-              scripts =
-                not st.test_skip_scripts and
-                  AssumeValid.decide(st.assume_valid, idx, entry, st.p) != :skip
+                with :ok <-
+                       tag_stage(
+                         :check_block,
+                         unchecked_authenticate_block(st, entry, block, prev, skip_wit?)
+                       ),
+                     _ <- add_us(:perf_auth_us, ta),
+                     :ok <- tag_stage(:connect, override(st, block, entry)),
+                     _ <-
+                       Process.put(
+                         :perf_rules_us,
+                         (Process.get(:perf_rules_us) || 0) + System.monotonic_time(:microsecond) -
+                           ta
+                       ) do
+                  opts =
+                    [view: view, committed_ids: answers] ++
+                      if(archived, do: [], else: [base_out: spec_out])
 
-              opts =
-                [scripts: if(scripts, do: :defer, else: false), view: view, committed: answers] ++
-                  if(archived, do: [], else: [base_out: spec_out])
+                  trec = System.monotonic_time(:microsecond)
 
-              tconn = System.monotonic_time(:microsecond)
-              r = tag_stage(:connect, Connect.connect_block(st.a, block, entry, st.p, idx, opts))
+                  r =
+                    case Connect.reconstruct_block(st.a, block, entry, st.p, idx, opts) do
+                      {:ok, res} -> {:ok, Map.put(res, :witness_omitted, skip_wit?)}
+                      other -> tag_stage(:connect, other)
+                    end
 
-              Process.put(
-                :perf_connect_us,
-                (Process.get(:perf_connect_us) || 0) + System.monotonic_time(:microsecond) - tconn
-              )
+                  add_us(:perf_reconstruct_us, trec)
+                  r
+                end
 
-              r
+              {:full, scripts: scripts_opt, reason: _} ->
+                tc = System.monotonic_time(:microsecond)
+
+                with :ok <- tag_stage(:check_block, unchecked_check_block(st, entry, block)),
+                     _ <- add_us(:perf_checkblock_us, tc),
+                     :ok <-
+                       tag_stage(
+                         :contextual,
+                         unchecked_contextual_check_block(st, entry, block, idx)
+                       ),
+                     :ok <- tag_stage(:connect, override(st, block, entry)),
+                     _ <-
+                       Process.put(
+                         :perf_rules_us,
+                         (Process.get(:perf_rules_us) || 0) + System.monotonic_time(:microsecond) -
+                           tc
+                       ) do
+                  scripts = if st.test_skip_scripts, do: false, else: scripts_opt
+
+                  opts =
+                    [scripts: scripts, view: view, committed: answers] ++
+                      if(archived, do: [], else: [base_out: spec_out])
+
+                  tconn = System.monotonic_time(:microsecond)
+
+                  r =
+                    tag_stage(
+                      :connect,
+                      Connect.connect_block(st.a, block, entry, st.p, idx, opts)
+                    )
+
+                  Process.put(
+                    :perf_connect_us,
+                    (Process.get(:perf_connect_us) || 0) + System.monotonic_time(:microsecond) -
+                      tconn
+                  )
+
+                  r
+                end
             end
           rescue
             e -> {:crash, e, __STACKTRACE__}
@@ -2043,8 +2243,19 @@ defmodule Exnode.Chain.State do
         rules_us = Process.delete(:perf_rules_us) || 0
         connect_us = Process.delete(:perf_connect_us) || 0
         checkblock = Process.delete(:perf_checkblock_us) || 0
-        Telemetry.record_validation_window(checkblock, rules_us, connect_us)
-        st = update_pstats(st, %{prep_rules_us: rules_us, prep_connect_us: connect_us})
+        auth_us = Process.delete(:perf_auth_us) || 0
+        reconstruct_us = Process.delete(:perf_reconstruct_us) || 0
+
+        Telemetry.record_validation_window(checkblock, rules_us, connect_us,
+          auth_us: auth_us,
+          reconstruct_us: reconstruct_us
+        )
+
+        st =
+          update_pstats(st, %{
+            prep_rules_us: rules_us,
+            prep_connect_us: connect_us + reconstruct_us
+          })
 
         case result do
           {:ok, res} ->
@@ -2098,6 +2309,14 @@ defmodule Exnode.Chain.State do
       :ok
     else
       BlockRules.contextual_check_block(block, HeaderIndex.prev(idx, entry), st.p, idx)
+    end
+  end
+
+  defp unchecked_authenticate_block(st, entry, block, prev, skip_wit?) do
+    if MapSet.member?(st.authenticated, entry.hash) or MapSet.member?(st.checked, entry.hash) do
+      :ok
+    else
+      authenticate_block(block, prev, st.p, check_witness: not skip_wit?)
     end
   end
 
@@ -2525,16 +2744,20 @@ defmodule Exnode.Chain.State do
         end
 
       old = Archive.tip(st.a).hash
+      new_height = Archive.tip(st.a).height - 1
+      provenance = Provenance.trim_above(st.provenance, new_height)
       # Keep active_gen odd across disconnect_tip (including its KV write) because
       # disconnect_tip lowers committed_live/onchain before deleting spend records
       # from KV, so readers must stay out until the whole disconnect completes.
       a =
         View.with_active_mutation(st.view, fn ->
-          {a, _id} = Archive.disconnect_tip(st.a)
+          {a, _id} = Archive.disconnect_tip(st.a, [Provenance.encode_op(provenance)])
           a = note_durable(a, st.durable_epoch)
           View.publish(st.view, a)
           a
         end)
+
+      st = %{st | provenance: provenance}
 
       st = take_snapshot_and_prune(st, a)
       if st.a != a, do: View.put_committed(st.view, st.a)
@@ -2562,7 +2785,8 @@ defmodule Exnode.Chain.State do
             commit: false,
             history: item.history,
             prepared: prepared,
-            unique_txids: unique_txids?(st, entry)
+            unique_txids: unique_txids?(st, entry),
+            witness_omitted: Map.get(res, :witness_omitted, false)
           )
 
         View.put_tip(st.view, Archive.tip(a), Enum.map(block.txs, & &1.txid))
@@ -2610,9 +2834,14 @@ defmodule Exnode.Chain.State do
          scripts_us
        ) do
     Process.put(:perf_scripts_us, (Process.get(:perf_scripts_us) || 0) + scripts_us)
-    st = Telemetry.perf(st, block, item.validate_us, archive_us)
+    mode = Map.get(res, :validation_mode, :full)
+    st = Telemetry.perf(st, block, item.validate_us, archive_us, mode)
     key = if res.scripts_checked, do: :checked, else: :skipped
     st = %{st | script_stats: Map.update!(st.script_stats, key, &(&1 + 1))}
+    provenance =
+      Provenance.record(st.provenance, entry.height, mode, st.policy.milestone,
+        witness_omitted: Map.get(res, :witness_omitted, false)
+      )
     notify(st, {:block_connected, entry.hash, entry.height})
 
     st =
@@ -2636,10 +2865,12 @@ defmodule Exnode.Chain.State do
     st = %{
       st
       | a: a,
+        provenance: provenance,
         blocks: MapSet.delete(st.blocks, entry.hash),
         sources: Map.delete(st.sources, entry.hash),
         disconnected: MapSet.delete(st.disconnected, entry.hash),
         checked: MapSet.delete(st.checked, entry.hash),
+        authenticated: MapSet.delete(st.authenticated, entry.hash),
         uncommitted: [{entry.hash, if(st.monitor, do: block.raw, else: nil)} | st.uncommitted]
     }
 
