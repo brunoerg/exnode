@@ -55,7 +55,7 @@ defmodule Exnode.Chain.Prefetch do
   alias Exnode.Chain.HeaderIndex
   alias Exnode.Codec.Block
   alias Exnode.Store.KV
-  alias Exnode.Validation.Connect
+  alias Exnode.Validation.{Connect, Policy}
 
   # tasks: FIFO of {hash, tag, epoch}; epochs: %{epoch => count};
   # busy: tag => {pid, mref} (workers currently preparing a block);
@@ -267,8 +267,14 @@ defmodule Exnode.Chain.Prefetch do
 
   # Retained bytes of a ready result: the raw block plus its decoded form
   # (about twice the raw size) and the answer map. An approximation.
-  defp result_bytes({:ok, %Block{raw: raw}, _epoch, answers, history, _stats})
+  defp result_bytes({:ok, %Block{raw: raw}, _epoch, {_mode, answers}, history, _stats})
        when is_binary(raw) do
+    h_bytes = if is_map(history), do: 64 * map_size(history.rows), else: 0
+    3 * byte_size(raw) + 160 * map_size(answers) + h_bytes
+  end
+
+  defp result_bytes({:ok, %Block{raw: raw}, _epoch, answers, history, _stats})
+       when is_binary(raw) and is_map(answers) do
     h_bytes = if is_map(history), do: 64 * map_size(history.rows), else: 0
     3 * byte_size(raw) + 160 * map_size(answers) + h_bytes
   end
@@ -281,7 +287,8 @@ defmodule Exnode.Chain.Prefetch do
 
     with %Block{} = b <- load(ctx, entry.hash) do
       prev = HeaderIndex.prev(ctx.idx, entry)
-      ops = Connect.lookup_ops(b, entry, prev, ctx.params, ctx.idx)
+      milestone? = ctx[:policy] != nil and Policy.milestone_eligible?(ctx.policy, ctx.idx, entry)
+
       # The committed txindex rows of the block's own txids serve its append
       # (where Core enforces BIP30 the BIP30 outpoints read them anyway). On a
       # linear archive below the BIP34-implies-BIP30 limit, no txid in a valid
@@ -292,14 +299,23 @@ defmodule Exnode.Chain.Prefetch do
            do: :unique,
            else: for(tx <- b.txs, do: tx.txid)
 
-      {answers, filter, history} = Archive.prefetch_block(reader, ops, Map.get(ctx, :hint), txids)
+      {tagged_answers, filter, history} =
+        if milestone? do
+          ops = Connect.input_ops(b)
+          {answers, filter, history} = Archive.prefetch_block_ids(reader, ops, Map.get(ctx, :hint), txids)
+          {{:ids, answers}, filter, history}
+        else
+          ops = Connect.lookup_ops(b, entry, prev, ctx.params, ctx.idx)
+          {answers, filter, history} = Archive.prefetch_block(reader, ops, Map.get(ctx, :hint), txids)
+          {{:full, answers}, filter, history}
+        end
 
       stats =
         filter
         |> Map.merge(Archive.take_stats())
         |> Map.put(:worker_us, System.monotonic_time(:microsecond) - t0)
 
-      {:ok, b, Archive.epoch(reader), answers, history, stats}
+      {:ok, b, Archive.epoch(reader), tagged_answers, history, stats}
     else
       _ -> :none
     end

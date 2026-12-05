@@ -20,6 +20,9 @@ defmodule Exnode.CLI do
     serve_headers: :boolean,
     status_interval: :integer,
     assumevalid: :string,
+    sync_mode: :string,
+    milestone: :string,
+    milestone_skip_witness: :boolean,
     shadow: :boolean,
     halt_on_divergence: :boolean,
     datadir_cold: :string,
@@ -109,6 +112,9 @@ defmodule Exnode.CLI do
         datadir: datadir,
         serve_headers: Keyword.get(opts, :serve_headers, true),
         assume_valid: opts[:assumevalid],
+        sync_mode: parse_cli_sync_mode(opts[:sync_mode]),
+        milestone: parse_cli_milestone(opts[:milestone]),
+        milestone_skip_witness: Keyword.get(opts, :milestone_skip_witness, false),
         shadow: Keyword.get(opts, :shadow, false),
         halt_on_divergence: Keyword.get(opts, :halt_on_divergence, true),
         datadir_cold: opts[:datadir_cold] && Path.expand(opts[:datadir_cold]),
@@ -334,6 +340,26 @@ defmodule Exnode.CLI do
     |> Enum.uniq()
   end
 
+  defp parse_cli_sync_mode(nil), do: nil
+  defp parse_cli_sync_mode("full"), do: :full
+  defp parse_cli_sync_mode("milestone"), do: :milestone
+
+  defp parse_cli_sync_mode(other),
+    do: fail("invalid --sync-mode #{inspect(other)}; expected full or milestone")
+
+  defp parse_cli_milestone(nil), do: nil
+
+  defp parse_cli_milestone(spec) do
+    case Exnode.Validation.Milestone.parse(spec) do
+      {:ok, ms} ->
+        ms
+
+      {:error, reason} ->
+        fail(
+          "invalid --milestone #{inspect(spec)} (#{inspect(reason)}); expected <64-hex-hash>:<height>"
+        )
+    end
+  end
   defp parse_connect("[" <> rest, default_port) do
     case String.split(rest, "]", parts: 2) do
       [host, ""] when host != "" -> {:ok, {host, default_port}}

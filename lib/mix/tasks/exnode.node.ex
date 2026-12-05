@@ -8,7 +8,12 @@ defmodule Mix.Tasks.Exnode.Node do
 
   Validation options: `--assumevalid <hash>|0`, `--script-workers <n>` (native
   script worker cap; defaults to dirty CPU schedulers minus headroom for chain
-  state NIFs), `--shadow` (cross-check every verdict with Core's engine),
+  state NIFs), `--sync-mode full|milestone`, `--milestone <hash>:<height>`
+  (required when `--sync-mode milestone`), `--milestone-skip-witness` (opt-in
+  `MSG_BLOCK` stripped-witness download for milestone ancestors below
+  `milestone.height - 288`; requires both `--sync-mode milestone` and
+  `--prune-witness`, incompatible with `--shadow`), `--shadow` (cross-check
+  every verdict with Core's engine),
   `--no-halt-on-divergence`.
 
   Service options: `--rpcport <port>` (default: Core's port for the chain),
