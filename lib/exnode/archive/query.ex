@@ -745,4 +745,68 @@ defmodule Exnode.Archive.Query do
       {:ok, raw, block}
     end
   end
+
+  @doc """
+  Computes a deterministic digest of the committed live UTXO set on the
+  selected chain. Iterates `:txindex` in canonical key order, applies BIP30
+  newest-on-chain selection, filters spent/overwritten/unspendable outputs,
+  and hashes `{txid, vout, height, coinbase, value, script_pubkey}` for every
+  unspent output. Intended for state-equivalence verification and tests.
+  """
+  def utxo_digest(%Archive{batch: %{n: n}}) when n > 0,
+    do: raise("utxo_digest/1 with an uncommitted batch; flush first")
+
+  def utxo_digest(%Archive{} = a) do
+    tip = Archive.tip(a)
+
+    {txouts, total_amount, hash_state} =
+      KV.fold_prefix(
+        a.kv,
+        :txindex,
+        "",
+        {0, 0, :crypto.hash_init(:sha256)},
+        fn {txid, bin}, acc ->
+          case Archive.newest_on_chain(a, {:ok, bin}) do
+            nil ->
+              acc
+
+            {block_id, pos, base_out, nout, _base_in} ->
+              [{_, height}] = :ets.lookup(a.onchain, block_id)
+              cb_byte = if pos == 0, do: 1, else: 0
+
+              Enum.reduce(0..(nout - 1)//1, acc, fn vout, {cnt, amt, hst} ->
+                out_id = base_out + vout
+
+                if Archive.spent_on_chain?(a, out_id) do
+                  {cnt, amt, hst}
+                else
+                  {value, spk} = Archive.read_output(a, out_id)
+
+                  if Exnode.Script.unspendable?(spk) do
+                    {cnt, amt, hst}
+                  else
+                    hst =
+                      :crypto.hash_update(hst, [
+                        txid,
+                        <<vout::little-32, height::little-32, cb_byte::8, value::little-64,
+                          byte_size(spk)::little-32>>,
+                        spk
+                      ])
+
+                    {cnt + 1, amt + value, hst}
+                  end
+                end
+              end)
+          end
+        end
+      )
+
+    %{
+      height: tip.height,
+      bestblock: tip.hash,
+      txouts: txouts,
+      total_amount: total_amount,
+      digest: hash_state |> :crypto.hash_final() |> Base.encode16(case: :lower)
+    }
+  end
 end

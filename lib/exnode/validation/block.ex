@@ -21,6 +21,63 @@ defmodule Exnode.Validation.Block do
   @min_witness_commitment 38
 
   @doc """
+  Authenticates a decoded block against its header and structural safety
+  invariants without executing historical consensus rules (scripts, sigops,
+  value/fee ranges, locktime finality, BIP34, weight, Signet solution).
+
+  Used by milestone synchronization before entering state reconstruction:
+  1. header PoW (`check_pow: true`, default)
+  2. transaction Merkle root + CVE-2012-2459 duplicate-subtree check
+  3. 64-byte leaf Merkle ambiguity check (returns `:mutated` rather than
+     invalidating a header)
+  4. structural minimums required for safe archiving (non-empty tx list,
+     first tx coinbase, no extra coinbases, non-empty inputs/outputs)
+  5. witness commitment authentication (`check_witness: true`, default;
+     checks coinbase witness commitment when `height >= p.segwit_height` and
+     rejects unexpected witnesses pre-SegWit)
+  """
+  def authenticate_block(%Block{} = b, prev, %ChainParams{} = p, opts \\ []) do
+    check_pow = Keyword.get(opts, :check_pow, true)
+    check_merkle = Keyword.get(opts, :check_merkle, true)
+    check_witness = Keyword.get(opts, :check_witness, true)
+    height = if prev, do: prev.height + 1, else: 0
+
+    with :ok <- if(check_pow, do: Header.check_block_header(b.header, p), else: :ok),
+         :ok <- if(check_merkle, do: check_merkle_root(b), else: :ok),
+         :ok <- check_structural(b) do
+      if check_witness, do: check_witness_malleation(b, height >= p.segwit_height), else: :ok
+    end
+  end
+
+  defp check_structural(%Block{txs: []}), do: {:error, {:consensus, "bad-blk-length"}}
+
+  defp check_structural(%Block{txs: [cb | rest]} = b) do
+    cond do
+      not Tx.coinbase?(cb) and Enum.any?(b.txs, &(Tx.base_size(&1) == 64)) ->
+        {:error, {:mutated, "bad-txnmrklroot"}}
+
+      not Tx.coinbase?(cb) ->
+        {:error, {:consensus, "bad-cb-missing"}}
+
+      Enum.any?(rest, &Tx.coinbase?/1) ->
+        {:error, {:consensus, "bad-cb-multiple"}}
+
+      true ->
+        check_tx_non_empty(b.txs)
+    end
+  end
+
+  defp check_tx_non_empty(txs) do
+    Enum.find_value(txs, :ok, fn %Tx{inputs: ins, outputs: outs} ->
+      cond do
+        ins == [] -> {:error, {:consensus, "bad-txns-vin-empty"}}
+        outs == [] -> {:error, {:consensus, "bad-txns-vout-empty"}}
+        true -> nil
+      end
+    end)
+  end
+
+  @doc """
   Core `CheckBlock(block, state, params, fCheckPOW, fCheckMerkleRoot)`.
   Signet's `CheckSignetBlockSolution` needs script verification; the caller
   passes it as the `signet_check` option.

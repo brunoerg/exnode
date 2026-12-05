@@ -77,6 +77,18 @@ defmodule Exnode.Chain.View do
   @doc "Active tip from the view (no call into the chain-state process)."
   def view_tip(view), do: :ets.lookup_element(view, :tip, 2)
 
+  @doc "Active `Exnode.Validation.Policy` from the view, or `nil` if unavailable."
+  def view_policy(nil), do: nil
+
+  def view_policy(view) do
+    case :ets.lookup(view, :policy) do
+      [{:policy, policy}] -> policy
+      _ -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
   @doc """
   Lock-free active-chain coin lookup (seqlock): reads the active tip and
   resolves `outpoints` against the published overlay and committed reader
@@ -287,6 +299,12 @@ defmodule Exnode.Chain.View do
   @doc false
   def put_halted(view, halted) do
     :ets.insert(view, {:halted, halted})
+    :ok
+  end
+
+  @doc false
+  def put_policy(view, policy) do
+    :ets.insert(view, {:policy, policy})
     :ok
   end
 

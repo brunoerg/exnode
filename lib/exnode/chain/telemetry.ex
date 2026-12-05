@@ -74,13 +74,18 @@ defmodule Exnode.Chain.Telemetry do
     do: Process.put(:perf_wait, {reason, System.monotonic_time(:microsecond)})
 
   @doc false
-  def record_validation_window(checkblock, rules_us, connect_us) do
+  def record_validation_window(checkblock, rules_us, connect_us, opts \\ []) do
+    auth_us = Keyword.get(opts, :auth_us, 0)
+    reconstruct_us = Keyword.get(opts, :reconstruct_us, 0)
+
     Process.put(
       :perf_vwin,
       add_counts(Process.get(:perf_vwin) || %{}, %{
         checkblock: checkblock,
-        contextual: max(rules_us - checkblock, 0),
-        connect: connect_us
+        contextual: max(rules_us - checkblock - auth_us, 0),
+        auth: auth_us,
+        connect: connect_us,
+        reconstruct: reconstruct_us
       })
     )
   end
@@ -104,11 +109,13 @@ defmodule Exnode.Chain.Telemetry do
   end
 
   @doc false
-  def perf(st, block, validate_us, archive_us) do
+  def perf(st, block, validate_us, archive_us, mode \\ :full) do
     p =
       st.perf ||
         %{
           blocks: 0,
+          milestone_blocks: 0,
+          full_blocks: 0,
           txs: 0,
           inputs: 0,
           validate: 0,
@@ -123,10 +130,14 @@ defmodule Exnode.Chain.Telemetry do
     scripts = Process.delete(:perf_scripts_us) || 0
     resolve = Process.delete(:perf_resolve_us) || 0
     pfwait = Process.delete(:perf_pfwait_us) || 0
+    ms_inc = if mode == :milestone, do: 1, else: 0
+    full_inc = if mode == :milestone, do: 0, else: 1
 
     p = %{
       p
       | blocks: p.blocks + 1,
+        milestone_blocks: p.milestone_blocks + ms_inc,
+        full_blocks: p.full_blocks + full_inc,
         txs: p.txs + length(block.txs),
         inputs: p.inputs + inputs,
         validate: p.validate + validate_us,
@@ -141,6 +152,8 @@ defmodule Exnode.Chain.Telemetry do
       | cs_work:
           add_counts(st.cs_work, %{
             blocks: 1,
+            milestone_blocks: ms_inc,
+            full_blocks: full_inc,
             block_bytes: byte_size(block.raw || <<>>),
             inputs: inputs,
             validate_us: validate_us,
@@ -179,8 +192,10 @@ defmodule Exnode.Chain.Telemetry do
           "skipped #{g.(c, :txindex_skipped)}, hint stale #{g.(c, :txindex_hint_stale)}) overwritten #{ms(g.(c, :append_overwritten_us))}ms " <>
           "record #{ms(g.(c, :append_record_us))}ms overlay #{ms(g.(c, :connect_overlay_us))}ms " <>
           "(spent #{ms(g.(c, :ov_spent_us))}ms created #{ms(g.(c, :ov_created_us))}ms) chain #{ms(g.(c, :connect_chain_us))}ms; " <>
-          "validation: check_block #{ms(g.(v, :checkblock))}ms contextual #{ms(g.(v, :contextual))}ms " <>
-          "connect #{ms(g.(v, :connect))}ms (resolve #{ms(p.resolve)}ms, loop #{ms(g.(v, :txloop))}ms ages #{ms(g.(v, :ages))}ms " <>
+          "validation: mode(ms=#{p.milestone_blocks}, full=#{p.full_blocks}) " <>
+          "auth #{ms(g.(v, :auth))}ms check_block #{ms(g.(v, :checkblock))}ms contextual #{ms(g.(v, :contextual))}ms " <>
+          "connect #{ms(g.(v, :connect))}ms reconstruct #{ms(g.(v, :reconstruct))}ms " <>
+          "(resolve #{ms(p.resolve)}ms, loop #{ms(g.(v, :txloop))}ms ages #{ms(g.(v, :ages))}ms " <>
           "finish #{ms(g.(v, :finish))}ms); " <>
           cs_line(Process.delete(:perf_cs) || %{}, round(secs * 1_000_000), st.gc_probe)
       )
