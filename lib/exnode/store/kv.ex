@@ -127,16 +127,19 @@ defmodule Exnode.Store.KV do
 
       # Cap total memtable RAM across all column families and account it inside
       # the shared block cache. Small-RAM hosts (kv_cache < 1 GiB) stay capped
-      # at 256 MiB; high-RAM IBD profiles scale up to 2 GiB so `:txindex` and
-      # `:spends` flush 256 MiB memtables instead of triggering small L0 flushes.
+      # at 256 MiB; high-RAM IBD profiles scale up to `2 GiB - 1` (erlang-rocksdb's
+      # `new_write_buffer_manager/2` parses the size as a signed 32-bit int, so
+      # `2_147_483_647` is the exact NIF maximum).
+      max_wbm_bytes = 2_147_483_647
+
       default_wbm =
         if ibd_profile? do
-          min(2 * 1024 * 1024 * 1024, max(256 * 1024 * 1024, div(block_cache_bytes, 2)))
+          min(max_wbm_bytes, max(256 * 1024 * 1024, div(block_cache_bytes, 2)))
         else
           min(256 * 1024 * 1024, max(32 * 1024 * 1024, div(block_cache_bytes, 2)))
         end
 
-      wbm_bytes = Keyword.get(opts, :write_buffer_manager_bytes, default_wbm)
+      wbm_bytes = min(Keyword.get(opts, :write_buffer_manager_bytes, default_wbm), max_wbm_bytes)
       {:ok, wbm} = :rocksdb.new_write_buffer_manager(wbm_bytes, cache)
 
       max_bg_cap = if ibd_profile?, do: 12, else: 8

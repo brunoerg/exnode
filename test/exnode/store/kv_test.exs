@@ -289,6 +289,23 @@ defmodule Exnode.Store.KVTest do
     assert KV.get(kv, :spends, <<99::64>>) == {:ok, <<1::32, 0::64>>}
     KV.close(kv)
   end
+
+  test "block_cache_bytes >= 4 GiB clamps write_buffer_manager to INT32_MAX (2 GiB - 1)", %{
+    tmp_dir: dir
+  } do
+    # Regression: erlang-rocksdb's new_write_buffer_manager/2 parses size as a
+    # signed 32-bit int, so 2 GiB (2_147_483_648) raises ArgumentError.
+    {:ok, kv} =
+      KV.open(Path.join(dir, "high_cache"),
+        mode: :canonical,
+        block_cache_bytes: 16 * 1024 * 1024 * 1024,
+        direct_io: false
+      )
+
+    :ok = KV.write(kv, [{:put, :meta, "k", "v"}], sync: true)
+    assert KV.get(kv, :meta, "k") == {:ok, "v"}
+    KV.close(kv)
+  end
 end
 
 defmodule Exnode.Store.KVPackedTest do
