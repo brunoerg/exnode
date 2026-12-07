@@ -302,11 +302,17 @@ defmodule Exnode.Chain.Prefetch do
       {tagged_answers, filter, history} =
         if milestone? do
           ops = Connect.input_ops(b)
-          {answers, filter, history} = Archive.prefetch_block_ids(reader, ops, Map.get(ctx, :hint), txids)
+
+          {answers, filter, history} =
+            Archive.prefetch_block_ids(reader, ops, Map.get(ctx, :hint), txids)
+
           {{:ids, answers}, filter, history}
         else
           ops = Connect.lookup_ops(b, entry, prev, ctx.params, ctx.idx)
-          {answers, filter, history} = Archive.prefetch_block(reader, ops, Map.get(ctx, :hint), txids)
+
+          {answers, filter, history} =
+            Archive.prefetch_block(reader, ops, Map.get(ctx, :hint), txids)
+
           {{:full, answers}, filter, history}
         end
 
@@ -332,15 +338,37 @@ defmodule Exnode.Chain.Prefetch do
   defp load(%{current: %Block{header: %{hash: h}} = b}, h), do: b
 
   defp load(ctx, hash) do
-    case KV.get(ctx.kv, :pending, hash) do
-      {:ok, raw} ->
-        case Block.decode_exact(raw) do
-          {:ok, b} -> b
-          _ -> nil
-        end
+    raw =
+      case Map.get(ctx, :pending_ets) do
+        nil ->
+          nil
 
-      :not_found ->
-        nil
+        ets ->
+          try do
+            case :ets.lookup(ets, hash) do
+              [{_, r}] -> r
+              [] -> nil
+            end
+          rescue
+            ArgumentError -> nil
+          end
+      end
+
+    raw =
+      if is_binary(raw) do
+        raw
+      else
+        case KV.get(ctx.kv, :pending, hash) do
+          {:ok, r} -> r
+          :not_found -> nil
+        end
+      end
+
+    if is_binary(raw) do
+      case Block.decode_exact(raw) do
+        {:ok, b} -> b
+        _ -> nil
+      end
     end
   end
 end

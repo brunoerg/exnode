@@ -66,6 +66,7 @@ defmodule Exnode.Chain.State do
   @activation_step 32
   @pipeline_depth 8
   @pipeline_bytes 256 * 1024 * 1024
+  @pending_memory_bytes 512 * 1024 * 1024
   @turn_ms 50
   @min_blocks_to_keep 288
 
@@ -98,6 +99,10 @@ defmodule Exnode.Chain.State do
     :pf_wait_since,
     :perf,
     :gc_probe,
+    :pending_ets,
+    pending_memory_bytes: 0,
+    pending_mem_bytes: 0,
+    pending_disk: MapSet.new(),
     canonical_headers_count: 0,
     blocks: MapSet.new(),
     script_stats: %{checked: 0, skipped: 0},
@@ -266,6 +271,9 @@ defmodule Exnode.Chain.State do
 
   @doc "Default IBD canonical snapshot cadence in commits (always 1 near tip and on clean shutdown)."
   def default_snapshot_every_commits, do: @snapshot_every_commits
+
+  @doc "Default in-memory pending block budget in split-store mode (512 MiB)."
+  def default_pending_memory_bytes, do: @pending_memory_bytes
 
   @doc "The node's chain-state minimum heap (words, 128 MiB)."
   def default_min_heap_size, do: div(128 * 1024 * 1024, :erlang.system_info(:wordsize))
@@ -466,12 +474,24 @@ defmodule Exnode.Chain.State do
       end
     end
 
+    split? = kv != staging_kv
+
+    pending_memory_bytes =
+      Keyword.get(opts, :pending_memory_bytes, if(split?, do: @pending_memory_bytes, else: 0))
+
+    pending_ets =
+      if pending_memory_bytes > 0,
+        do: :ets.new(:pending_blocks, [:set, :protected, read_concurrency: true]),
+        else: nil
+
     st = %__MODULE__{
       p: p,
       headers: headers,
       a: a,
       kv: kv,
       staging_kv: staging_kv,
+      pending_ets: pending_ets,
+      pending_memory_bytes: pending_memory_bytes,
       guard: guard,
       chain_dir: chain_dir,
       durable_epoch: durable_epoch,
@@ -585,9 +605,84 @@ defmodule Exnode.Chain.State do
   end
 
   defp hold(st, hash, %Block{raw: raw}) do
-    :ok = KV.write(st.staging_kv, [{:put, :pending, hash, raw}], sync: false)
+    st = store_pending(st, hash, raw)
     View.hold(st.view, hash)
     %{st | blocks: MapSet.put(st.blocks, hash), retarget: true} |> received_block(hash)
+  end
+
+  defp store_pending(%__MODULE__{pending_ets: ets} = st, hash, raw)
+       when ets != nil and is_binary(raw) do
+    prev_sz =
+      case :ets.lookup(ets, hash) do
+        [{_, prev_raw}] -> byte_size(prev_raw)
+        [] -> 0
+      end
+
+    next_bytes = st.pending_mem_bytes - prev_sz + byte_size(raw)
+
+    if next_bytes <= st.pending_memory_bytes do
+      :ets.insert(ets, {hash, raw})
+      %{st | pending_mem_bytes: next_bytes}
+    else
+      :ok = KV.write(st.staging_kv, [{:put, :pending, hash, raw}], sync: false)
+      %{st | pending_disk: MapSet.put(st.pending_disk, hash)}
+    end
+  end
+
+  defp store_pending(st, hash, raw) do
+    :ok = KV.write(st.staging_kv, [{:put, :pending, hash, raw}], sync: false)
+    %{st | pending_disk: MapSet.put(st.pending_disk, hash)}
+  end
+
+  defp drop_pending_mem(%__MODULE__{pending_ets: nil} = st, _hash), do: st
+
+  defp drop_pending_mem(%__MODULE__{pending_ets: ets} = st, hash) do
+    case :ets.take(ets, hash) do
+      [{_, raw}] -> %{st | pending_mem_bytes: max(0, st.pending_mem_bytes - byte_size(raw))}
+      [] -> st
+    end
+  end
+
+  defp spill_pending_to_disk(%__MODULE__{pending_ets: nil} = st), do: st
+
+  defp spill_pending_to_disk(%__MODULE__{pending_ets: ets} = st) do
+    entries = :ets.tab2list(ets)
+
+    if entries == [] do
+      st
+    else
+      ops = for {h, raw} <- entries, do: {:put, :pending, h, raw}
+      :ok = KV.write(st.staging_kv, ops, sync: false)
+      :ets.delete_all_objects(ets)
+      disk = Enum.reduce(entries, st.pending_disk, fn {h, _}, acc -> MapSet.put(acc, h) end)
+      %{st | pending_mem_bytes: 0, pending_disk: disk}
+    end
+  end
+
+  defp persist_quarantined_raw(st, hash, block) do
+    raw =
+      case block do
+        %Block{raw: r} when is_binary(r) ->
+          r
+
+        _ ->
+          if st.pending_ets != nil do
+            case :ets.lookup(st.pending_ets, hash) do
+              [{_, r}] -> r
+              [] -> nil
+            end
+          end
+      end
+
+    st = drop_pending_mem(st, hash)
+
+    if is_binary(raw) and Archive.block_id(st.a, hash) == nil and
+         not MapSet.member?(st.pending_disk, hash) do
+      :ok = KV.write(st.staging_kv, [{:put, :pending, hash, raw}], sync: false)
+      %{st | pending_disk: MapSet.put(st.pending_disk, hash)}
+    else
+      st
+    end
   end
 
   # --- batching ------------------------------------------------------------
@@ -596,6 +691,8 @@ defmodule Exnode.Chain.State do
 
   defp commit(st) do
     hashes = Enum.map(st.uncommitted, &elem(&1, 0))
+
+    disk_hashes = Enum.filter(hashes, &MapSet.member?(st.pending_disk, &1))
 
     {extra_ops, new_headers_count} =
       if split_store?(st) do
@@ -614,7 +711,7 @@ defmodule Exnode.Chain.State do
         canonical_header_ops(st, idx, new_entries)
       else
         :ok = Headers.flush(st.headers)
-        {for(h <- hashes, do: {:delete, :pending, h}), st.canonical_headers_count}
+        {for(h <- disk_hashes, do: {:delete, :pending, h}), st.canonical_headers_count}
       end
 
     retain_last? =
@@ -638,13 +735,18 @@ defmodule Exnode.Chain.State do
 
     st = maybe_snapshot_after_commit(st, a)
 
-    if split_store?(st) and hashes != [] do
-      :ok = KV.write(st.staging_kv, for(h <- hashes, do: {:delete, :pending, h}), sync: false)
+    if split_store?(st) and disk_hashes != [] do
+      :ok =
+        KV.write(st.staging_kv, for(h <- disk_hashes, do: {:delete, :pending, h}), sync: false)
     end
+
+    pending_disk =
+      Enum.reduce(disk_hashes, st.pending_disk, fn h, acc -> MapSet.delete(acc, h) end)
 
     %{
       st
       | canonical_headers_count: new_headers_count,
+        pending_disk: pending_disk,
         round_connected: if(st.monitor, do: st.uncommitted ++ st.round_connected, else: []),
         uncommitted: []
     }
@@ -720,10 +822,25 @@ defmodule Exnode.Chain.State do
   end
 
   defp unhold(st, hash) do
-    :ok = KV.write(st.staging_kv, [{:delete, :pending, hash}], sync: false)
+    st = drop_pending_mem(st, hash)
+
+    pending_disk =
+      if MapSet.member?(st.pending_disk, hash) do
+        :ok = KV.write(st.staging_kv, [{:delete, :pending, hash}], sync: false)
+        MapSet.delete(st.pending_disk, hash)
+      else
+        st.pending_disk
+      end
+
     View.unhold(st.view, hash)
     :ets.delete(st.availability, hash)
-    %{st | blocks: MapSet.delete(st.blocks, hash), sources: Map.delete(st.sources, hash)}
+
+    %{
+      st
+      | blocks: MapSet.delete(st.blocks, hash),
+        pending_disk: pending_disk,
+        sources: Map.delete(st.sources, hash)
+    }
   end
 
   defp unhold_failed(st) do
@@ -777,7 +894,8 @@ defmodule Exnode.Chain.State do
         :ok = KV.write(st.staging_kv, for(h <- dropped, do: {:delete, :pending, h}), sync: false)
 
     View.hold_many(st.view, held)
-    st = %{st | blocks: MapSet.new(held)}
+    held_set = MapSet.new(held)
+    st = %{st | blocks: held_set, pending_disk: held_set}
 
     held
     |> Enum.sort_by(fn h ->
@@ -844,14 +962,38 @@ defmodule Exnode.Chain.State do
   end
 
   defp pending_block(st, hash) do
-    case KV.get(st.staging_kv, :pending, hash) do
-      {:ok, raw} ->
-        {:ok, b} = Block.decode_exact(raw)
+    raw =
+      case st.pending_ets do
+        nil ->
+          nil
+
+        ets ->
+          case :ets.lookup(ets, hash) do
+            [{_, r}] -> r
+            [] -> nil
+          end
+      end
+
+    case raw do
+      r when is_binary(r) ->
+        {:ok, b} = Block.decode_exact(r)
         b
 
-      :not_found ->
-        nil
+      nil ->
+        case KV.get(st.staging_kv, :pending, hash) do
+          {:ok, r} ->
+            {:ok, b} = Block.decode_exact(r)
+            b
+
+          :not_found ->
+            nil
+        end
     end
+  end
+
+  defp has_pending_raw?(st, hash) do
+    (st.pending_ets != nil and :ets.member(st.pending_ets, hash)) or
+      KV.get(st.staging_kv, :pending, hash) != :not_found
   end
 
   @impl true
@@ -1006,9 +1148,16 @@ defmodule Exnode.Chain.State do
         id = Archive.block_id(st.a, h)
 
         cond do
-          KV.get(st.staging_kv, :pending, h) != :not_found ->
+          has_pending_raw?(st, h) ->
             View.hold(st.view, h)
-            %{st | blocks: MapSet.put(st.blocks, h)} |> received_block(h)
+
+            pending_disk =
+              if st.pending_ets != nil and :ets.member(st.pending_ets, h),
+                do: st.pending_disk,
+                else: MapSet.put(st.pending_disk, h)
+
+            %{st | blocks: MapSet.put(st.blocks, h), pending_disk: pending_disk}
+            |> received_block(h)
 
           id != nil and not Archive.on_chain?(st.a, id) ->
             %{st | disconnected: MapSet.put(st.disconnected, h)}
@@ -1073,6 +1222,7 @@ defmodule Exnode.Chain.State do
     if clean_reason? and durable_current?(st) and not Guard.faulted?(st.guard) do
       try do
         st = commit(st)
+        st = spill_pending_to_disk(st)
         # On clean shutdown with snapshots enabled, ensure any deferred IBD
         # snapshot or 1-snapshot-deferred witness pruning is captured before close.
         st =
@@ -1287,9 +1437,6 @@ defmodule Exnode.Chain.State do
                 # Durably persist the `:poisoned` mark before staging raw bytes in `:pending`,
                 # so a fault/crash cannot leave an unchecked block in `:pending` without quarantine.
                 st = quarantine_block(st, entry, b, crash)
-
-                if is_binary(b.raw),
-                  do: :ok = KV.write(st.staging_kv, [{:put, :pending, hash, b.raw}], sync: false)
 
                 {{:error, reason}, st}
 
@@ -1703,6 +1850,7 @@ defmodule Exnode.Chain.State do
 
         ctx = %{
           kv: st.staging_kv,
+          pending_ets: st.pending_ets,
           params: st.p,
           idx: idx,
           policy: st.policy,
@@ -2849,6 +2997,7 @@ defmodule Exnode.Chain.State do
         "restarting the chain state from its last commit:\n#{msg}"
     )
 
+    st = spill_pending_to_disk(st)
     poison(st, entry, block, error, msg)
     exit({:shutdown, {:archive_crashed, hex}})
   end
@@ -2890,6 +3039,8 @@ defmodule Exnode.Chain.State do
            )}
         )
       end
+
+    st = drop_pending_mem(st, entry.hash)
 
     st = %{
       st
@@ -2949,7 +3100,25 @@ defmodule Exnode.Chain.State do
     )
 
     st = commit(st)
-    {st, sources} = poison(st, entry, block, error, msg)
+
+    block_for_report =
+      case block do
+        %Block{raw: r} when is_binary(r) ->
+          block
+
+        _ ->
+          if st.pending_ets != nil do
+            case :ets.lookup(st.pending_ets, hash) do
+              [{_, r}] -> %Block{raw: r}
+              [] -> block
+            end
+          else
+            block
+          end
+      end
+
+    {st, sources} = poison(st, entry, block_for_report, error, msg)
+    st = persist_quarantined_raw(st, hash, block_for_report)
 
     %{
       st
