@@ -260,6 +260,35 @@ defmodule Exnode.Store.KVTest do
     assert KV.get(kv, :spends, <<42::64>>) == {:ok, <<1::32, 0::64>>}
     KV.close(kv)
   end
+
+  test "ibd_profile: true opens canonical store cleanly with high-RAM LSM options", %{
+    tmp_dir: dir
+  } do
+    {:ok, kv} =
+      KV.open(Path.join(dir, "ibd_profile"),
+        mode: :canonical,
+        block_cache_bytes: 32 * 1024 * 1024,
+        write_buffer_manager_bytes: 32 * 1024 * 1024,
+        ibd_profile: true,
+        direct_io: false
+      )
+
+    :ok =
+      KV.write(
+        kv,
+        [
+          {:put, :txindex, <<7::256>>, <<1::32, 0::24, 1::24, 0::48, 0::48>>},
+          {:put, :spends, <<99::64>>, <<1::32, 0::64>>}
+        ],
+        sync: true
+      )
+
+    assert :ok = KV.flush(kv, :txindex)
+    assert :ok = KV.flush(kv, :spends)
+    assert KV.get(kv, :txindex, <<7::256>>) == {:ok, <<1::32, 0::24, 1::24, 0::48, 0::48>>}
+    assert KV.get(kv, :spends, <<99::64>>) == {:ok, <<1::32, 0::64>>}
+    KV.close(kv)
+  end
 end
 
 defmodule Exnode.Store.KVPackedTest do

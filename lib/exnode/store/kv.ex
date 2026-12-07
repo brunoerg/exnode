@@ -122,21 +122,31 @@ defmodule Exnode.Store.KV do
       if create?, do: File.mkdir_p!(path)
 
       block_cache_bytes = Keyword.get(opts, :block_cache_bytes, 256 * 1024 * 1024)
+      ibd_profile? = Keyword.get(opts, :ibd_profile, block_cache_bytes >= 1024 * 1024 * 1024)
       {:ok, cache} = :rocksdb.new_cache(:lru, block_cache_bytes)
 
       # Cap total memtable RAM across all column families and account it inside
-      # the shared block cache so 16 GB RAM hosts stay within their KV budget.
-      wbm_bytes =
-        Keyword.get(
-          opts,
-          :write_buffer_manager_bytes,
+      # the shared block cache. Small-RAM hosts (kv_cache < 1 GiB) stay capped
+      # at 256 MiB; high-RAM IBD profiles scale up to 2 GiB so `:txindex` and
+      # `:spends` flush 256 MiB memtables instead of triggering small L0 flushes.
+      default_wbm =
+        if ibd_profile? do
+          min(2 * 1024 * 1024 * 1024, max(256 * 1024 * 1024, div(block_cache_bytes, 2)))
+        else
           min(256 * 1024 * 1024, max(32 * 1024 * 1024, div(block_cache_bytes, 2)))
-        )
+        end
 
+      wbm_bytes = Keyword.get(opts, :write_buffer_manager_bytes, default_wbm)
       {:ok, wbm} = :rocksdb.new_write_buffer_manager(wbm_bytes, cache)
 
+      max_bg_cap = if ibd_profile?, do: 12, else: 8
+
       bg_jobs =
-        Keyword.get(opts, :max_background_jobs, max(4, min(System.schedulers_online(), 8)))
+        Keyword.get(
+          opts,
+          :max_background_jobs,
+          max(4, min(System.schedulers_online(), max_bg_cap))
+        )
 
       direct_io? = Keyword.get_lazy(opts, :direct_io, fn -> direct_io_supported?(path) end)
 
@@ -151,7 +161,8 @@ defmodule Exnode.Store.KV do
           write_buffer_manager: wbm,
           use_direct_io_for_flush_and_compaction: direct_io?,
           max_background_jobs: bg_jobs,
-          max_subcompactions: Keyword.get(opts, :max_subcompactions, 2),
+          max_subcompactions:
+            Keyword.get(opts, :max_subcompactions, if(ibd_profile?, do: 4, else: 2)),
           compaction_readahead_size: 2 * 1024 * 1024,
           paranoid_checks: true,
           bytes_per_sync: 1024 * 1024,
@@ -159,7 +170,8 @@ defmodule Exnode.Store.KV do
         ] ++ mode_db_opts(mode)
 
       cf_descs = [
-        {~c"default", []} | Enum.map(names, &{Atom.to_charlist(&1), cf_options(&1, cache)})
+        {~c"default", []}
+        | Enum.map(names, &{Atom.to_charlist(&1), cf_options(&1, cache, ibd_profile?)})
       ]
 
       deadline =
@@ -320,7 +332,7 @@ defmodule Exnode.Store.KV do
   # (whole-key bloom is ignored on `Seek` without a prefix extractor) omit
   # bloom filters to keep filter memory for `spends` and upper-level `txindex`.
   # Settings only affect new SST files, so existing stores open as is.
-  defp cf_options(cf, cache) do
+  defp cf_options(cf, cache, ibd_profile? \\ false) do
     bloom =
       if cf in [:blocks, :locs, :pending, :scripthash],
         do: [],
@@ -341,11 +353,12 @@ defmodule Exnode.Store.KV do
           format_version: 5
         ]
 
-    {wb_size, max_wb} =
+    {wb_size, max_wb, min_merge} =
       cond do
-        cf in [:txindex, :spends, :pending, :scripthash] -> {64 * 1024 * 1024, 4}
-        cf in [:meta, :poisoned] -> {4 * 1024 * 1024, 2}
-        true -> {16 * 1024 * 1024, 2}
+        ibd_profile? and cf in [:txindex, :spends] -> {256 * 1024 * 1024, 6, 2}
+        cf in [:txindex, :spends, :pending, :scripthash] -> {64 * 1024 * 1024, 4, 1}
+        cf in [:meta, :poisoned] -> {4 * 1024 * 1024, 2, 1}
+        true -> {16 * 1024 * 1024, 2, 1}
       end
 
     hit_opts =
@@ -354,18 +367,29 @@ defmodule Exnode.Store.KV do
         else: []
 
     # High-volume IBD index families (`txindex`, `spends`) use 16 KiB SST data
-    # blocks (4x smaller index blocks in RAM + better LZ4 ratio), 128 MiB SST
-    # files (2x fewer open files/MANIFEST entries), and larger L1 to lower
-    # compaction write amplification.
+    # blocks (4x smaller index blocks in RAM + better LZ4 ratio), larger SST
+    # files, and larger L1 base to cut random-key compaction write amplification.
     lsm_opts =
-      if cf in [:txindex, :spends] do
-        [
-          target_file_size_base: 128 * 1024 * 1024,
-          max_bytes_for_level_base: 512 * 1024 * 1024,
-          level0_file_num_compaction_trigger: 8
-        ]
-      else
-        []
+      cond do
+        ibd_profile? and cf in [:txindex, :spends] ->
+          [
+            target_file_size_base: 256 * 1024 * 1024,
+            max_bytes_for_level_base: 2 * 1024 * 1024 * 1024,
+            level0_file_num_compaction_trigger: 16,
+            level0_slowdown_writes_trigger: 32,
+            level0_stop_writes_trigger: 48,
+            min_write_buffer_number_to_merge: min_merge
+          ]
+
+        cf in [:txindex, :spends] ->
+          [
+            target_file_size_base: 128 * 1024 * 1024,
+            max_bytes_for_level_base: 512 * 1024 * 1024,
+            level0_file_num_compaction_trigger: 8
+          ]
+
+        true ->
+          []
       end
 
     # LZ4 when the RocksDB build has it (liblz4-dev present at build time).
