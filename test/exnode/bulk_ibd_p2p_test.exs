@@ -13,7 +13,7 @@ defmodule Exnode.BulkIBD.P2PTest do
   """
   use Exnode.NodeCase
 
-  alias Exnode.{Archive, ChainParams, Clock, Node}
+  alias Exnode.{Archive, BulkIBD, ChainParams, Clock, Node}
   alias Exnode.BulkIBD.P2P, as: BulkP2P
   alias Exnode.Chain.{Headers, Provenance, State}
   alias Exnode.Replay.Seed
@@ -234,6 +234,7 @@ defmodule Exnode.BulkIBD.P2PTest do
 
     assert {:error, {:receiver_exited, reason}} = Task.await(task, 10_000)
     assert reason in [:killed, :noproc]
+    assert BulkIBD.incomplete?(chain_dir)
   end
 
   test "live P2P SegWit BulkIBD with skip_witness: true uses MSG_BLOCK <= M-prune_keep and hands over for M+1..tip",

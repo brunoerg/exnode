@@ -12,7 +12,12 @@ defmodule Mix.Tasks.Exnode.Node do
   (required when `--sync-mode milestone`), `--milestone-skip-witness` (opt-in
   `MSG_BLOCK` stripped-witness download for milestone ancestors below
   `milestone.height - 288`; requires both `--sync-mode milestone` and
-  `--prune-witness`, incompatible with `--shadow`), `--shadow` (cross-check
+  `--prune-witness`, incompatible with `--shadow`), `--bulk-milestone-ibd`
+  (two-phase parallel P2P bulk milestone ingestion with partitioned C hash-join
+  and RocksDB `SstFileWriter` / `IngestExternalFile` on a fresh datadir, then
+  automatic handover to `Exnode.Node` for `M + 1 .. tip`; requires
+  `--sync-mode milestone` and `--milestone`, incompatible with `--shadow`;
+  optional `--bulk-buckets <pow2>`), `--shadow` (cross-check
   every verdict with Core's engine),
   `--no-halt-on-divergence`.
 

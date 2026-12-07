@@ -153,6 +153,7 @@ defmodule Exnode.BulkIBDTest do
       assert Guard.inspect_lock(bulk_dir) == :clean
       assert Snapshot.latest_valid(bulk_dir) != nil
       refute File.exists?(Path.join(bulk_dir, "bulk_ibd_tmp"))
+      refute BulkIBD.incomplete?(bulk_dir)
 
       bulk = inspect_canonical_store(bulk_dir, p)
 
@@ -393,6 +394,7 @@ defmodule Exnode.BulkIBDTest do
              })
 
     assert Guard.inspect_lock(d1) != :clean
+    assert BulkIBD.incomplete?(d1)
 
     # 2. Cross-block double-spend of cb1:0
     sp1 = BB.spend_op_true(cb1.txid, 0, 4_999_999_000)
@@ -408,6 +410,7 @@ defmodule Exnode.BulkIBDTest do
              })
 
     assert Guard.inspect_lock(d2) != :clean
+    assert BulkIBD.incomplete?(d2)
 
     # 3. Milestone hash mismatch
     d3 = Path.join(dir, "fail_ms")
@@ -416,6 +419,7 @@ defmodule Exnode.BulkIBDTest do
              BulkIBD.ingest_blocks(d3, p, [b1], %{height: 1, hash: :binary.copy(<<0x99>>, 32)})
 
     assert Guard.inspect_lock(d3) != :clean
+    assert BulkIBD.incomplete?(d3)
 
     # 4. Tampered Merkle root
     bad_hdr = %{b1.header | merkle_root: :binary.copy(<<0x11>>, 32)}
@@ -426,6 +430,7 @@ defmodule Exnode.BulkIBDTest do
              BulkIBD.ingest_blocks(d4, p, [bad_b1], %{height: 1, hash: bad_b1.header.hash})
 
     assert Guard.inspect_lock(d4) != :clean
+    assert BulkIBD.incomplete?(d4)
   end
 
   test "BIP30 duplicate txid records exact overwritten outputs and matches Archive utxo_digest",

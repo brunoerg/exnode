@@ -288,6 +288,14 @@ defmodule Exnode.BulkIBD do
   end
 
   @doc """
+  Whether a bulk ingest into `chain_dir` started and never completed (it
+  failed, or the process died). Such a store is partial and has no snapshot
+  to restore from: the datadir must be wiped before starting again.
+  """
+  @spec incomplete?(Path.t()) :: boolean()
+  def incomplete?(chain_dir), do: File.exists?(incomplete_marker(chain_dir))
+
+  @doc """
   Fail-closed cleanup for an aborted Phase 1/2 session: closes open handles and
   removes temporary spool files while retaining `flush.lock`.
   """
@@ -384,6 +392,7 @@ defmodule Exnode.BulkIBD do
         do: File.mkdir_p!(Map.fetch!(dirs, k))
 
     guard = Guard.acquire!(chain_dir, name: "canonical")
+    File.write!(incomplete_marker(chain_dir), "")
 
     kv_opts =
       [mode: :canonical, guard: guard, ibd_profile: true] ++ Keyword.get(opts, :kv_opts, [])
@@ -657,9 +666,12 @@ defmodule Exnode.BulkIBD do
     KV.close(kv)
     Guard.mark_clean_close!(guard)
     Guard.release_clean!(guard)
+    _ = File.rm(incomplete_marker(chain_dir))
     File.rm_rf!(tmp_dir)
     :ok
   end
+
+  defp incomplete_marker(chain_dir), do: Path.join(chain_dir, "bulk_ibd.incomplete")
 
   defp decode_item(%Block{} = b), do: {:ok, b}
 

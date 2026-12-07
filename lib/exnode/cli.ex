@@ -23,6 +23,8 @@ defmodule Exnode.CLI do
     sync_mode: :string,
     milestone: :string,
     milestone_skip_witness: :boolean,
+    bulk_milestone_ibd: :boolean,
+    bulk_buckets: :integer,
     shadow: :boolean,
     halt_on_divergence: :boolean,
     datadir_cold: :string,
@@ -194,6 +196,10 @@ defmodule Exnode.CLI do
       System.halt(1)
     end
 
+    if Keyword.get(opts, :bulk_milestone_ibd, false) do
+      maybe_run_bulk_milestone_ibd(opts, node_opts, params, datadir, chain)
+    end
+
     pid =
       case Supervisor.start_child(Exnode.Supervisor, {Exnode.Node, node_opts}) do
         {:ok, pid} ->
@@ -360,6 +366,77 @@ defmodule Exnode.CLI do
         )
     end
   end
+
+  defp maybe_run_bulk_milestone_ibd(opts, node_opts, params, datadir, chain) do
+    sync_mode = node_opts[:sync_mode]
+    milestone = node_opts[:milestone]
+    skip_wit? = node_opts[:milestone_skip_witness] == true
+    prune_wit? = node_opts[:prune_witness] == true
+
+    cond do
+      sync_mode != :milestone or milestone == nil ->
+        fail(
+          "--bulk-milestone-ibd requires --sync-mode milestone and --milestone <64-hex-hash>:<height>"
+        )
+
+      node_opts[:shadow] == true ->
+        fail("--bulk-milestone-ibd cannot be combined with --shadow")
+
+      skip_wit? and not prune_wit? ->
+        fail("--milestone-skip-witness requires --prune-witness")
+
+      true ->
+        :ok
+    end
+
+    chain_dir = Path.join(datadir, Atom.to_string(chain))
+
+    if Exnode.BulkIBD.incomplete?(chain_dir) do
+      fail(
+        "a previous --bulk-milestone-ibd run at #{chain_dir} did not complete; " <>
+          "its store is partial and cannot be resumed or restored. " <>
+          "Remove #{chain_dir} and run again"
+      )
+    end
+
+    if Exnode.BulkIBD.P2P.eligible?(chain_dir) do
+      cold_dir =
+        case node_opts[:datadir_cold] do
+          nil -> nil
+          d -> Path.join([d, Atom.to_string(chain), "archive"])
+        end
+
+      p2p_opts =
+        [
+          skip_witness: skip_wit?,
+          serve_headers: node_opts[:serve_headers],
+          v2_transport: node_opts[:v2_transport],
+          decode_budget_bytes: node_opts[:decode_budget_bytes],
+          status_file: opts[:status_file],
+          status_interval: Keyword.get(opts, :status_interval, 10_000),
+          kv_opts: [block_cache_bytes: node_opts[:kv_cache_bytes]]
+        ] ++
+          if(cold_dir, do: [cold_dir: cold_dir], else: []) ++
+          if(opts[:bulk_buckets], do: [buckets: opts[:bulk_buckets]], else: []) ++
+          Keyword.take(node_opts, [:connect, :max_connections])
+
+      case Exnode.BulkIBD.P2P.sync(chain_dir, params, milestone, p2p_opts) do
+        {:ok, stats} ->
+          IO.puts(
+            "exnode: bulk milestone IBD complete (#{stats.blocks} blocks, #{stats.txs} txs in " <>
+              "#{Float.round(stats.total_ms / 1000, 2)}s); handing over to Exnode.Node for M+1..tip"
+          )
+
+        {:error, reason} ->
+          fail("bulk milestone IBD failed: #{inspect(reason, limit: 10)}")
+      end
+    else
+      IO.puts(
+        "exnode: --bulk-milestone-ibd: existing store at #{chain_dir}; skipping bulk phase and starting node"
+      )
+    end
+  end
+
   defp parse_connect("[" <> rest, default_port) do
     case String.split(rest, "]", parts: 2) do
       [host, ""] when host != "" -> {:ok, {host, default_port}}
