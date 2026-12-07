@@ -266,7 +266,21 @@ defmodule Exnode.Chain.Prefetch do
   end
 
   # Retained bytes of a ready result: the raw block plus its decoded form
-  # (about twice the raw size) and the answer map. An approximation.
+  # (or compact pre-encoded refc binaries) and the answer map. An approximation.
+  defp result_bytes(
+         {:ok, %Block{txs: nil, raw: raw}, _epoch, {:ids, answers, pre}, history, _stats}
+       )
+       when is_binary(raw) do
+    h_bytes = if is_map(history), do: 64 * map_size(history.rows), else: 0
+    byte_size(raw) + Archive.pre_encode_bytes(pre) + 64 * map_size(answers) + h_bytes
+  end
+
+  defp result_bytes({:ok, %Block{raw: raw}, _epoch, {_mode, answers, pre}, history, _stats})
+       when is_binary(raw) do
+    h_bytes = if is_map(history), do: 64 * map_size(history.rows), else: 0
+    3 * byte_size(raw) + Archive.pre_encode_bytes(pre) + 160 * map_size(answers) + h_bytes
+  end
+
   defp result_bytes({:ok, %Block{raw: raw}, _epoch, {_mode, answers}, history, _stats})
        when is_binary(raw) do
     h_bytes = if is_map(history), do: 64 * map_size(history.rows), else: 0
@@ -281,49 +295,62 @@ defmodule Exnode.Chain.Prefetch do
 
   defp result_bytes(_), do: 0
 
-  # One block: load, decode, committed answers. Any failure gives :none.
+  # One block: load, decode (only if not already pre-encoded), committed answers.
+  # Any failure gives :none.
   defp prepare(reader, entry, ctx) do
     t0 = System.monotonic_time(:microsecond)
+    prev = HeaderIndex.prev(ctx.idx, entry)
+    milestone? = ctx[:policy] != nil and Policy.milestone_eligible?(ctx.policy, ctx.idx, entry)
+    skip_wit? = milestone? and Policy.skip_witness?(ctx.policy, ctx.idx, entry)
+    keep_decoded? = Map.get(ctx, :keep_decoded, false)
 
-    with %Block{} = b <- load(ctx, entry.hash) do
-      prev = HeaderIndex.prev(ctx.idx, entry)
-      milestone? = ctx[:policy] != nil and Policy.milestone_eligible?(ctx.policy, ctx.idx, entry)
+    unique_txids? =
+      Archive.linear?(reader) and Connect.bip34_unique_txids?(entry, prev, ctx.params, ctx.idx)
 
-      # The committed txindex rows of the block's own txids serve its append
-      # (where Core enforces BIP30 the BIP30 outpoints read them anyway). On a
-      # linear archive below the BIP34-implies-BIP30 limit, no txid in a valid
-      # block can already exist in `:txindex`, so skip reading them.
-      txids =
-        if Archive.linear?(reader) and
-             Connect.bip34_unique_txids?(entry, prev, ctx.params, ctx.idx),
-           do: :unique,
-           else: for(tx <- b.txs, do: tx.txid)
+    case load_block_or_pre(ctx, entry.hash, milestone? and not keep_decoded?, skip_wit?) do
+      {:compact, %Block{} = b, pre} ->
+        txids = if unique_txids?, do: :unique, else: Connect.txids_from_shapes(pre.tx_shapes_bin)
+        ops = Connect.input_ops_from_compact(pre.compact_txs)
 
-      {tagged_answers, filter, history} =
-        if milestone? do
-          ops = Connect.input_ops(b)
+        {answers, filter, history} =
+          Archive.prefetch_block_ids(reader, ops, Map.get(ctx, :hint), txids)
 
-          {answers, filter, history} =
-            Archive.prefetch_block_ids(reader, ops, Map.get(ctx, :hint), txids)
+        stats =
+          filter
+          |> Map.merge(Archive.take_stats())
+          |> Map.put(:worker_us, System.monotonic_time(:microsecond) - t0)
 
-          {{:ids, answers}, filter, history}
-        else
-          ops = Connect.lookup_ops(b, entry, prev, ctx.params, ctx.idx)
+        {:ok, b, Archive.epoch(reader), {:ids, answers, pre}, history, stats}
 
-          {answers, filter, history} =
-            Archive.prefetch_block(reader, ops, Map.get(ctx, :hint), txids)
+      {:decoded, %Block{} = b, pre} ->
+        txids = if unique_txids?, do: :unique, else: for(tx <- b.txs, do: tx.txid)
 
-          {{:full, answers}, filter, history}
-        end
+        {tagged_answers, filter, history} =
+          if milestone? do
+            ops = Connect.input_ops(b)
 
-      stats =
-        filter
-        |> Map.merge(Archive.take_stats())
-        |> Map.put(:worker_us, System.monotonic_time(:microsecond) - t0)
+            {answers, filter, history} =
+              Archive.prefetch_block_ids(reader, ops, Map.get(ctx, :hint), txids)
 
-      {:ok, b, Archive.epoch(reader), tagged_answers, history, stats}
-    else
-      _ -> :none
+            {{:ids, answers, pre}, filter, history}
+          else
+            ops = Connect.lookup_ops(b, entry, prev, ctx.params, ctx.idx)
+
+            {answers, filter, history} =
+              Archive.prefetch_block(reader, ops, Map.get(ctx, :hint), txids)
+
+            {{:full, answers, pre}, filter, history}
+          end
+
+        stats =
+          filter
+          |> Map.merge(Archive.take_stats())
+          |> Map.put(:worker_us, System.monotonic_time(:microsecond) - t0)
+
+        {:ok, b, Archive.epoch(reader), tagged_answers, history, stats}
+
+      :none ->
+        :none
     end
   rescue
     e in [Exnode.StorageError, Exnode.Store.KV.Error] ->
@@ -335,40 +362,71 @@ defmodule Exnode.Chain.Prefetch do
     _, _ -> :none
   end
 
-  defp load(%{current: %Block{header: %{hash: h}} = b}, h), do: b
+  defp load_block_or_pre(
+         %{current: %Block{header: %{hash: h}, txs: txs} = b},
+         h,
+         compact?,
+         skip_wit?
+       )
+       when is_list(txs) do
+    pre = Archive.pre_encode_block(b, witness_omitted: skip_wit?)
 
-  defp load(ctx, hash) do
-    raw =
+    if compact?,
+      do: {:compact, %Block{header: b.header, txs: nil, raw: b.raw}, pre},
+      else: {:decoded, b, pre}
+  end
+
+  defp load_block_or_pre(ctx, hash, compact?, skip_wit?) do
+    {raw, pre} =
       case Map.get(ctx, :pending_ets) do
         nil ->
-          nil
+          {nil, nil}
 
         ets ->
           try do
             case :ets.lookup(ets, hash) do
-              [{_, r}] -> r
-              [] -> nil
+              [{_, r, p}] -> {r, p}
+              [{_, r}] -> {r, nil}
+              [] -> {nil, nil}
             end
           rescue
-            ArgumentError -> nil
+            ArgumentError -> {nil, nil}
           end
       end
 
-    raw =
+    {raw, pre} =
       if is_binary(raw) do
-        raw
+        {raw, pre}
       else
         case KV.get(ctx.kv, :pending, hash) do
-          {:ok, r} -> r
-          :not_found -> nil
+          {:ok, r} -> {r, nil}
+          :not_found -> {nil, nil}
         end
       end
 
-    if is_binary(raw) do
-      case Block.decode_exact(raw) do
-        {:ok, b} -> b
-        _ -> nil
-      end
+    cond do
+      not is_binary(raw) ->
+        :none
+
+      compact? and Archive.pre_compatible?(pre, skip_wit?) ->
+        # Zero Block.decode_exact! Pre-encoded once in DecodeSup worker.
+        {:compact, %Block{header: pre.header, txs: nil, raw: raw}, pre}
+
+      true ->
+        case Block.decode_exact(raw) do
+          {:ok, b} ->
+            pre =
+              if Archive.pre_compatible?(pre, skip_wit?),
+                do: pre,
+                else: Archive.pre_encode_block(b, witness_omitted: skip_wit?)
+
+            if compact?,
+              do: {:compact, %Block{header: b.header, txs: nil, raw: raw}, pre},
+              else: {:decoded, b, pre}
+
+          _ ->
+            :none
+        end
     end
   end
 end

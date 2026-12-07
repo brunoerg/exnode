@@ -111,4 +111,92 @@ defmodule Exnode.Chain.PendingStoreTest do
     assert KV.fold_keys(staging_kv2, :pending, <<>>, 0, fn _, c -> c + 1 end) == 0
     :ok = stop_supervised!(name2)
   end
+
+  test "pre_encode_block + prepare_append(pre:) matches full encode byte-for-byte across unaligned bases and witness modes" do
+    p = ChainParams.get(:regtest)
+    {blocks, _} = SpendChain.build(p.genesis.header, 108)
+    # Block 105 has coinbase + segwit spend tx (multi-tx, witness-bearing).
+    blk = Enum.at(blocks, 104)
+    n_non_cb_ins = blk.txs |> tl() |> Enum.reduce(0, &(&2 + length(&1.inputs)))
+    spent = Enum.to_list(1000..(1000 + n_non_cb_ins - 1)//1)
+
+    for {base_out, base_in} <- [{0, 0}, {63, 63}, {64, 65}, {127, 191}],
+        wo <- [false, true] do
+      ids = %{block: 105, out: base_out, inp: base_in}
+      pre = Exnode.Archive.pre_encode_block(blk, witness_omitted: wo)
+
+      p_ref =
+        Exnode.Archive.prepare_append(blk, 105, spent, ids, nil, nil, nil, witness_omitted: wo)
+
+      min_blk = %Exnode.Codec.Block{header: blk.header, txs: nil, raw: nil}
+
+      p_pre =
+        Exnode.Archive.prepare_append(min_blk, 105, spent, ids, nil, nil, nil,
+          witness_omitted: wo,
+          pre: pre
+        )
+
+      assert Map.delete(p_pre, :prepare_us) == Map.delete(p_ref, :prepare_us)
+    end
+  end
+
+  test "submit_raw_block with pre_encode_block achieves single-decode milestone sync byte-identical to full sync",
+       %{tmp_dir: dir} do
+    p = ChainParams.get(:regtest)
+    {blocks, _} = SpendChain.build(p.genesis.header, 120)
+    ms_block = Enum.at(blocks, 114)
+
+    %{name: name_full, n: nf} = TestNode.start(Path.join(dir, "full"), assume_valid: "0")
+
+    {:ok, _} =
+      Headers.process_headers(nf.headers, Enum.map(blocks, & &1.header), min_pow_checked: true)
+
+    for b <- blocks,
+        do: {:ok, _} = State.submit_block(nf.chain_state, b, defer: true, requested: true)
+
+    last_h = List.last(blocks).header.hash
+    wait_until(fn -> State.tip(nf.chain_state).hash == last_h end, 15_000)
+    :ok = State.commit_now(nf.chain_state)
+    utxo_full = State.with_archive(nf.chain_state, &Exnode.Archive.utxo_digest/1)
+    :ok = stop_supervised!(name_full)
+
+    %{name: name_ms, n: nm} =
+      TestNode.start(Path.join(dir, "ms"),
+        assume_valid: "0",
+        sync_mode: :milestone,
+        milestone: %{height: 115, hash: ms_block.header.hash}
+      )
+
+    {:ok, _} =
+      Headers.process_headers(nm.headers, Enum.map(blocks, & &1.header), min_pow_checked: true)
+
+    for {b, h} <- Enum.with_index(blocks, 1) do
+      pre = Exnode.Archive.pre_encode_block(b, witness_omitted: false)
+
+      if h <= 115 do
+        {:ok, :stored} =
+          State.submit_raw_block(nm.chain_state, b.header, b.raw,
+            authenticated: {:ok, true},
+            pre: pre,
+            requested: true
+          )
+      else
+        {:ok, :stored} =
+          State.submit_raw_block(nm.chain_state, b.header, b.raw,
+            checked: :ok,
+            pre: pre,
+            requested: true
+          )
+      end
+    end
+
+    wait_until(fn -> State.tip(nm.chain_state).hash == last_h end, 15_000)
+    :ok = State.commit_now(nm.chain_state)
+    utxo_ms = State.with_archive(nm.chain_state, &Exnode.Archive.utxo_digest/1)
+    assert utxo_ms == utxo_full
+
+    staging_kv = Runtime.staging_kv(name_ms)
+    assert KV.fold_keys(staging_kv, :pending, <<>>, 0, fn _, c -> c + 1 end) == 0
+    :ok = stop_supervised!(name_ms)
+  end
 end
