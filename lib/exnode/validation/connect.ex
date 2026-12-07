@@ -145,13 +145,11 @@ defmodule Exnode.Validation.Connect do
   def reconstruct_block(
         %Archive{} = a,
         %Block{} = block,
-        %Index.Entry{} = entry,
+        %Index.Entry{} = _entry,
         %ChainParams{} = _p,
         %Index{} = _idx,
         opts \\ []
       ) do
-    height = entry.height
-
     base_out =
       Keyword.get_lazy(opts, :base_out, fn -> elem(Archive.base_ids(a, block.header.hash), 0) end)
 
@@ -164,79 +162,121 @@ defmodule Exnode.Validation.Connect do
         Archive.labeled(:milestone_ids, fn -> resolve_view_ids(a, ops, view, committed_ids) end)
       end)
 
-    st = %{
-      overlay: %{},
-      spent_in_block: MapSet.new(),
-      next_out: base_out,
-      spent: [],
-      prefetch_ids: prefetch_ids
-    }
-
     result =
       timed(:perf_v_txloop_us, fn ->
-        block.txs
-        |> Enum.with_index()
-        |> Enum.reduce_while({:ok, st}, fn {tx, pos}, {:ok, st} ->
-          if pos == 0 do
-            {:cont, {:ok, update_coins_ids(tx, [], true, height, st)}}
-          else
-            case resolve_tx_input_ids(tx, st) do
-              {:ok, spent_ids} ->
-                {:cont, {:ok, update_coins_ids(tx, spent_ids, false, height, st)}}
-
-              {:error, _} = err ->
-                {:halt, err}
-            end
-          end
-        end)
+        reconstruct_block_txs(block.txs, base_out, prefetch_ids)
       end)
 
-    with {:ok, st} <- result do
+    with {:ok, local, ext_spent, spent, next_out, txids} <- result do
       {:ok,
        %{
-         spent: Enum.reverse(st.spent),
+         spent: Enum.reverse(spent),
          fees: nil,
          sigops: nil,
          scripts_checked: false,
          checks: nil,
          flags: nil,
-         n_outputs: st.next_out - base_out,
+         n_outputs: next_out - base_out,
          validation_mode: :milestone,
          delta: %{
-           created: st.overlay,
-           spent: st.spent_in_block,
-           txids: MapSet.new(block.txs, & &1.txid)
+           id_only: true,
+           created: local,
+           spent: ext_spent,
+           txids: txids
          }
        }}
     end
   end
 
-  defp resolve_tx_input_ids(tx, st) do
-    tx.inputs
-    |> Enum.reduce_while([], fn i, acc ->
-      key = {i.prev_hash, i.prev_index}
+  defp reconstruct_block_txs([cb | rest], base_out, prefetch_ids) do
+    {local, ext_spent} = mark_coinbase_inputs_local(cb.inputs, %{}, [])
+    {local, next_out} = add_output_ids(cb.outputs, 0, cb.txid, local, base_out)
+    txids = %{cb.txid => true}
+    reconstruct_txs(rest, local, ext_spent, [], next_out, txids, prefetch_ids)
+  end
 
-      out_id =
-        cond do
-          MapSet.member?(st.spent_in_block, key) ->
-            nil
+  defp mark_coinbase_inputs_local([], local, ext_spent), do: {local, ext_spent}
 
-          Map.has_key?(st.overlay, key) ->
-            st.overlay[key].output_id
+  defp mark_coinbase_inputs_local([i | rest], local, ext_spent) do
+    key = {i.prev_hash, i.prev_index}
+    mark_coinbase_inputs_local(rest, Map.put(local, key, :spent), [key | ext_spent])
+  end
 
-          true ->
-            case Map.fetch!(st.prefetch_ids, key) do
-              {:ok, id} -> id
-              :missing -> nil
-            end
-        end
+  defp reconstruct_txs([], local, ext_spent, spent, next_out, txids, _prefetch_ids),
+    do: {:ok, local, ext_spent, spent, next_out, txids}
 
-      if out_id != nil, do: {:cont, [out_id | acc]}, else: {:halt, :missing}
-    end)
-    |> case do
-      :missing -> {:error, {:consensus, "bad-txns-inputs-missingorspent"}}
-      ids -> {:ok, Enum.reverse(ids)}
+  defp reconstruct_txs([tx | rest], local, ext_spent, spent, next_out, txids, prefetch_ids) do
+    case consume_tx_inputs_local(tx.inputs, local, ext_spent, spent, prefetch_ids) do
+      {:ok, local, ext_spent, spent} ->
+        {local, next_out} = add_output_ids(tx.outputs, 0, tx.txid, local, next_out)
+
+        reconstruct_txs(
+          rest,
+          local,
+          ext_spent,
+          spent,
+          next_out,
+          Map.put(txids, tx.txid, true),
+          prefetch_ids
+        )
+
+      {:error, _} = err ->
+        err
     end
+  end
+
+  defp consume_tx_inputs_local([], local, ext_spent, spent, _prefetch_ids),
+    do: {:ok, local, ext_spent, spent}
+
+  defp consume_tx_inputs_local([i | rest], local, ext_spent, spent, prefetch_ids) do
+    key = {i.prev_hash, i.prev_index}
+
+    case local do
+      %{^key => :spent} ->
+        {:error, {:consensus, "bad-txns-inputs-missingorspent"}}
+
+      %{^key => id} ->
+        # Intra-block spend: mark spent locally; only mask in overlay if an
+        # earlier block also held this outpoint (synthetic BIP30 repeat).
+        ext_spent =
+          if is_integer(Map.get(prefetch_ids, key)), do: [key | ext_spent], else: ext_spent
+
+        consume_tx_inputs_local(
+          rest,
+          %{local | key => :spent},
+          ext_spent,
+          [id | spent],
+          prefetch_ids
+        )
+
+      _ ->
+        case Map.get(prefetch_ids, key) do
+          id when is_integer(id) ->
+            consume_tx_inputs_local(
+              rest,
+              Map.put(local, key, :spent),
+              [key | ext_spent],
+              [id | spent],
+              prefetch_ids
+            )
+
+          _ ->
+            {:error, {:consensus, "bad-txns-inputs-missingorspent"}}
+        end
+    end
+  end
+
+  defp add_output_ids([], _vout, _txid, local, id), do: {local, id}
+
+  defp add_output_ids([o | rest], vout, txid, local, id) do
+    local =
+      if Script.unspendable?(o.script_pubkey) do
+        local
+      else
+        Map.put(local, {txid, vout}, id)
+      end
+
+    add_output_ids(rest, vout + 1, txid, local, id + 1)
   end
 
   # The block-level checks after the per-tx loop, and the result.
@@ -398,34 +438,6 @@ defmodule Exnode.Validation.Connect do
         spent_in_block: spent_in_block,
         spent: spent
     }
-  end
-
-  defp update_coins_ids(tx, spent_ids, coinbase, height, st) do
-    {ov, spent_in_block, spent} =
-      if coinbase do
-        {ov, sib} = mark_coinbase_inputs(tx.inputs, st.overlay, st.spent_in_block)
-        {ov, sib, st.spent}
-      else
-        consume_input_ids(tx.inputs, spent_ids, st.overlay, st.spent_in_block, st.spent)
-      end
-
-    {overlay, next} =
-      add_outputs(tx.outputs, 0, tx.txid, height, coinbase, ov, st.next_out)
-
-    %{
-      st
-      | overlay: overlay,
-        next_out: next,
-        spent_in_block: spent_in_block,
-        spent: spent
-    }
-  end
-
-  defp consume_input_ids([], [], ov, sib, spent), do: {ov, sib, spent}
-
-  defp consume_input_ids([i | irest], [id | idrest], ov, sib, spent) do
-    key = {i.prev_hash, i.prev_index}
-    consume_input_ids(irest, idrest, Map.delete(ov, key), MapSet.put(sib, key), [id | spent])
   end
 
   defp mark_coinbase_inputs([], ov, sib), do: {ov, sib}
@@ -609,21 +621,53 @@ defmodule Exnode.Validation.Connect do
 
   def resolve_view_ids(a, ops, deltas, committed_ids) do
     {known, rest} =
-      ops
-      |> Enum.uniq()
-      |> Enum.reduce({%{}, []}, fn op, {k, r} ->
-        case view_lookup(deltas, op) do
-          :unknown -> {k, [op | r]}
-          {:ok, coin} -> {Map.put(k, op, {:ok, coin.output_id}), r}
-          :missing -> {Map.put(k, op, :missing), r}
+      Enum.reduce(ops, {%{}, []}, fn op, {k, r} ->
+        if is_map_key(k, op) do
+          {k, r}
+        else
+          case view_lookup_id(deltas, op) do
+            :unknown -> {k, [op | r]}
+            v -> {Map.put(k, op, v), r}
+          end
         end
       end)
 
     Archive.count_labeled(:view, map_size(known))
-    Map.merge(known, Archive.resolve_output_ids(a, rest, committed_ids))
+
+    case rest do
+      [] -> known
+      _ -> Map.merge(known, Archive.resolve_output_ids(a, rest, committed_ids))
+    end
+  end
+
+  defp view_lookup_id([], _op), do: :unknown
+
+  defp view_lookup_id([%{id_only: true, created: local, txids: txids} | ds], {txid, _} = op) do
+    case local do
+      %{^op => :spent} -> :missing
+      %{^op => id} -> id
+      _ -> if is_map_key(txids, txid), do: :missing, else: view_lookup_id(ds, op)
+    end
+  end
+
+  defp view_lookup_id([d | ds], {txid, _} = op) do
+    case d.created do
+      %{^op => %{output_id: id}} ->
+        id
+
+      _ ->
+        cond do
+          MapSet.member?(d.spent, op) -> :missing
+          MapSet.member?(d.txids, txid) -> :missing
+          true -> view_lookup_id(ds, op)
+        end
+    end
   end
 
   defp view_lookup([], _op), do: :unknown
+
+  defp view_lookup([%{id_only: true} | _], _op),
+    do: raise(ArgumentError, "id_only delta cannot be queried in full validation mode")
 
   defp view_lookup([d | ds], {txid, _} = op) do
     case d.created do

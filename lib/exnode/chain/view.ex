@@ -32,7 +32,15 @@ defmodule Exnode.Chain.View do
     t = :ets.new(:chain_view, [:set, :protected, read_concurrency: true])
     batch_txs = :ets.new(:chain_view_batch_txs, [:set, :protected, read_concurrency: true])
     atomics = :atomics.new(2, [])
-    :ets.insert(t, [{:kv, kv}, {:halted, false}, {:atomics, atomics}, {:batch_txs, batch_txs}])
+
+    :ets.insert(t, [
+      {:kv, kv},
+      {:halted, false},
+      {:atomics, atomics},
+      {:batch_txs, batch_txs},
+      {:id_only_batch, false}
+    ])
+
     if name, do: Runtime.put_handle({@handle_ns, name}, t)
     t
   end
@@ -109,8 +117,8 @@ defmodule Exnode.Chain.View do
     g1 = :atomics.get(atomics, @active_gen_slot)
 
     with {:gen, 0} <- {:gen, rem(g1, 2)},
-         {:ok, tip, reader, overlay, batch_txs} <- lookup_active_snapshot(view),
-         {:ok, resolved} <- resolve_with_overlay(reader, overlay, batch_txs, ops),
+         {:ok, tip, reader, overlay, batch_txs, id_only_batch} <- lookup_active_snapshot(view),
+         {:ok, resolved} <- resolve_with_overlay(reader, overlay, batch_txs, id_only_batch, ops),
          ^g1 <- :atomics.get(atomics, @active_gen_slot) do
       {:ok, {tip, resolved}}
     else
@@ -135,16 +143,17 @@ defmodule Exnode.Chain.View do
     with [{:tip, tip}] <- :ets.lookup(view, :tip),
          [{:reader, reader}] <- :ets.lookup(view, :reader),
          [{:overlay, overlay}] when overlay != nil <- :ets.lookup(view, :overlay),
-         [{:batch_txs, batch_txs}] <- :ets.lookup(view, :batch_txs) do
-      {:ok, tip, reader, overlay, batch_txs}
+         [{:batch_txs, batch_txs}] <- :ets.lookup(view, :batch_txs),
+         [{:id_only_batch, id_only_batch}] <- :ets.lookup(view, :id_only_batch) do
+      {:ok, tip, reader, overlay, batch_txs, id_only_batch}
     else
       _ -> :unavailable
     end
   end
 
-  defp resolve_with_overlay(_reader, _overlay, _batch_txs, []), do: {:ok, %{}}
+  defp resolve_with_overlay(_reader, _overlay, _batch_txs, _id_only_batch, []), do: {:ok, %{}}
 
-  defp resolve_with_overlay(reader, overlay, batch_txs, ops) do
+  defp resolve_with_overlay(reader, overlay, batch_txs, id_only_batch, ops) do
     case Enum.reduce_while(ops, {:ok, %{}, []}, fn {txid, _} = op, {:ok, known, rest} ->
            case Overlay.try_lookup(overlay, op) do
              {:ok, coin} ->
@@ -154,9 +163,13 @@ defmodule Exnode.Chain.View do
                {:cont, {:ok, Map.put(known, op, :missing), rest}}
 
              :unknown ->
-               if :ets.member(batch_txs, txid),
-                 do: {:cont, {:ok, Map.put(known, op, :missing), rest}},
-                 else: {:cont, {:ok, known, [op | rest]}}
+               if :ets.member(batch_txs, txid) do
+                 if id_only_batch,
+                   do: {:halt, :unavailable},
+                   else: {:cont, {:ok, Map.put(known, op, :missing), rest}}
+               else
+                 {:cont, {:ok, known, [op | rest]}}
+               end
 
              :busy ->
                {:halt, :busy}
@@ -164,6 +177,9 @@ defmodule Exnode.Chain.View do
          end) do
       :busy ->
         :busy
+
+      :unavailable ->
+        :unavailable
 
       {:ok, known, []} ->
         {:ok, known}
@@ -234,6 +250,7 @@ defmodule Exnode.Chain.View do
       :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
     end
 
+    :ets.insert(view, {:id_only_batch, a.batch.has_id_only})
     publish_meta(view, a)
   end
 
@@ -254,13 +271,13 @@ defmodule Exnode.Chain.View do
   end
 
   @doc false
-  def put_tip(view, tip, new_txids \\ nil) do
+  def put_tip(view, tip, new_txids \\ nil, id_only_batch \\ false) do
     if is_list(new_txids) and new_txids != [] do
       batch_txs = :ets.lookup_element(view, :batch_txs, 2)
       :ets.insert(batch_txs, Enum.map(new_txids, &{&1}))
     end
 
-    :ets.insert(view, {:tip, tip})
+    :ets.insert(view, [{:tip, tip}, {:id_only_batch, id_only_batch}])
     :ok
   end
 
@@ -272,7 +289,8 @@ defmodule Exnode.Chain.View do
     :ets.insert(view, [
       {:committed, Archive.committed_tip(a).height},
       {:reader, Archive.reader(a)},
-      {:overlay, Overlay.hint(a.overlay)}
+      {:overlay, Overlay.hint(a.overlay)},
+      {:id_only_batch, a.batch.has_id_only}
     ])
 
     :ok

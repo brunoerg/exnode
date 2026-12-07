@@ -917,8 +917,10 @@ defmodule Exnode.Chain.State do
 
   defp do_handle_call({:peek_archive, fun}, _from, st), do: {:reply, fun.(st.a), st}
 
-  defp do_handle_call({:mempool_view, ops}, _from, st),
-    do: {:reply, {Archive.tip(st.a), Archive.resolve_many(st.a, ops)}, st}
+  defp do_handle_call({:mempool_view, ops}, _from, st) do
+    st = if ops != [] and st.a.batch.has_id_only, do: commit(st), else: st
+    {:reply, {Archive.tip(st.a), Archive.resolve_many(st.a, ops)}, st}
+  end
 
   defp do_handle_call({:precheck_block, header, requested}, _from, st) do
     reply =
@@ -1832,9 +1834,9 @@ defmodule Exnode.Chain.State do
       end
 
     body = if is_binary(block.raw), do: {:raw, block.raw}, else: {:decoded, block}
-    %{spent: spent, delta: %{created: created, spent: sp}} = res
+    %{spent: spent, delta: %{created: created, spent: sp} = res_delta} = res
     witness_omitted = Map.get(res, :witness_omitted, false)
-    delta = %{created: created, spent: sp}
+    delta = %{created: created, spent: sp, id_only: Map.get(res_delta, :id_only, false)}
     height = entry.height
     hook = st.test_archive_prep_hook
     launched = System.monotonic_time(:microsecond)
@@ -2114,6 +2116,24 @@ defmodule Exnode.Chain.State do
     block_policy = Policy.for_block(st.policy, idx, entry, st.p)
     expected_mode = if block_policy == :milestone, do: :milestone, else: :full
 
+    if expected_mode == :full and plan_has_id_only?(st.plan) do
+      # Drain in-flight milestone items (id_only deltas) before preparing a
+      # :full block so full validation never queries compact ID-only state.
+      {:wait, st}
+    else
+      st = if expected_mode == :full and st.a.batch.has_id_only, do: commit(st), else: st
+      do_prepare_next(st, entry, rest, idx, block_policy, expected_mode)
+    end
+  end
+
+  defp plan_has_id_only?(%{items: items}) do
+    Enum.any?(items, fn
+      {_ref, %{res: %{delta: %{id_only: true}}}} -> true
+      _ -> false
+    end)
+  end
+
+  defp do_prepare_next(st, entry, rest, idx, block_policy, expected_mode) do
     loaded =
       try do
         take_prefetched(st, entry, expected_mode)
@@ -2424,7 +2444,14 @@ defmodule Exnode.Chain.State do
         acc + Enum.reduce(spent, 0, fn {spk, _}, a -> a + byte_size(spk) + 16 end)
       end)
 
-    3 * raw_b + checks_b + 160 * map_size(res.delta.created) + 48 * MapSet.size(res.delta.spent)
+    spent_n =
+      case res.delta.spent do
+        s when is_list(s) -> length(s)
+        %MapSet{} = s -> MapSet.size(s)
+      end
+
+    created_b = if Map.get(res.delta, :id_only, false), do: 64, else: 160
+    3 * raw_b + checks_b + created_b * map_size(res.delta.created) + 48 * spent_n
   end
 
   defp script_result(st, {:blk, gen, ref, _i}, outcome, wstats) do
@@ -2789,7 +2816,7 @@ defmodule Exnode.Chain.State do
             witness_omitted: Map.get(res, :witness_omitted, false)
           )
 
-        View.put_tip(st.view, Archive.tip(a), Enum.map(block.txs, & &1.txid))
+        View.put_tip(st.view, Archive.tip(a), Enum.map(block.txs, & &1.txid), a.batch.has_id_only)
         a
       end)
 
@@ -2838,10 +2865,12 @@ defmodule Exnode.Chain.State do
     st = Telemetry.perf(st, block, item.validate_us, archive_us, mode)
     key = if res.scripts_checked, do: :checked, else: :skipped
     st = %{st | script_stats: Map.update!(st.script_stats, key, &(&1 + 1))}
+
     provenance =
       Provenance.record(st.provenance, entry.height, mode, st.policy.milestone,
         witness_omitted: Map.get(res, :witness_omitted, false)
       )
+
     notify(st, {:block_connected, entry.hash, entry.height})
 
     st =

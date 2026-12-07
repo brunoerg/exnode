@@ -126,7 +126,8 @@ defmodule Exnode.Archive do
       n: 0,
       bytes: 0,
       since: nil,
-      reconnected: false
+      reconnected: false,
+      has_id_only: false
     }
 
   # --- open / recovery ---------------------------------------------------------
@@ -557,7 +558,12 @@ defmodule Exnode.Archive do
   They replace the committed lookups; the overlay and the batch still
   answer first, so uncommitted blocks are seen exactly as without them.
   """
-  def resolve_many(%__MODULE__{} = a, outpoints, committed \\ nil) do
+  def resolve_many(a, outpoints, committed \\ nil)
+
+  def resolve_many(%__MODULE__{batch: %{has_id_only: true}}, _outpoints, _committed),
+    do: raise(ArgumentError, "resolve_many/3 with an uncommitted id_only batch; flush first")
+
+  def resolve_many(%__MODULE__{} = a, outpoints, committed) do
     ops = Enum.uniq(outpoints)
     {coins, spent_ops, unknown} = Overlay.lookup_many(a.overlay, ops)
 
@@ -596,24 +602,26 @@ defmodule Exnode.Archive do
 
   @doc """
   Lightweight outpoint -> `output_id` resolution for milestone state
-  reconstruction. Returns `%{{txid, vout} => {:ok, output_id} | :missing}`.
+  reconstruction. Returns `%{{txid, vout} => output_id | :missing}`.
 
-  Checks `Overlay` first (O(1) RAM hit), then `committed_ids` (from
-  `prefetch_block_ids/4`), then falls back to a single `:txindex` `multi_get`
-  with `0 <= vout < nout` bounds validation. Performs ZERO `:spends` reads,
-  ZERO `:locs` reads, and ZERO `:outputs` segment `pread`s.
+  Checks `Overlay` first via `Overlay.lookup_ids_many/2` (single C call returning
+  plain `output_id` integers with zero coin-map or `script_pubkey` copies), then
+  `committed_ids` (from `prefetch_block_ids/4`), then falls back to a single
+  `:txindex` `multi_get` with `0 <= vout < nout` bounds validation. Performs
+  ZERO `:spends` reads, ZERO `:locs` reads, and ZERO `:outputs` segment `pread`s.
   """
   def resolve_output_ids(%__MODULE__{} = a, outpoints, committed_ids \\ nil) do
-    ops = Enum.uniq(outpoints)
-    {coins, spent_ops, unknown} = Overlay.lookup_many(a.overlay, ops)
+    {ids, spent_ops, unknown} = Overlay.lookup_ids_many(a.overlay, outpoints)
 
     known =
-      coins
-      |> Map.new(fn {op, {:ok, coin}} -> {op, {:ok, coin.output_id}} end)
-      |> then(fn acc -> Enum.reduce(spent_ops, acc, &Map.put(&2, &1, :missing)) end)
+      if spent_ops == [] do
+        ids
+      else
+        Enum.reduce(spent_ops, ids, &Map.put(&2, &1, :missing))
+      end
 
     {known, rest} =
-      if map_size(a.batch.txindex) == 0 do
+      if unknown == [] or map_size(a.batch.txindex) == 0 do
         {known, unknown}
       else
         Enum.reduce(unknown, {known, []}, fn {txid, _} = op, {k, r} ->
@@ -624,11 +632,14 @@ defmodule Exnode.Archive do
       end
 
     {given, missing} =
-      case committed_ids do
-        nil ->
+      case {rest, committed_ids} do
+        {[], _} ->
+          {%{}, []}
+
+        {_, nil} ->
           {%{}, rest}
 
-        c ->
+        {_, c} ->
           Enum.reduce(rest, {%{}, []}, fn op, {g, m} ->
             if is_map_key(c, op), do: {Map.put(g, op, c[op]), m}, else: {g, [op | m]}
           end)
@@ -640,7 +651,12 @@ defmodule Exnode.Archive do
       count({label, :lookup}, length(missing))
     end
 
-    known |> Map.merge(given) |> Map.merge(resolve_committed_ids(a, missing))
+    case {given, missing} do
+      {g, []} when map_size(g) == 0 -> known
+      {g, []} -> Map.merge(known, g)
+      {g, m} when map_size(g) == 0 -> Map.merge(known, resolve_committed_ids(a, m))
+      {g, m} -> known |> Map.merge(g) |> Map.merge(resolve_committed_ids(a, m))
+    end
   end
 
   @doc """
@@ -737,12 +753,12 @@ defmodule Exnode.Archive do
   Milestone prefetch equivalent of `prefetch_block/4`: reads only `:txindex`
   rows (no `:spends`, no `:locs`, no `:outputs` segment reads) and returns
   `{id_answers, stats, history}` where `id_answers` maps
-  `{txid, vout} => {:ok, output_id} | :missing`.
+  `{txid, vout} => output_id | :missing`.
   """
   def prefetch_block_ids(%__MODULE__{} = a, outpoints, hint, txids) do
     a = live_chain(a)
     ops = Enum.uniq(outpoints)
-    sent = if hint, do: Overlay.filter_unknown(hint, ops), else: ops
+    sent = if hint, do: Overlay.filter_unknown_ids(hint, ops), else: ops
     n = length(ops)
     s = length(sent)
     lookup = sent |> Enum.map(&elem(&1, 0)) |> Enum.sort() |> Enum.dedup()
@@ -779,7 +795,7 @@ defmodule Exnode.Archive do
           :maps.filter(
             fn
               {txid, _}, _ when is_map_key(txids, txid) -> false
-              _, {:ok, id} -> not MapSet.member?(spent, id)
+              _, id when is_integer(id) -> not MapSet.member?(spent, id)
               _, _ -> true
             end,
             id_answers
@@ -1012,7 +1028,7 @@ defmodule Exnode.Archive do
     Map.new(outpoints, fn {t, v} = op ->
       case entries[t] do
         {_height, {_block_id, _pos, base_out, nout, _}} when v >= 0 and v < nout ->
-          {op, {:ok, base_out + v}}
+          {op, base_out + v}
 
         _ ->
           {op, :missing}
@@ -1309,9 +1325,21 @@ defmodule Exnode.Archive do
 
     a =
       case opts[:delta] do
+        %{id_only: true, created: created, spent: sp} ->
+          overlay =
+            case prepared do
+              %{overlay: %{gen: ^id, id_only: true} = rows} ->
+                Overlay.apply_prepared(a.overlay, rows)
+
+              _ ->
+                Overlay.apply_block_ids(a.overlay, id, created, sp)
+            end
+
+          %{a | overlay: overlay, batch: %{a.batch | has_id_only: true}}
+
         %{created: created, spent: sp} ->
           case prepared do
-            %{overlay: %{gen: ^id} = rows} ->
+            %{overlay: %{gen: ^id, id_only: false} = rows} ->
               %{a | overlay: Overlay.apply_prepared(a.overlay, rows)}
 
             _ ->
@@ -1510,6 +1538,21 @@ defmodule Exnode.Archive do
   # earlier occurrence is already spent must not poison future input undo.
   defp overwritten_outputs(_a, []), do: []
 
+  defp overwritten_outputs(%__MODULE__{batch: %{has_id_only: true}} = a, ops) do
+    {ids, spent_ops, unknown} = Overlay.lookup_ids_many(a.overlay, ops)
+    spent_set = MapSet.new(spent_ops)
+
+    rest =
+      Enum.reject(unknown, fn {txid, _} = op ->
+        MapSet.member?(spent_set, op) or is_map_key(a.batch.txindex, txid)
+      end)
+
+    committed_ids =
+      for {_op, {:ok, coin}} <- resolve_committed(a, rest), do: coin.output_id
+
+    Map.values(ids) ++ committed_ids
+  end
+
   defp overwritten_outputs(a, ops) do
     for {_op, {:ok, coin}} <- resolve_many(a, ops), do: coin.output_id
   end
@@ -1576,6 +1619,9 @@ defmodule Exnode.Archive do
 
     p =
       case delta do
+        %{id_only: true, created: created, spent: sp} ->
+          Map.put(p, :overlay, Overlay.prepare_block_ids(ids.block, created, sp))
+
         %{created: created, spent: sp} ->
           Map.put(p, :overlay, Overlay.prepare_block(ids.block, created, sp))
 
@@ -1703,6 +1749,7 @@ defmodule Exnode.Archive do
         a = %{a | wseg_max: Map.update(a.wseg_max, wseg, height, &max(&1, height))}
         {a, %{wseg: wseg, wloc: wloc}}
       end
+
     tx_meta = p.tx_meta
     prev_id = if height == 0, do: nil, else: a.tip.id
     t2 = System.monotonic_time(:microsecond)
