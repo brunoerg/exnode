@@ -147,7 +147,9 @@ defmodule Exnode.Mempool.Accept do
   Core `AcceptToMemoryPool` for one tx. Options: `:mode` (see `mode_policy/1`),
   `:test_accept`, `:bypass_limits` (re-adding a disconnected block's txs),
   `:allow_replacement` (default true), `:allow_sibling_eviction` (default true),
-  `:verify` (script verifier function, defaults to `Exnode.Kernel.verify_tx_all/3`).
+  `:verify` (script verifier fun) or `:script_engine` (an `Exnode.ScriptEngine`
+  module, default `Exnode.ScriptEngine.default/0`); passing both raises
+  `ArgumentError`.
   `state` is `%{pool, fees, opts}`.
   """
   # Core: MemPoolAccept::AcceptSingleTransactionInternal (validation.cpp)
@@ -238,7 +240,7 @@ defmodule Exnode.Mempool.Accept do
     |> Map.merge(%{
       package_coins: %{},
       max_feerate: nil,
-      verify: Function.capture(Exnode.ScriptEngine.default(), :verify_tx_all, 3)
+      verify: Exnode.ScriptEngine.verify_fun(rest)
     })
     |> Map.merge(rest)
   end

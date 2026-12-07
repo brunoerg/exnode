@@ -124,14 +124,10 @@ defmodule Exnode.Kernel do
   @doc "Verifies an input range of `raw_tx` and folds results into `:ok` or `{:error, {input_index, reason}}`."
   @impl Exnode.ScriptEngine
   def verify_tx_range_all(raw_tx, spent_outputs, flags, start_idx, count) do
-    with {:ok, results} <- verify_tx_range(raw_tx, spent_outputs, flags, start_idx, count) do
-      fold_results(results, start_idx)
-    end
+    raw_tx
+    |> verify_tx_range(spent_outputs, flags, start_idx, count)
+    |> Exnode.ScriptEngine.fold_results(start_idx)
   end
-
-  defp fold_results([], _idx), do: :ok
-  defp fold_results([:ok | rest], idx), do: fold_results(rest, idx + 1)
-  defp fold_results([r | _rest], idx), do: {:error, {idx, r}}
 
   defp verify_tx_nif(_tx, _spent, _flags), do: :erlang.nif_error(:nif_not_loaded)
 
