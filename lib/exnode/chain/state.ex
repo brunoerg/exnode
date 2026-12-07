@@ -103,6 +103,8 @@ defmodule Exnode.Chain.State do
     pending_memory_bytes: 0,
     pending_mem_bytes: 0,
     pending_disk: MapSet.new(),
+    async_commit: false,
+    flushing: nil,
     canonical_headers_count: 0,
     blocks: MapSet.new(),
     script_stats: %{checked: 0, skipped: 0},
@@ -486,6 +488,14 @@ defmodule Exnode.Chain.State do
         do: :ets.new(:pending_blocks, [:set, :protected, read_concurrency: true]),
         else: nil
 
+    monitor = Keyword.get(opts, :shadow_monitor)
+
+    async_commit =
+      case Keyword.get(opts, :async_commit) do
+        nil -> split? and monitor == nil
+        v -> v == true
+      end
+
     st = %__MODULE__{
       p: p,
       headers: headers,
@@ -494,6 +504,7 @@ defmodule Exnode.Chain.State do
       staging_kv: staging_kv,
       pending_ets: pending_ets,
       pending_memory_bytes: pending_memory_bytes,
+      async_commit: async_commit,
       guard: guard,
       chain_dir: chain_dir,
       durable_epoch: durable_epoch,
@@ -694,11 +705,20 @@ defmodule Exnode.Chain.State do
 
   # --- batching ------------------------------------------------------------
 
-  defp commit(%__MODULE__{uncommitted: []} = st), do: st
+  defp commit(%__MODULE__{flushing: nil, uncommitted: []} = st), do: st
 
   defp commit(st) do
-    hashes = Enum.map(st.uncommitted, &elem(&1, 0))
+    st = await_flush(st)
 
+    if st.uncommitted == [] do
+      st
+    else
+      do_sync_commit(st)
+    end
+  end
+
+  defp do_sync_commit(st) do
+    hashes = Enum.map(st.uncommitted, &elem(&1, 0))
     disk_hashes = Enum.filter(hashes, &MapSet.member?(st.pending_disk, &1))
 
     {extra_ops, new_headers_count} =
@@ -759,6 +779,175 @@ defmodule Exnode.Chain.State do
     }
   end
 
+  defp start_async_commit(%__MODULE__{async_commit: false} = st), do: commit(st)
+  defp start_async_commit(%__MODULE__{uncommitted: []} = st), do: st
+
+  defp start_async_commit(st) do
+    # Depth-1 backpressure: if a prior commit is still flushing, finish it
+    # first before starting the next one (strict single-writer on canonical KV).
+    st = await_flush(st)
+
+    cond do
+      st.uncommitted == [] ->
+        st
+
+      st.a.batch.reconnected or not split_store?(st) ->
+        do_sync_commit(st)
+
+      true ->
+        hashes = Enum.map(st.uncommitted, &elem(&1, 0))
+        disk_hashes = Enum.filter(hashes, &MapSet.member?(st.pending_disk, &1))
+
+        idx = Headers.index(st.headers)
+        new_hashes = Map.keys(st.a.batch.blockhash)
+
+        new_entries =
+          for h <- new_hashes,
+              e = HeaderIndex.lookup(idx, h),
+              e != nil,
+              do: e
+
+        {extra_ops, new_headers_count} = canonical_header_ops(st, idx, new_entries)
+
+        retain_last? =
+          st.plan != nil and Prefetch.has_epoch?(st.plan.pf, Archive.epoch(st.a))
+
+        extra_ops = [Provenance.encode_op(st.provenance) | extra_ops]
+
+        best = HeaderIndex.best(idx)
+        tip = Archive.tip(st.a)
+        near_tip? = best.height - tip.height < st.near_tip_blocks
+        next_since = st.commits_since_snapshot + 1
+
+        snapshot? =
+          st.snapshots and
+            (st.snapshot_every_commits <= 1 or near_tip? or
+               next_since >= st.snapshot_every_commits or st.halted != false)
+
+        {a, job, pending_swap} =
+          Archive.begin_flush(st.a, extra_ops,
+            retain_last_commit: retain_last?,
+            snapshot_dir: if(snapshot?, do: st.chain_dir, else: nil)
+          )
+
+        owner = self()
+        tag = make_ref()
+
+        {pid, mref} =
+          spawn_monitor(fn ->
+            res =
+              try do
+                Archive.run_flush_io(job)
+              rescue
+                e -> {:error, {:error, e, __STACKTRACE__}}
+              catch
+                kind, reason -> {:error, {kind, reason, __STACKTRACE__}}
+              end
+
+            send(owner, {:flush_done, tag, res})
+          end)
+
+        flushing = %{
+          tag: tag,
+          pid: pid,
+          mref: mref,
+          pending_swap: pending_swap,
+          hashes: hashes,
+          disk_hashes: disk_hashes,
+          new_headers_count: new_headers_count,
+          snapshot?: snapshot?,
+          uncommitted_raw: if(st.monitor, do: st.uncommitted, else: [])
+        }
+
+        %{st | a: a, flushing: flushing, uncommitted: []}
+    end
+  end
+
+  defp await_flush(%__MODULE__{flushing: nil} = st), do: st
+
+  defp await_flush(%__MODULE__{flushing: %{tag: tag, mref: mref}} = st) do
+    receive do
+      {:flush_done, ^tag, res} ->
+        finish_async_commit(st, tag, res)
+
+      {:DOWN, ^mref, :process, _pid, reason} ->
+        flush_worker_crashed!(reason)
+    end
+  end
+
+  defp finish_async_commit(%__MODULE__{flushing: %{tag: tag} = fl} = st, tag, {:ok, io_res}) do
+    Process.demonitor(fl.mref, [:flush])
+    flushed_txindex = fl.pending_swap.batch.txindex
+
+    a =
+      Archive.finish_flush(st.a, fl.pending_swap, io_res,
+        on_swap: fn swap ->
+          View.with_active_mutation(st.view, fn ->
+            a = swap.()
+            View.unhold_many(st.view, fl.hashes)
+            View.put_committed(st.view, a, flushed_txindex)
+            a
+          end)
+        end
+      )
+      |> note_durable(st.durable_epoch)
+
+    if split_store?(st) and fl.disk_hashes != [] do
+      :ok =
+        KV.write(st.staging_kv, for(h <- fl.disk_hashes, do: {:delete, :pending, h}), sync: false)
+    end
+
+    pending_disk =
+      Enum.reduce(fl.disk_hashes, st.pending_disk, fn h, acc -> MapSet.delete(acc, h) end)
+
+    st = %{
+      st
+      | a: a,
+        flushing: nil,
+        canonical_headers_count: fl.new_headers_count,
+        pending_disk: pending_disk,
+        round_connected: if(st.monitor, do: fl.uncommitted_raw ++ st.round_connected, else: [])
+    }
+
+    st =
+      cond do
+        not st.snapshots ->
+          st
+
+        fl.snapshot? ->
+          us = io_res.snap_us
+          snap_work = %{snapshots: 1, snapshot_us: us, snapshot_max_us: us}
+
+          %{
+            st
+            | commits_since_snapshot: 0,
+              cs_work: Telemetry.add_work(st.cs_work, snap_work),
+              cs_window: Telemetry.add_work(st.cs_window, snap_work)
+          }
+          |> update_pstats(%{snap_count: 1, snap_us: us})
+          |> hwm(:snap_max_us, us)
+
+        true ->
+          %{st | commits_since_snapshot: st.commits_since_snapshot + 1}
+      end
+
+    st
+  end
+
+  defp finish_async_commit(%__MODULE__{flushing: %{tag: tag} = fl}, tag, {:error, err}) do
+    Process.demonitor(fl.mref, [:flush])
+
+    case err do
+      {kind, reason, stack} -> :erlang.raise(kind, reason, stack)
+      other -> exit({:async_commit_failed, other})
+    end
+  end
+
+  defp finish_async_commit(st, _tag, _res), do: st
+
+  defp flush_worker_crashed!({e, stack}) when is_list(stack), do: :erlang.raise(:error, e, stack)
+  defp flush_worker_crashed!(reason), do: exit({:async_commit_down, reason})
+
   defp split_store?(%__MODULE__{kv: kv, staging_kv: skv}), do: kv != skv
 
   defp maybe_snapshot_after_commit(%__MODULE__{snapshots: false} = st, a), do: %{st | a: a}
@@ -808,6 +997,7 @@ defmodule Exnode.Chain.State do
   defp durable_current?(%__MODULE__{a: a, durable_epoch: epoch_ref}),
     do: Archive.epoch(a) == :atomics.get(epoch_ref, 1)
 
+  defp maybe_commit(%__MODULE__{uncommitted: [], flushing: nil} = st), do: st
   defp maybe_commit(%__MODULE__{uncommitted: []} = st), do: st
 
   defp maybe_commit(st) do
@@ -822,10 +1012,16 @@ defmodule Exnode.Chain.State do
         do: st.batch_ms_behind,
         else: st.batch_ms
 
-    if n >= st.batch_blocks or bytes >= st.batch_bytes or age >= max_age or caught_up or
-         st.halted != false,
-       do: commit(st),
-       else: st
+    cond do
+      caught_up or st.halted != false ->
+        commit(st)
+
+      n >= st.batch_blocks or bytes >= st.batch_bytes or age >= max_age ->
+        start_async_commit(st)
+
+      true ->
+        st
+    end
   end
 
   defp unhold(st, hash) do
@@ -1067,7 +1263,7 @@ defmodule Exnode.Chain.State do
   defp do_handle_call({:peek_archive, fun}, _from, st), do: {:reply, fun.(st.a), st}
 
   defp do_handle_call({:mempool_view, ops}, _from, st) do
-    st = if ops != [] and st.a.batch.has_id_only, do: commit(st), else: st
+    st = if ops != [] and Archive.has_uncommitted_id_only?(st.a), do: commit(st), else: st
     {:reply, {Archive.tip(st.a), Archive.resolve_many(st.a, ops)}, st}
   end
 
@@ -1137,6 +1333,7 @@ defmodule Exnode.Chain.State do
     do: {:reply, :not_halted, st}
 
   defp do_handle_call(:clear_halt, _from, st) do
+    st = await_flush(st)
     Quarantine.clear_halt_mark(st.kv, st.view)
     st = take_snapshot_and_prune(st, st.a)
     Logger.warning("block connection halt cleared (was #{inspect(st.halted)})")
@@ -1146,6 +1343,7 @@ defmodule Exnode.Chain.State do
   defp do_handle_call(:poisoned, _from, st), do: {:reply, MapSet.to_list(st.poisoned), st}
 
   defp do_handle_call({:reconsider_poisoned, which}, from, st) do
+    st = await_flush(st)
     {hashes, poisoned} = Quarantine.clear_poisoned(st.kv, st.view, st.poisoned, which)
     st = take_snapshot_and_prune(st, st.a)
     st = %{st | poisoned: poisoned}
@@ -1192,6 +1390,9 @@ defmodule Exnode.Chain.State do
 
   defp do_handle_info({:archive_prep_done, tag, result}, st),
     do: {:noreply, archive_prep_result(st, tag, result)}
+
+  defp do_handle_info({:flush_done, tag, result}, st),
+    do: {:noreply, finish_async_commit(st, tag, result)}
 
   defp do_handle_info(
          {:DOWN, mref, :process, _, reason},
@@ -1250,6 +1451,16 @@ defmodule Exnode.Chain.State do
           )
       end
     else
+      if st.flushing != nil do
+        %{mref: mref} = st.flushing
+
+        receive do
+          {:DOWN, ^mref, :process, _, _} -> :ok
+        after
+          30_000 -> Process.demonitor(mref, [:flush])
+        end
+      end
+
       Logger.warning(
         "chain state stopped without committing (reason=#{inspect(reason)}, " <>
           "durable_current=#{durable_current?(st)}, faulted=#{Guard.faulted?(st.guard)})"
@@ -1275,6 +1486,7 @@ defmodule Exnode.Chain.State do
     do: Telemetry.timed_cb(msg, st.gc_probe != nil, fn -> do_handle_cast(msg, st) end)
 
   defp do_handle_cast({:halt, reason}, %__MODULE__{halted: false} = st) do
+    st = await_flush(st)
     Logger.error("block connection halted: #{inspect(reason)}")
     Quarantine.put_halt_mark(st.kv, st.view, reason, Archive.tip(st.a))
     st = take_snapshot_and_prune(st, st.a)
@@ -1607,6 +1819,7 @@ defmodule Exnode.Chain.State do
     failed = Headers.invalidate_entries(st.headers, hash, Archive.tip(st.a).hash)
 
     if split_store?(st) and failed != [] do
+      st = await_flush(st)
       idx = Headers.index(st.headers)
       {ops, new_count} = canonical_header_ops(st, idx, failed)
       :ok = KV.write(st.kv, ops, sync: true)
@@ -1753,7 +1966,7 @@ defmodule Exnode.Chain.State do
 
     case state do
       :idle ->
-        st
+        await_flush(st)
 
       :more ->
         drive_until_idle(st)
@@ -1769,6 +1982,9 @@ defmodule Exnode.Chain.State do
 
             {:archive_prep_done, tag, result} ->
               archive_prep_result(st, tag, result)
+
+            {:flush_done, tag, result} ->
+              finish_async_commit(st, tag, result)
 
             {:DOWN, mref, :process, _, reason} = down ->
               any_down(st, mref, reason, down)
@@ -2313,7 +2529,11 @@ defmodule Exnode.Chain.State do
       # :full block so full validation never queries compact ID-only state.
       {:wait, st}
     else
-      st = if expected_mode == :full and st.a.batch.has_id_only, do: commit(st), else: st
+      st =
+        if expected_mode == :full and Archive.has_uncommitted_id_only?(st.a),
+          do: commit(st),
+          else: st
+
       do_prepare_next(st, entry, rest, idx, block_policy, expected_mode)
     end
   end
@@ -2730,6 +2950,11 @@ defmodule Exnode.Chain.State do
 
   defp handle_down(st, mref, down), do: down_other(st, mref, down)
 
+  defp down_other(%__MODULE__{flushing: %{mref: mref}}, mref, {:DOWN, _, :process, _, reason})
+       when reason != :normal do
+    flush_worker_crashed!(reason)
+  end
+
   defp down_other(st, mref, {:DOWN, _, :process, _, reason}) do
     case archive_prep_down(st, mref, reason) do
       {:ok, st} -> {:ok, st}
@@ -2850,6 +3075,7 @@ defmodule Exnode.Chain.State do
   defp answer_waiters(%__MODULE__{waiters: []} = st), do: st
 
   defp answer_waiters(st) do
+    st = await_flush(st)
     {waiters, st} = {Enum.reverse(st.waiters), %{st | waiters: []}}
 
     st =
@@ -3034,7 +3260,7 @@ defmodule Exnode.Chain.State do
             _ -> Enum.map(block.txs, & &1.txid)
           end
 
-        View.put_tip(st.view, Archive.tip(a), txids, a.batch.has_id_only)
+        View.put_tip(st.view, Archive.tip(a), txids, Archive.has_uncommitted_id_only?(a))
         a
       end)
 
@@ -3059,6 +3285,7 @@ defmodule Exnode.Chain.State do
   end
 
   defp archive_crashed(st, %{entry: entry, block: block}, {:crash, error, stack}) do
+    st = await_flush(st)
     hex = Hash.to_hex(entry.hash)
     msg = Quarantine.crash_message(error, stack)
 
@@ -3135,7 +3362,7 @@ defmodule Exnode.Chain.State do
     }
 
     {n, bytes} = Archive.batch_size(a)
-    if n >= st.batch_blocks or bytes >= st.batch_bytes, do: commit(st), else: st
+    if n >= st.batch_blocks or bytes >= st.batch_bytes, do: start_async_commit(st), else: st
   end
 
   defp tag_stage(_stage, :ok), do: :ok

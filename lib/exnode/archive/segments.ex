@@ -235,6 +235,26 @@ defmodule Exnode.Archive.Segments do
   end
 
   @doc """
+  Fsyncs segment file `seg` of `kind` in `dir` via a fresh read-only handle.
+  Safe to call from a depth-1 async commit worker while the writer process
+  continues appending to or rolling its write handle.
+  """
+  def sync_at(dir, kind, seg, guard) do
+    Guard.check!(guard)
+    p = path(dir, seg)
+    fd = io_ok!(guard, {:open, kind, seg}, :file.open(p, [:raw, :binary, :read]))
+
+    try do
+      :ok = io_ok!(guard, {:sync, kind, seg}, :file.sync(fd))
+    after
+      :file.close(fd)
+    end
+
+    if kind in [:inputs, :witness], do: Fadvise.dontneed(p)
+    :ok
+  end
+
+  @doc """
   Deletes segment `seg` (witness pruning), closing this process's cached
   read handle for it. Never the segment being written.
   """

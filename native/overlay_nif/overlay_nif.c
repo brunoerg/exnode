@@ -155,11 +155,13 @@ static inline size_t heap_coin_alloc_size(const coin_heap_t *e) {
 #define SPENT_CLS_VAR 1u
 
 typedef struct {
+    uint32_t gen;
     uint32_t vout;
     unsigned char key[32];
-} spent_32_t; /* 36 bytes */
+} spent_32_t; /* 40 bytes */
 
 typedef struct {
+    uint32_t gen;
     uint32_t vout;
     uint8_t  key_len;
     unsigned char key[];
@@ -508,78 +510,6 @@ static void heap_pool_clear(heap_pool_t *hp) {
     heap_pool_init(hp);
 }
 
-/* --- Bump arena for uncommitted 32-byte spent outpoints --------------------- */
-
-#define SPENT_CHUNK_SHIFT 11u
-#define SPENT_CHUNK_LEN   (1u << SPENT_CHUNK_SHIFT) /* 2048 * 36B = 72 KiB */
-#define SPENT_CHUNK_MASK  (SPENT_CHUNK_LEN - 1u)
-
-typedef struct {
-    spent_32_t elems[SPENT_CHUNK_LEN];
-} spent32_chunk_t;
-
-typedef struct {
-    _Atomic(spent32_chunk_t *) chunks[SLAB_MID_LEN];
-} spent32_mid_t;
-
-typedef struct {
-    _Atomic(spent32_mid_t *) top[SLAB_TOP_LEN];
-    uint32_t next_idx;
-    size_t live_count;
-} spent32_pool_t;
-
-static void spent32_pool_init(spent32_pool_t *sp) {
-    memset(sp, 0, sizeof(*sp));
-}
-
-static inline const spent_32_t *spent32_get_reader(const spent32_pool_t *sp, uint32_t idx) {
-    uint32_t cid = idx >> SPENT_CHUNK_SHIFT;
-    spent32_mid_t *mid = atomic_load_explicit(&sp->top[cid >> SLAB_MID_SHIFT], memory_order_acquire);
-    spent32_chunk_t *c = atomic_load_explicit(&mid->chunks[cid & SLAB_MID_MASK], memory_order_acquire);
-    return &c->elems[idx & SPENT_CHUNK_MASK];
-}
-
-static int spent32_alloc(spent32_pool_t *sp, uint32_t *out_idx, spent_32_t **out_ptr) {
-    uint32_t idx = sp->next_idx;
-    if (idx >= MAX_HANDLE_IDX) return 0;
-    uint32_t cid = idx >> SPENT_CHUNK_SHIFT;
-    uint32_t off = idx & SPENT_CHUNK_MASK;
-    if (cid >= SLAB_MAX_CHUNKS) return 0;
-    uint32_t ti = cid >> SLAB_MID_SHIFT;
-    uint32_t mi = cid & SLAB_MID_MASK;
-    spent32_mid_t *mid = atomic_load_explicit(&sp->top[ti], memory_order_relaxed);
-    if (!mid) {
-        mid = calloc(1, sizeof(spent32_mid_t));
-        if (!mid) return 0;
-        atomic_store_explicit(&sp->top[ti], mid, memory_order_release);
-    }
-    spent32_chunk_t *c = atomic_load_explicit(&mid->chunks[mi], memory_order_relaxed);
-    if (!c) {
-        c = malloc(sizeof(spent32_chunk_t));
-        if (!c) return 0;
-        atomic_store_explicit(&mid->chunks[mi], c, memory_order_release);
-    }
-    sp->next_idx = idx + 1u;
-    sp->live_count++;
-    *out_idx = idx;
-    *out_ptr = &c->elems[off];
-    return 1;
-}
-
-static void spent32_pool_clear(spent32_pool_t *sp) {
-    for (uint32_t ti = 0; ti < SLAB_TOP_LEN; ti++) {
-        spent32_mid_t *mid = atomic_load_explicit(&sp->top[ti], memory_order_relaxed);
-        if (!mid) continue;
-        for (uint32_t mi = 0; mi < SLAB_MID_LEN; mi++) {
-            spent32_chunk_t *c = atomic_load_explicit(&mid->chunks[mi], memory_order_relaxed);
-            if (c) free(c);
-        }
-        free(mid);
-        atomic_store_explicit(&sp->top[ti], NULL, memory_order_relaxed);
-    }
-    spent32_pool_init(sp);
-}
-
 /* --- Compact open-addressing shard tables ----------------------------------- */
 
 #define NUM_SHARDS    32u
@@ -617,7 +547,7 @@ typedef struct {
     slab_pool_t med_pool;
     slab_pool_t id_pool;
     heap_pool_t heap_coins;
-    spent32_pool_t spent32_pool;
+    slab_pool_t spent32_pool;
     heap_pool_t spent_var;
 
     /* Global intrusive FIFO of live coins (accessed only under write_lock). */
@@ -625,6 +555,7 @@ typedef struct {
     uint32_t fifo_tail;
     uint32_t last_inserted_gen;
     uint32_t max_live_gen;
+    uint32_t max_spent_gen;
     int out_of_order;
 
     /* Exact live counters (updated under write_lock, read atomically by info). */
@@ -790,11 +721,33 @@ static inline int spent_key_eq_reader(const overlay_t *ov, uint32_t h,
     uint32_t idx = HANDLE_IDX(h);
     if (cls == SPENT_CLS_32) {
         if (len != 32) return 0;
-        const spent_32_t *e = spent32_get_reader(&ov->spent32_pool, idx);
+        const spent_32_t *e = slab_get_elem_reader(&ov->spent32_pool, idx);
         return e->vout == vout && memcmp(e->key, key, 32) == 0;
     } else {
         const spent_var_t *e = heap_pool_get_reader(&ov->spent_var, idx);
         return e->vout == vout && e->key_len == len && memcmp(e->key, key, len) == 0;
+    }
+}
+
+static inline uint32_t spent_get_gen_writer(overlay_t *ov, uint32_t h) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == SPENT_CLS_32) {
+        return ((spent_32_t *)slab_get_elem_writer(&ov->spent32_pool, idx))->gen;
+    } else {
+        return ((spent_var_t *)heap_pool_get_writer(&ov->spent_var, idx))->gen;
+    }
+}
+
+static inline void spent_bump_gen_writer(overlay_t *ov, uint32_t h, uint32_t gen) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == SPENT_CLS_32) {
+        spent_32_t *e = slab_get_elem_writer(&ov->spent32_pool, idx);
+        if (gen > e->gen) e->gen = gen;
+    } else {
+        spent_var_t *e = heap_pool_get_writer(&ov->spent_var, idx);
+        if (gen > e->gen) e->gen = gen;
     }
 }
 
@@ -880,7 +833,7 @@ static size_t spent_free_handle(overlay_t *ov, uint32_t h) {
     uint32_t cls = HANDLE_CLS(h);
     uint32_t idx = HANDLE_IDX(h);
     if (cls == SPENT_CLS_32) {
-        ov->spent32_pool.live_count--;
+        slab_free(&ov->spent32_pool, idx);
         return sizeof(spent_32_t);
     } else {
         spent_var_t *e = heap_pool_get_writer(&ov->spent_var, idx);
@@ -1209,12 +1162,14 @@ static int alloc_coin_handle(overlay_t *ov, uint32_t gen, const coin_rec_t *c,
     return 1;
 }
 
-static int alloc_spent_handle(overlay_t *ov, const op_t *op,
+static int alloc_spent_handle(overlay_t *ov, uint32_t gen, const op_t *op,
                               uint32_t *out_handle, size_t *out_bytes) {
     if (op->len == 32) {
         uint32_t idx;
-        spent_32_t *e;
-        if (!spent32_alloc(&ov->spent32_pool, &idx, &e)) return 0;
+        void *ptr;
+        if (!slab_alloc(&ov->spent32_pool, &idx, &ptr)) return 0;
+        spent_32_t *e = ptr;
+        e->gen = gen;
         e->vout = op->vout;
         memcpy(e->key, op->key, 32);
         *out_handle = MAKE_HANDLE(SPENT_CLS_32, idx);
@@ -1223,6 +1178,7 @@ static int alloc_spent_handle(overlay_t *ov, const op_t *op,
     }
     spent_var_t *e = malloc(sizeof(spent_var_t) + op->len);
     if (!e) return 0;
+    e->gen = gen;
     e->vout = op->vout;
     e->key_len = (uint8_t)op->len;
     memcpy(e->key, op->key, op->len);
@@ -1243,11 +1199,46 @@ static void clear_spent_locked(overlay_t *ov) {
     for (uint32_t s = 0; s < NUM_SHARDS; s++) enif_rwlock_rwlock(ov->shards[s].lock);
     for (uint32_t s = 0; s < NUM_SHARDS; s++) table_drop_slots(ov, &ov->shards[s].spent);
     size_t spent_bytes = ov->spent32_pool.live_count * sizeof(spent_32_t) + ov->spent_var.live_bytes;
-    spent32_pool_clear(&ov->spent32_pool);
+    slab_pool_clear(&ov->spent32_pool);
     heap_pool_clear(&ov->spent_var);
     sub_entry_bytes(ov, spent_bytes);
     atomic_store_explicit(&ov->spent_size, 0, memory_order_relaxed);
+    ov->max_spent_gen = 0;
     for (uint32_t s = NUM_SHARDS; s > 0; s--) enif_rwlock_rwunlock(ov->shards[s - 1].lock);
+}
+
+static void clear_spent_upto_locked(overlay_t *ov, uint32_t max_gen) {
+    if (atomic_load_explicit(&ov->spent_size, memory_order_relaxed) == 0) return;
+    if (max_gen >= ov->max_spent_gen) {
+        clear_spent_locked(ov);
+        return;
+    }
+    uint32_t new_max = 0;
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) {
+        shard_t *sh = &ov->shards[s];
+        enif_rwlock_rwlock(sh->lock);
+        if (sh->spent.cap > 0) {
+            for (size_t i = 0; i < sh->spent.cap; i++) {
+                uint32_t h = sh->spent.slots[i].handle;
+                if (!handle_live(h)) continue;
+                uint32_t sg = spent_get_gen_writer(ov, h);
+                if (sg <= max_gen) {
+                    uint32_t old_h = table_unlink_slot(&sh->spent, i);
+                    size_t freed = spent_free_handle(ov, old_h);
+                    sub_entry_bytes(ov, freed);
+                    size_t ss = atomic_load_explicit(&ov->spent_size, memory_order_relaxed);
+                    atomic_store_explicit(&ov->spent_size, ss - 1, memory_order_relaxed);
+                } else if (sg > new_max) {
+                    new_max = sg;
+                }
+            }
+            if (sh->spent.size == 0) {
+                table_drop_slots(ov, &sh->spent);
+            }
+        }
+        enif_rwlock_rwunlock(sh->lock);
+    }
+    ov->max_spent_gen = new_max;
 }
 
 static size_t clear_coins_locked(overlay_t *ov) {
@@ -1287,7 +1278,7 @@ static void overlay_dtor(ErlNifEnv *env, void *obj) {
     slab_pool_clear(&ov->med_pool);
     slab_pool_clear(&ov->id_pool);
     heap_pool_clear(&ov->heap_coins);
-    spent32_pool_clear(&ov->spent32_pool);
+    slab_pool_clear(&ov->spent32_pool);
     heap_pool_clear(&ov->spent_var);
     if (ov->write_lock) enif_mutex_destroy(ov->write_lock);
 }
@@ -1309,7 +1300,7 @@ static ERL_NIF_TERM nif_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     slab_pool_init(&ov->med_pool, sizeof(coin_med_t));
     slab_pool_init(&ov->id_pool, sizeof(coin_id_t));
     heap_pool_init(&ov->heap_coins);
-    spent32_pool_init(&ov->spent32_pool);
+    slab_pool_init(&ov->spent32_pool, sizeof(spent_32_t));
     heap_pool_init(&ov->spent_var);
     ov->fifo_head = HANDLE_NONE;
     ov->fifo_tail = HANDLE_NONE;
@@ -1377,19 +1368,24 @@ static ERL_NIF_TERM nif_apply(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[
             size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
             atomic_store_explicit(&ov->coins_size, cs - 1, memory_order_relaxed);
         }
-        if (table_find_spent(ov, &sh->spent, h32, op.key, op.len, op.vout) < 0) {
+        long si = table_find_spent(ov, &sh->spent, h32, op.key, op.len, op.vout);
+        if (si >= 0) {
+            spent_bump_gen_writer(ov, sh->spent.slots[si].handle, gen);
+            if (gen > ov->max_spent_gen) ov->max_spent_gen = gen;
+        } else {
             if (!table_reserve(ov, &sh->spent)) {
                 ok = 0;
             } else {
                 uint32_t shandle;
                 size_t sbytes;
-                if (!alloc_spent_handle(ov, &op, &shandle, &sbytes)) {
+                if (!alloc_spent_handle(ov, gen, &op, &shandle, &sbytes)) {
                     ok = 0;
                 } else {
                     table_insert_new(&sh->spent, h32, shandle);
                     add_entry_bytes(ov, sbytes);
                     size_t ss = atomic_load_explicit(&ov->spent_size, memory_order_relaxed);
                     atomic_store_explicit(&ov->spent_size, ss + 1, memory_order_relaxed);
+                    if (gen > ov->max_spent_gen) ov->max_spent_gen = gen;
                 }
             }
         }
@@ -1592,19 +1588,24 @@ static ERL_NIF_TERM nif_apply_ids(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
                 size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
                 atomic_store_explicit(&ov->coins_size, cs - 1, memory_order_relaxed);
             }
-            if (table_find_spent(ov, &sh->spent, it->h32, it->op.key, it->op.len, it->op.vout) < 0) {
+            long si = table_find_spent(ov, &sh->spent, it->h32, it->op.key, it->op.len, it->op.vout);
+            if (si >= 0) {
+                spent_bump_gen_writer(ov, sh->spent.slots[si].handle, gen);
+                if (gen > ov->max_spent_gen) ov->max_spent_gen = gen;
+            } else {
                 if (!table_reserve(ov, &sh->spent)) {
                     ok = 0;
                 } else {
                     uint32_t shandle;
                     size_t sbytes;
-                    if (!alloc_spent_handle(ov, &it->op, &shandle, &sbytes)) {
+                    if (!alloc_spent_handle(ov, gen, &it->op, &shandle, &sbytes)) {
                         ok = 0;
                     } else {
                         table_insert_new(&sh->spent, it->h32, shandle);
                         add_entry_bytes(ov, sbytes);
                         size_t ss = atomic_load_explicit(&ov->spent_size, memory_order_relaxed);
                         atomic_store_explicit(&ov->spent_size, ss + 1, memory_order_relaxed);
+                        if (gen > ov->max_spent_gen) ov->max_spent_gen = gen;
                     }
                 }
             }
@@ -2302,6 +2303,22 @@ static ERL_NIF_TERM nif_drop(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]
     return enif_make_uint64(env, n);
 }
 
+/* clear_spent_upto(ov, max_gen): clears uncommitted spent mask entries with
+ * gen <= max_gen (O(1) bulk wipe when max_gen >= max_spent_gen; selective
+ * per-shard reclaim when a pipelined batch N+1 already holds newer entries). */
+static ERL_NIF_TERM nif_clear_spent_upto(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    overlay_t *ov;
+    int64_t max_gen_i64;
+    if (!get_ov(env, argv[0], &ov) || !enif_get_int64(env, argv[1], &max_gen_i64))
+        return enif_make_badarg(env);
+    if (max_gen_i64 < 0) return atom_ok;
+    enif_mutex_lock(ov->write_lock);
+    clear_spent_upto_locked(ov, (uint32_t)max_gen_i64);
+    enif_mutex_unlock(ov->write_lock);
+    return atom_ok;
+}
+
 /* clear(ov, which): :spent, or :all. */
 static ERL_NIF_TERM nif_clear(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
@@ -2363,6 +2380,7 @@ static ErlNifFunc funcs[] = {
     {"gen_of_nif", 3, nif_gen_of, 0},
     {"evict_to_budget_nif", 3, nif_evict_to_budget, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"drop_nif", 2, nif_drop, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"clear_spent_upto_nif", 2, nif_clear_spent_upto, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"clear_nif", 2, nif_clear, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"info_nif", 1, nif_info, 0},
 };

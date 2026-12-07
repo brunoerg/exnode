@@ -501,6 +501,32 @@ defmodule Exnode.Archive.OverlayTest do
     assert Overlay.size(ov) == 0
     assert Overlay.memory(ov) == 0
   end
+
+  test "committed_upto/2 clears only spent masks with gen <= flushed while preserving newer batch N+1 masks" do
+    ov = Overlay.new(1_000_000)
+    sp1 = {<<1::32, 0::224>>, 0}
+    sp2 = {"short_spent_batch1", 1}
+    sp3 = {<<3::32, 0::224>>, 2}
+    sp4 = {"short_spent_batch2", 3}
+
+    ov = Overlay.apply_block_ids(ov, 10, %{{<<10::32, 0::224>>, 0} => 10}, [sp1, sp2])
+    ov = Overlay.apply_block_ids(ov, 11, %{{<<11::32, 0::224>>, 0} => 11}, [sp3, sp4])
+    assert Overlay.spent_size(ov) == 4
+
+    # Batch 1 (up to gen 10) commits while batch 2 (gen 11) is still uncommitted.
+    ov = Overlay.committed_upto(ov, 10)
+    assert Overlay.spent_size(ov) == 2
+    assert Overlay.lookup(ov, sp1) == :unknown
+    assert Overlay.lookup(ov, sp2) == :unknown
+    assert Overlay.lookup(ov, sp3) == :spent
+    assert Overlay.lookup(ov, sp4) == :spent
+
+    # Batch 2 (up to gen 11) commits -> O(1) bulk wipe drops remaining 2 spent masks.
+    ov = Overlay.committed_upto(ov, 11)
+    assert Overlay.spent_size(ov) == 0
+    assert Overlay.lookup(ov, sp3) == :unknown
+    assert Overlay.lookup(ov, sp4) == :unknown
+  end
 end
 
 defmodule Exnode.Archive.TxindexCodecTest do

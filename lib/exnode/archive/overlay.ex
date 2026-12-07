@@ -232,6 +232,23 @@ defmodule Exnode.Archive.Overlay do
     %{ov | flushed: gen}
   end
 
+  @doc """
+  Pipelined counterpart to `committed/2`: clears only uncommitted spent masks
+  with `gen <= gen` (preserving newer batch N+1 spent masks) and evicts
+  committed coins `<= gen` to budget.
+  """
+  def committed_upto(%__MODULE__{tab: t, max: max} = ov, gen) do
+    t0 = System.monotonic_time(:microsecond)
+    :ok = clear_spent_upto_nif(t, gen)
+    t1 = System.monotonic_time(:microsecond)
+    {evicted, all?} = evict_to_budget_nif(t, gen, max)
+    bump(:ov_mask_clear_us, t1 - t0)
+    bump(:ov_evict_us, System.monotonic_time(:microsecond) - t1)
+    bump(:ov_evicted, evicted)
+    if all?, do: bump(:ov_evict_all, 1)
+    %{ov | flushed: gen}
+  end
+
   @doc "Drops everything (disconnect)."
   def clear(%__MODULE__{tab: t} = ov) do
     :ok = clear_nif(t, :all)
@@ -272,6 +289,7 @@ defmodule Exnode.Archive.Overlay do
   defp gen_of_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp evict_to_budget_nif(_t, _flushed, _max), do: :erlang.nif_error(:nif_not_loaded)
   defp drop_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
+  defp clear_spent_upto_nif(_t, _gen), do: :erlang.nif_error(:nif_not_loaded)
   defp clear_nif(_t, _which), do: :erlang.nif_error(:nif_not_loaded)
   defp info_nif(_t), do: :erlang.nif_error(:nif_not_loaded)
 
