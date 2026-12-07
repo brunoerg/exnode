@@ -67,6 +67,7 @@ defmodule Exnode.P2P.BlockDownload do
 
   alias Exnode.Chain.{HeaderIndex, Headers, State}
   alias Exnode.Clock
+  alias Exnode.Validation.Milestone
 
   @window 1024
   @max_per_peer 16
@@ -223,6 +224,8 @@ defmodule Exnode.P2P.BlockDownload do
        woken: %{},
        wake_queued: false,
        max_bytes: Keyword.get(opts, :max_bytes, @max_bytes),
+       window: Keyword.get(opts, :window, @window),
+       milestone: Keyword.get(opts, :milestone),
        bytes: 0,
        estimate: Keyword.get(opts, :initial_estimate, @initial_estimate),
        stats: %{}
@@ -532,7 +535,7 @@ defmodule Exnode.P2P.BlockDownload do
     mine = Map.get(st.per_peer, peer, MapSet.new())
     free = @max_per_peer - MapSet.size(mine)
     idx = Headers.index(st.headers)
-    best = best_hash && HeaderIndex.lookup(idx, best_hash)
+    best = cap_to_milestone(st.milestone, idx, best_hash && HeaderIndex.lookup(idx, best_hash))
 
     cond do
       free <= 0 or best == nil ->
@@ -549,9 +552,24 @@ defmodule Exnode.P2P.BlockDownload do
     end
   end
 
+  defp cap_to_milestone(nil, _idx, best), do: best
+  defp cap_to_milestone(_ms, _idx, nil), do: nil
+
+  defp cap_to_milestone(%Milestone{height: mh, hash: mhash}, idx, best) do
+    case HeaderIndex.lookup(idx, mhash) do
+      %{height: ^mh, status: status} = ms_entry when status != :failed ->
+        if best.height >= mh and match?(%{hash: ^mhash}, HeaderIndex.ancestor(idx, best, mh)),
+          do: ms_entry,
+          else: nil
+
+      _ ->
+        nil
+    end
+  end
+
   defp walk(st, idx, peer, best, tip_e, free, mine) do
     fork = HeaderIndex.last_common_ancestor(idx, tip_e, best)
-    window_end = min(best.height, fork.height + @window)
+    window_end = min(best.height, fork.height + st.window)
 
     # The cursor, if still on this peer's best chain and above the fork.
     start =
