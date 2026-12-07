@@ -574,6 +574,8 @@ defmodule Exnode.Node do
               ),
             prefetch_depth: prefetch_depth,
             prefetch_read_handles: prefetch_read_handles,
+            pending_memory_bytes:
+              Keyword.get(opts, :pending_memory_bytes, ChainState.default_pending_memory_bytes()),
             mempool: n.mempool,
             mempool_activity: mempool_activity,
             cache_bytes: Keyword.get(opts, :cache_bytes, 450 * 1024 * 1024),
