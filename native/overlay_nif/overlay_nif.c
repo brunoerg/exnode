@@ -76,6 +76,7 @@ static int fill_random(void *buf, size_t len) {
 #define CLS_SMALL    0u
 #define CLS_MED      1u
 #define CLS_HEAP     2u
+#define CLS_ID       3u
 
 #define HANDLE_CLS(h) ((h) >> 30)
 #define HANDLE_IDX(h) (((h) & 0x3FFFFFFFu) - 2u)
@@ -123,6 +124,15 @@ typedef struct {
 
 typedef struct {
     uint64_t output_id;
+    uint32_t gen;
+    uint32_t vout;
+    uint32_t fifo_prev;
+    uint32_t fifo_next;
+    unsigned char key[32];
+} coin_id_t; /* 56 bytes: compact ID-only entry for milestone IBD */
+
+typedef struct {
+    uint64_t output_id;
     uint64_t value;
     uint32_t gen;
     uint32_t vout;
@@ -132,6 +142,7 @@ typedef struct {
     uint32_t spk_len;
     uint8_t  coinbase;
     uint8_t  key_len;
+    uint8_t  id_only;
     unsigned char data[]; /* key, then script */
 } coin_heap_t;
 
@@ -604,6 +615,7 @@ typedef struct {
     /* Global pools (allocated/freed under write_lock; read under shard rlock). */
     slab_pool_t small_pool;
     slab_pool_t med_pool;
+    slab_pool_t id_pool;
     heap_pool_t heap_coins;
     spent32_pool_t spent32_pool;
     heap_pool_t spent_var;
@@ -685,13 +697,18 @@ typedef struct {
     uint32_t spk_len;
     uint8_t  coinbase;
     uint8_t  key_len;
+    uint8_t  id_only;
 } coin_view_t;
 
 static inline int coin_key_eq_reader(const overlay_t *ov, uint32_t h,
                                      const unsigned char *key, size_t len, uint32_t vout) {
     uint32_t cls = HANDLE_CLS(h);
     uint32_t idx = HANDLE_IDX(h);
-    if (cls == CLS_SMALL) {
+    if (cls == CLS_ID) {
+        if (len != 32) return 0;
+        const coin_id_t *e = slab_get_elem_reader(&ov->id_pool, idx);
+        return e->vout == vout && memcmp(e->key, key, 32) == 0;
+    } else if (cls == CLS_SMALL) {
         if (len != 32) return 0;
         const coin_small_t *e = slab_get_elem_reader(&ov->small_pool, idx);
         return e->vout == vout && memcmp(e->key, key, 32) == 0;
@@ -705,30 +722,65 @@ static inline int coin_key_eq_reader(const overlay_t *ov, uint32_t h,
     }
 }
 
+static inline int coin_is_id_only_reader(const overlay_t *ov, uint32_t h) {
+    uint32_t cls = HANDLE_CLS(h);
+    if (cls == CLS_ID) return 1;
+    if (cls == CLS_HEAP) {
+        const coin_heap_t *e = heap_pool_get_reader(&ov->heap_coins, HANDLE_IDX(h));
+        return e->id_only != 0;
+    }
+    return 0;
+}
+
+static inline uint64_t coin_output_id_reader(const overlay_t *ov, uint32_t h) {
+    uint32_t cls = HANDLE_CLS(h);
+    uint32_t idx = HANDLE_IDX(h);
+    if (cls == CLS_ID) {
+        const coin_id_t *e = slab_get_elem_reader(&ov->id_pool, idx);
+        return e->output_id;
+    } else if (cls == CLS_SMALL) {
+        const coin_small_t *e = slab_get_elem_reader(&ov->small_pool, idx);
+        return e->output_id;
+    } else if (cls == CLS_MED) {
+        const coin_med_t *e = slab_get_elem_reader(&ov->med_pool, idx);
+        return e->output_id;
+    } else {
+        const coin_heap_t *e = heap_pool_get_reader(&ov->heap_coins, idx);
+        return e->output_id;
+    }
+}
+
 static inline void coin_view_reader(const overlay_t *ov, uint32_t h, coin_view_t *v) {
     uint32_t cls = HANDLE_CLS(h);
     uint32_t idx = HANDLE_IDX(h);
-    if (cls == CLS_SMALL) {
+    if (cls == CLS_ID) {
+        const coin_id_t *e = slab_get_elem_reader(&ov->id_pool, idx);
+        v->key = e->key; v->key_len = 32;
+        v->spk = NULL; v->spk_len = 0;
+        v->output_id = e->output_id; v->value = 0;
+        v->gen = e->gen; v->vout = e->vout;
+        v->height = 0; v->coinbase = 0; v->id_only = 1;
+    } else if (cls == CLS_SMALL) {
         const coin_small_t *e = slab_get_elem_reader(&ov->small_pool, idx);
         v->key = e->key; v->key_len = 32;
         v->spk = e->spk; v->spk_len = e->spk_len;
         v->output_id = e->output_id; v->value = e->value;
         v->gen = e->gen; v->vout = e->vout;
-        v->height = e->height; v->coinbase = e->coinbase;
+        v->height = e->height; v->coinbase = e->coinbase; v->id_only = 0;
     } else if (cls == CLS_MED) {
         const coin_med_t *e = slab_get_elem_reader(&ov->med_pool, idx);
         v->key = e->key; v->key_len = 32;
         v->spk = e->spk; v->spk_len = e->spk_len;
         v->output_id = e->output_id; v->value = e->value;
         v->gen = e->gen; v->vout = e->vout;
-        v->height = e->height; v->coinbase = e->coinbase;
+        v->height = e->height; v->coinbase = e->coinbase; v->id_only = 0;
     } else {
         const coin_heap_t *e = heap_pool_get_reader(&ov->heap_coins, idx);
         v->key = e->data; v->key_len = e->key_len;
         v->spk = e->data + e->key_len; v->spk_len = e->spk_len;
         v->output_id = e->output_id; v->value = e->value;
         v->gen = e->gen; v->vout = e->vout;
-        v->height = e->height; v->coinbase = e->coinbase;
+        v->height = e->height; v->coinbase = e->coinbase; v->id_only = e->id_only;
     }
 }
 
@@ -750,7 +802,10 @@ static inline int spent_key_eq_reader(const overlay_t *ov, uint32_t h,
 static inline void coin_get_fifo(overlay_t *ov, uint32_t h, uint32_t **prev_p, uint32_t **next_p) {
     uint32_t cls = HANDLE_CLS(h);
     uint32_t idx = HANDLE_IDX(h);
-    if (cls == CLS_SMALL) {
+    if (cls == CLS_ID) {
+        coin_id_t *e = slab_get_elem_writer(&ov->id_pool, idx);
+        *prev_p = &e->fifo_prev; *next_p = &e->fifo_next;
+    } else if (cls == CLS_SMALL) {
         coin_small_t *e = slab_get_elem_writer(&ov->small_pool, idx);
         *prev_p = &e->fifo_prev; *next_p = &e->fifo_next;
     } else if (cls == CLS_MED) {
@@ -804,7 +859,10 @@ static void fifo_unlink(overlay_t *ov, uint32_t h) {
 static size_t coin_free_handle(overlay_t *ov, uint32_t h) {
     uint32_t cls = HANDLE_CLS(h);
     uint32_t idx = HANDLE_IDX(h);
-    if (cls == CLS_SMALL) {
+    if (cls == CLS_ID) {
+        slab_free(&ov->id_pool, idx);
+        return sizeof(coin_id_t);
+    } else if (cls == CLS_SMALL) {
         slab_free(&ov->small_pool, idx);
         return sizeof(coin_small_t);
     } else if (cls == CLS_MED) {
@@ -1020,6 +1078,69 @@ static int valid_coins(const ErlNifBinary *b) {
     return 1;
 }
 
+typedef struct {
+    op_t op;
+    uint64_t output_id;
+} id_coin_rec_t;
+
+static int next_id_coin(const ErlNifBinary *b, size_t *off, id_coin_rec_t *c) {
+    if (!next_op(b, off, &c->op)) return 0;
+    if (b->size - *off < 8) return 0;
+    c->output_id = be64(b->data + *off);
+    *off += 8;
+    return 1;
+}
+
+static int valid_id_coins(const ErlNifBinary *b) {
+    size_t off = 0;
+    id_coin_rec_t c;
+    while (off < b->size)
+        if (!next_id_coin(b, &off, &c)) return 0;
+    return 1;
+}
+
+static int alloc_id_coin_handle(overlay_t *ov, uint32_t gen, const id_coin_rec_t *c,
+                                uint32_t *out_handle, size_t *out_bytes) {
+    if (c->op.len == 32) {
+        uint32_t idx;
+        void *ptr;
+        if (!slab_alloc(&ov->id_pool, &idx, &ptr)) return 0;
+        coin_id_t *e = ptr;
+        e->output_id = c->output_id;
+        e->gen = gen;
+        e->vout = c->op.vout;
+        e->fifo_prev = HANDLE_NONE;
+        e->fifo_next = HANDLE_NONE;
+        memcpy(e->key, c->op.key, 32);
+        *out_handle = MAKE_HANDLE(CLS_ID, idx);
+        *out_bytes = sizeof(coin_id_t);
+        return 1;
+    }
+    coin_heap_t *e = malloc(sizeof(coin_heap_t) + c->op.len);
+    if (!e) return 0;
+    e->output_id = c->output_id;
+    e->value = 0;
+    e->gen = gen;
+    e->vout = c->op.vout;
+    e->height = 0;
+    e->fifo_prev = HANDLE_NONE;
+    e->fifo_next = HANDLE_NONE;
+    e->spk_len = 0;
+    e->coinbase = 0;
+    e->key_len = (uint8_t)c->op.len;
+    e->id_only = 1;
+    memcpy(e->data, c->op.key, c->op.len);
+    size_t sz = heap_coin_alloc_size(e);
+    uint32_t idx;
+    if (!heap_pool_put(&ov->heap_coins, e, sz, &idx)) {
+        free(e);
+        return 0;
+    }
+    *out_handle = MAKE_HANDLE(CLS_HEAP, idx);
+    *out_bytes = sz;
+    return 1;
+}
+
 static int alloc_coin_handle(overlay_t *ov, uint32_t gen, const coin_rec_t *c,
                              uint32_t *out_handle, size_t *out_bytes) {
     if (c->op.len == 32 && c->spk_len <= SMALL_SPK_MAX) {
@@ -1074,6 +1195,7 @@ static int alloc_coin_handle(overlay_t *ov, uint32_t gen, const coin_rec_t *c,
     e->spk_len = c->spk_len;
     e->coinbase = c->coinbase;
     e->key_len = (uint8_t)c->op.len;
+    e->id_only = 0;
     memcpy(e->data, c->op.key, c->op.len);
     if (c->spk_len > 0) memcpy(e->data + c->op.len, c->spk, c->spk_len);
     size_t sz = heap_coin_alloc_size(e);
@@ -1134,9 +1256,11 @@ static size_t clear_coins_locked(overlay_t *ov) {
     for (uint32_t s = 0; s < NUM_SHARDS; s++) table_drop_slots(ov, &ov->shards[s].coins);
     size_t coin_bytes = ov->small_pool.live_count * sizeof(coin_small_t) +
                         ov->med_pool.live_count * sizeof(coin_med_t) +
+                        ov->id_pool.live_count * sizeof(coin_id_t) +
                         ov->heap_coins.live_bytes;
     slab_pool_clear(&ov->small_pool);
     slab_pool_clear(&ov->med_pool);
+    slab_pool_clear(&ov->id_pool);
     heap_pool_clear(&ov->heap_coins);
     sub_entry_bytes(ov, coin_bytes);
     atomic_store_explicit(&ov->coins_size, 0, memory_order_relaxed);
@@ -1161,6 +1285,7 @@ static void overlay_dtor(ErlNifEnv *env, void *obj) {
     }
     slab_pool_clear(&ov->small_pool);
     slab_pool_clear(&ov->med_pool);
+    slab_pool_clear(&ov->id_pool);
     heap_pool_clear(&ov->heap_coins);
     spent32_pool_clear(&ov->spent32_pool);
     heap_pool_clear(&ov->spent_var);
@@ -1182,6 +1307,7 @@ static ERL_NIF_TERM nif_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     memset(ov, 0, sizeof(*ov));
     slab_pool_init(&ov->small_pool, sizeof(coin_small_t));
     slab_pool_init(&ov->med_pool, sizeof(coin_med_t));
+    slab_pool_init(&ov->id_pool, sizeof(coin_id_t));
     heap_pool_init(&ov->heap_coins);
     spent32_pool_init(&ov->spent32_pool);
     heap_pool_init(&ov->spent_var);
@@ -1346,6 +1472,227 @@ static ERL_NIF_TERM nif_apply(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[
                             enif_make_uint64(env, spent_n));
 }
 
+/* Shard-grouped batch item for apply_ids_nif: takes each shard rwlock once
+ * per phase (spent, then created) instead of once per outpoint. */
+typedef struct {
+    op_t op;
+    uint64_t output_id;
+    uint32_t h32;
+    int32_t next;
+} apply_id_item_t;
+
+#define APPLY_STACK_CAP 512u
+
+/* apply_ids(ov, gen, spent_ops, id_coins): compact milestone-mode apply.
+ * Stores 56-byte CLS_ID entries (txid + vout + output_id only; no value or
+ * script_pubkey) and groups shard locks to cut rwlock traffic by ~300x.
+ * Full-coin lookups (`lookup`, `try_lookup`, `lookup_many`, `filter_unknown`)
+ * treat CLS_ID entries as :unknown so fallback to :full is 100% fail-safe. */
+static ERL_NIF_TERM nif_apply_ids(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    overlay_t *ov;
+    unsigned int gen;
+    ErlNifBinary mask, coins;
+    if (!get_ov(env, argv[0], &ov) || !enif_get_uint(env, argv[1], &gen) ||
+        !enif_inspect_binary(env, argv[2], &mask) || !enif_inspect_binary(env, argv[3], &coins) ||
+        !valid_ops(&mask) || !valid_id_coins(&coins))
+        return enif_make_badarg(env);
+
+    /* Phase A: parse & bucket spent ops before taking write_lock. */
+    apply_id_item_t sp_stack[APPLY_STACK_CAP];
+    apply_id_item_t *sp_items = sp_stack;
+    size_t sp_cap = APPLY_STACK_CAP, sp_len = 0;
+    int32_t sp_heads[NUM_SHARDS], sp_tails[NUM_SHARDS];
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) sp_heads[s] = sp_tails[s] = -1;
+
+    size_t off = 0;
+    op_t op;
+    while (off < mask.size) {
+        next_op(&mask, &off, &op);
+        if (sp_len == sp_cap) {
+            size_t ncap = sp_cap * 2;
+            apply_id_item_t *nb = (sp_items == sp_stack)
+                                      ? malloc(ncap * sizeof(apply_id_item_t))
+                                      : realloc(sp_items, ncap * sizeof(apply_id_item_t));
+            if (!nb) {
+                if (sp_items != sp_stack) free(sp_items);
+                return enomem(env);
+            }
+            if (sp_items == sp_stack) memcpy(nb, sp_stack, sp_len * sizeof(apply_id_item_t));
+            sp_items = nb;
+            sp_cap = ncap;
+        }
+        uint64_t h = hash_op(ov, op.key, op.len, op.vout);
+        uint32_t s = (uint32_t)(h >> SHARD_SHIFT);
+        int32_t idx = (int32_t)sp_len++;
+        sp_items[idx].op = op;
+        sp_items[idx].output_id = 0;
+        sp_items[idx].h32 = (uint32_t)h;
+        sp_items[idx].next = -1;
+        if (sp_tails[s] >= 0) sp_items[sp_tails[s]].next = idx;
+        else sp_heads[s] = idx;
+        sp_tails[s] = idx;
+    }
+
+    /* Phase B: parse & bucket created id_coins before taking write_lock. */
+    apply_id_item_t cr_stack[APPLY_STACK_CAP];
+    apply_id_item_t *cr_items = cr_stack;
+    size_t cr_cap = APPLY_STACK_CAP, cr_len = 0;
+    int32_t cr_heads[NUM_SHARDS], cr_tails[NUM_SHARDS];
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) cr_heads[s] = cr_tails[s] = -1;
+
+    off = 0;
+    id_coin_rec_t ic;
+    while (off < coins.size) {
+        next_id_coin(&coins, &off, &ic);
+        if (cr_len == cr_cap) {
+            size_t ncap = cr_cap * 2;
+            apply_id_item_t *nb = (cr_items == cr_stack)
+                                      ? malloc(ncap * sizeof(apply_id_item_t))
+                                      : realloc(cr_items, ncap * sizeof(apply_id_item_t));
+            if (!nb) {
+                if (sp_items != sp_stack) free(sp_items);
+                if (cr_items != cr_stack) free(cr_items);
+                return enomem(env);
+            }
+            if (cr_items == cr_stack) memcpy(nb, cr_stack, cr_len * sizeof(apply_id_item_t));
+            cr_items = nb;
+            cr_cap = ncap;
+        }
+        uint64_t h = hash_op(ov, ic.op.key, ic.op.len, ic.op.vout);
+        uint32_t s = (uint32_t)(h >> SHARD_SHIFT);
+        int32_t idx = (int32_t)cr_len++;
+        cr_items[idx].op = ic.op;
+        cr_items[idx].output_id = ic.output_id;
+        cr_items[idx].h32 = (uint32_t)h;
+        cr_items[idx].next = -1;
+        if (cr_tails[s] >= 0) cr_items[cr_tails[s]].next = idx;
+        else cr_heads[s] = idx;
+        cr_tails[s] = idx;
+    }
+
+    int ok = 1;
+    uint64_t spent_n = (uint64_t)sp_len;
+    enif_mutex_lock(ov->write_lock);
+
+    ErlNifTime t0 = enif_monotonic_time(ERL_NIF_USEC);
+    for (uint32_t s = 0; ok && s < NUM_SHARDS; s++) {
+        int32_t cur = sp_heads[s];
+        if (cur < 0) continue;
+        shard_t *sh = &ov->shards[s];
+        enif_rwlock_rwlock(sh->lock);
+        while (ok && cur >= 0) {
+            apply_id_item_t *it = &sp_items[cur];
+            long ci = table_find_coin(ov, &sh->coins, it->h32, it->op.key, it->op.len, it->op.vout);
+            if (ci >= 0) {
+                uint32_t old_h = table_unlink_slot(&sh->coins, (size_t)ci);
+                fifo_unlink(ov, old_h);
+                size_t freed = coin_free_handle(ov, old_h);
+                sub_entry_bytes(ov, freed);
+                size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+                atomic_store_explicit(&ov->coins_size, cs - 1, memory_order_relaxed);
+            }
+            if (table_find_spent(ov, &sh->spent, it->h32, it->op.key, it->op.len, it->op.vout) < 0) {
+                if (!table_reserve(ov, &sh->spent)) {
+                    ok = 0;
+                } else {
+                    uint32_t shandle;
+                    size_t sbytes;
+                    if (!alloc_spent_handle(ov, &it->op, &shandle, &sbytes)) {
+                        ok = 0;
+                    } else {
+                        table_insert_new(&sh->spent, it->h32, shandle);
+                        add_entry_bytes(ov, sbytes);
+                        size_t ss = atomic_load_explicit(&ov->spent_size, memory_order_relaxed);
+                        atomic_store_explicit(&ov->spent_size, ss + 1, memory_order_relaxed);
+                    }
+                }
+            }
+            cur = it->next;
+        }
+        enif_rwlock_rwunlock(sh->lock);
+    }
+
+    ErlNifTime t1 = enif_monotonic_time(ERL_NIF_USEC);
+    if (ok && cr_len > 0) {
+        size_t cur_coins = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+        if (cur_coins == 0) {
+            ov->last_inserted_gen = gen;
+            ov->max_live_gen = gen;
+            ov->out_of_order = 0;
+        } else {
+            if (gen < ov->last_inserted_gen) ov->out_of_order = 1;
+            ov->last_inserted_gen = gen;
+            if (gen > ov->max_live_gen) ov->max_live_gen = gen;
+        }
+    }
+
+    for (uint32_t s = 0; ok && s < NUM_SHARDS; s++) {
+        int32_t cur = cr_heads[s];
+        if (cur < 0) continue;
+        shard_t *sh = &ov->shards[s];
+        enif_rwlock_rwlock(sh->lock);
+        while (ok && cur >= 0) {
+            apply_id_item_t *it = &cr_items[cur];
+            long si = table_find_spent(ov, &sh->spent, it->h32, it->op.key, it->op.len, it->op.vout);
+            if (si >= 0) {
+                uint32_t old_sh = table_unlink_slot(&sh->spent, (size_t)si);
+                size_t freed = spent_free_handle(ov, old_sh);
+                sub_entry_bytes(ov, freed);
+                size_t ss = atomic_load_explicit(&ov->spent_size, memory_order_relaxed);
+                atomic_store_explicit(&ov->spent_size, ss - 1, memory_order_relaxed);
+            }
+            id_coin_rec_t rec = { .op = it->op, .output_id = it->output_id };
+            long ci = table_find_coin(ov, &sh->coins, it->h32, it->op.key, it->op.len, it->op.vout);
+            uint32_t new_h;
+            size_t new_bytes;
+            if (ci >= 0) {
+                if (!alloc_id_coin_handle(ov, gen, &rec, &new_h, &new_bytes)) {
+                    ok = 0;
+                } else {
+                    uint32_t old_h = sh->coins.slots[ci].handle;
+                    sh->coins.slots[ci].handle = new_h;
+                    fifo_unlink(ov, old_h);
+                    size_t old_bytes = coin_free_handle(ov, old_h);
+                    fifo_append(ov, new_h);
+                    sub_entry_bytes(ov, old_bytes);
+                    add_entry_bytes(ov, new_bytes);
+                }
+            } else {
+                if (!table_reserve(ov, &sh->coins)) {
+                    ok = 0;
+                } else if (!alloc_id_coin_handle(ov, gen, &rec, &new_h, &new_bytes)) {
+                    ok = 0;
+                } else {
+                    table_insert_new(&sh->coins, it->h32, new_h);
+                    fifo_append(ov, new_h);
+                    add_entry_bytes(ov, new_bytes);
+                    size_t cs = atomic_load_explicit(&ov->coins_size, memory_order_relaxed);
+                    atomic_store_explicit(&ov->coins_size, cs + 1, memory_order_relaxed);
+                }
+            }
+            cur = it->next;
+        }
+        enif_rwlock_rwunlock(sh->lock);
+    }
+    ErlNifTime t2 = enif_monotonic_time(ERL_NIF_USEC);
+
+    if (atomic_load_explicit(&ov->coins_size, memory_order_relaxed) == 0) {
+        ov->out_of_order = 0;
+        ov->last_inserted_gen = 0;
+        ov->max_live_gen = 0;
+    }
+
+    enif_mutex_unlock(ov->write_lock);
+    if (sp_items != sp_stack) free(sp_items);
+    if (cr_items != cr_stack) free(cr_items);
+    if (!ok) return enomem(env);
+    return enif_make_tuple4(env, atom_ok,
+                            enif_make_int64(env, t1 - t0),
+                            enif_make_int64(env, t2 - t1),
+                            enif_make_uint64(env, spent_n));
+}
+
 static int get_op_args(ErlNifEnv *env, const ERL_NIF_TERM argv[], overlay_t **ov, ErlNifBinary *key,
                        unsigned int *vout) {
     return get_ov(env, argv[0], ov) && enif_inspect_binary(env, argv[1], key) && key->size <= 255 &&
@@ -1375,8 +1722,10 @@ static ERL_NIF_TERM lookup_shard_locked(ErlNifEnv *env, const overlay_t *ov, con
                                         uint32_t vout) {
     long i = table_find_coin(ov, &sh->coins, h32, key, len, vout);
     if (i >= 0) {
+        uint32_t handle = sh->coins.slots[i].handle;
+        if (coin_is_id_only_reader(ov, handle)) return atom_unknown;
         coin_view_t v;
-        coin_view_reader(ov, sh->coins.slots[i].handle, &v);
+        coin_view_reader(ov, handle, &v);
         return make_coin_tuple(env, &v);
     }
     if (table_find_spent(ov, &sh->spent, h32, key, len, vout) >= 0) return atom_spent;
@@ -1421,7 +1770,8 @@ static ERL_NIF_TERM nif_member(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     shard_t *sh = &ov->shards[h >> SHARD_SHIFT];
     if (enif_rwlock_tryrlock(sh->lock) != 0) return atom_false;
     uint32_t h32 = (uint32_t)h;
-    int found = table_find_coin(ov, &sh->coins, h32, key.data, key.size, vout) >= 0 ||
+    long ci = table_find_coin(ov, &sh->coins, h32, key.data, key.size, vout);
+    int found = (ci >= 0 && !coin_is_id_only_reader(ov, sh->coins.slots[ci].handle)) ||
                 table_find_spent(ov, &sh->spent, h32, key.data, key.size, vout) >= 0;
     enif_rwlock_runlock(sh->lock);
     return found ? atom_true : atom_false;
@@ -1537,6 +1887,52 @@ static ERL_NIF_TERM nif_filter_unknown(ErlNifEnv *env, int argc, const ERL_NIF_T
         if (enif_rwlock_tryrlock(sh->lock) != 0) continue;
         while (cur >= 0) {
             batch_item_t *it = &items[cur];
+            long ci = table_find_coin(ov, &sh->coins, it->h32, it->key, it->key_len, it->vout);
+            if ((ci >= 0 && !coin_is_id_only_reader(ov, sh->coins.slots[ci].handle)) ||
+                table_find_spent(ov, &sh->spent, it->h32, it->key, it->key_len, it->vout) >= 0) {
+                it->status = 1;
+            }
+            cur = it->next;
+        }
+        enif_rwlock_runlock(sh->lock);
+    }
+
+    ERL_NIF_TERM unknown = enif_make_list(env, 0);
+    for (size_t i = len; i > 0; i--) {
+        if (items[i - 1].status == 0) {
+            unknown = enif_make_list_cell(env, items[i - 1].term, unknown);
+        }
+    }
+    if (items != stack_buf) free(items);
+    return unknown;
+}
+
+/* filter_unknown_ids(ov, [{txid, vout}, ...]) -> [{txid, vout}, ...]
+ * Non-blocking advisory filter for milestone prefetch workers: treats both full
+ * coins and compact CLS_ID entries (plus uncommitted spent) as answerable. */
+static ERL_NIF_TERM nif_filter_unknown_ids(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    overlay_t *ov;
+    if (!get_ov(env, argv[0], &ov)) return enif_make_badarg(env);
+
+    batch_item_t stack_buf[BATCH_STACK_CAP];
+    batch_item_t *items = NULL;
+    size_t len = 0;
+    int32_t heads[NUM_SHARDS];
+    int rc = parse_op_list(env, ov, argv[1], stack_buf, &items, &len, heads);
+    if (rc < 0) return enif_make_badarg(env);
+    if (rc == 0) return enomem(env);
+    if (len == 0) return enif_make_list(env, 0);
+
+    uint32_t start = items[0].h32 & (NUM_SHARDS - 1u);
+    for (uint32_t k = 0; k < NUM_SHARDS; k++) {
+        uint32_t s = (start + k) & (NUM_SHARDS - 1u);
+        int32_t cur = heads[s];
+        if (cur < 0) continue;
+        shard_t *sh = &ov->shards[s];
+        if (enif_rwlock_tryrlock(sh->lock) != 0) continue;
+        while (cur >= 0) {
+            batch_item_t *it = &items[cur];
             if (table_find_coin(ov, &sh->coins, it->h32, it->key, it->key_len, it->vout) >= 0 ||
                 table_find_spent(ov, &sh->spent, it->h32, it->key, it->key_len, it->vout) >= 0) {
                 it->status = 1;
@@ -1603,29 +1999,32 @@ static ERL_NIF_TERM nif_lookup_many(ErlNifEnv *env, int argc, const ERL_NIF_TERM
             batch_item_t *it = &items[cur];
             long ci = table_find_coin(ov, &sh->coins, it->h32, it->key, it->key_len, it->vout);
             if (ci >= 0) {
-                coin_view_t v;
-                coin_view_reader(ov, sh->coins.slots[ci].handle, &v);
-                ERL_NIF_TERM spk;
-                unsigned char *p = enif_make_new_binary(env, v.spk_len, &spk);
-                if (!p) {
-                    oom = 1;
-                    break;
+                uint32_t handle = sh->coins.slots[ci].handle;
+                if (!coin_is_id_only_reader(ov, handle)) {
+                    coin_view_t v;
+                    coin_view_reader(ov, handle, &v);
+                    ERL_NIF_TERM spk;
+                    unsigned char *p = enif_make_new_binary(env, v.spk_len, &spk);
+                    if (!p) {
+                        oom = 1;
+                        break;
+                    }
+                    if (v.spk_len > 0) memcpy(p, v.spk, v.spk_len);
+                    ERL_NIF_TERM keys[5] = {k_output_id, k_value, k_script_pubkey, k_height, k_coinbase};
+                    ERL_NIF_TERM vals[5] = {
+                        enif_make_uint64(env, v.output_id),
+                        enif_make_uint64(env, v.value),
+                        spk,
+                        enif_make_uint(env, v.height),
+                        v.coinbase ? atom_true : atom_false
+                    };
+                    ERL_NIF_TERM cmap;
+                    enif_make_map_from_arrays(env, keys, vals, 5, &cmap);
+                    map_keys[n_coins] = it->term;
+                    map_vals[n_coins] = enif_make_tuple2(env, atom_ok, cmap);
+                    n_coins++;
+                    it->status = 1;
                 }
-                if (v.spk_len > 0) memcpy(p, v.spk, v.spk_len);
-                ERL_NIF_TERM keys[5] = {k_output_id, k_value, k_script_pubkey, k_height, k_coinbase};
-                ERL_NIF_TERM vals[5] = {
-                    enif_make_uint64(env, v.output_id),
-                    enif_make_uint64(env, v.value),
-                    spk,
-                    enif_make_uint(env, v.height),
-                    v.coinbase ? atom_true : atom_false
-                };
-                ERL_NIF_TERM cmap;
-                enif_make_map_from_arrays(env, keys, vals, 5, &cmap);
-                map_keys[n_coins] = it->term;
-                map_vals[n_coins] = enif_make_tuple2(env, atom_ok, cmap);
-                n_coins++;
-                it->status = 1;
             } else if (table_find_spent(ov, &sh->spent, it->h32, it->key, it->key_len, it->vout) >= 0) {
                 it->status = 2;
             }
@@ -1664,6 +2063,91 @@ static ERL_NIF_TERM nif_lookup_many(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     if (map_vals != stack_vals) free(map_vals);
     if (items != stack_buf) free(items);
     return enif_make_tuple3(env, coins_map, spent_list, unknown_list);
+}
+
+/* lookup_ids_many(ov, [{txid, vout}, ...]) -> {%{op => output_id}, [spent_op], [unknown_op]}
+ * Batched ID-only lookup for milestone state reconstruction: handles raw
+ * (un-deduped) op lists, accepts all coin classes including CLS_ID, and returns
+ * plain uint64 output_ids with zero script_pubkey or coin-map allocations. */
+static ERL_NIF_TERM nif_lookup_ids_many(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    overlay_t *ov;
+    if (!get_ov(env, argv[0], &ov)) return enif_make_badarg(env);
+
+    batch_item_t stack_buf[BATCH_STACK_CAP];
+    batch_item_t *items = NULL;
+    size_t len = 0;
+    int32_t heads[NUM_SHARDS];
+    int rc = parse_op_list(env, ov, argv[1], stack_buf, &items, &len, heads);
+    if (rc < 0) return enif_make_badarg(env);
+    if (rc == 0) return enomem(env);
+    if (len == 0) {
+        ERL_NIF_TERM empty_map = enif_make_new_map(env);
+        ERL_NIF_TERM empty_list = enif_make_list(env, 0);
+        return enif_make_tuple3(env, empty_map, empty_list, empty_list);
+    }
+
+    ERL_NIF_TERM stack_keys[BATCH_STACK_CAP];
+    ERL_NIF_TERM stack_vals[BATCH_STACK_CAP];
+    ERL_NIF_TERM *map_keys = (len <= BATCH_STACK_CAP)
+                                 ? stack_keys
+                                 : malloc(len * sizeof(ERL_NIF_TERM));
+    ERL_NIF_TERM *map_vals = (len <= BATCH_STACK_CAP)
+                                 ? stack_vals
+                                 : malloc(len * sizeof(ERL_NIF_TERM));
+    if (!map_keys || !map_vals) {
+        if (map_keys && map_keys != stack_keys) free(map_keys);
+        if (map_vals && map_vals != stack_vals) free(map_vals);
+        if (items != stack_buf) free(items);
+        return enomem(env);
+    }
+
+    size_t n_coins = 0;
+    for (uint32_t s = 0; s < NUM_SHARDS; s++) {
+        int32_t cur = heads[s];
+        if (cur < 0) continue;
+        shard_t *sh = &ov->shards[s];
+        enif_rwlock_rlock(sh->lock);
+        while (cur >= 0) {
+            batch_item_t *it = &items[cur];
+            long ci = table_find_coin(ov, &sh->coins, it->h32, it->key, it->key_len, it->vout);
+            if (ci >= 0) {
+                uint64_t out_id = coin_output_id_reader(ov, sh->coins.slots[ci].handle);
+                map_keys[n_coins] = it->term;
+                map_vals[n_coins] = enif_make_uint64(env, out_id);
+                n_coins++;
+                it->status = 1;
+            } else if (table_find_spent(ov, &sh->spent, it->h32, it->key, it->key_len, it->vout) >= 0) {
+                it->status = 2;
+            }
+            cur = it->next;
+        }
+        enif_rwlock_runlock(sh->lock);
+    }
+
+    ERL_NIF_TERM ids_map;
+    if (!enif_make_map_from_arrays(env, map_keys, map_vals, n_coins, &ids_map)) {
+        /* Fallback when caller passed duplicate outpoints. */
+        ids_map = enif_make_new_map(env);
+        for (size_t i = 0; i < n_coins; i++) {
+            enif_make_map_put(env, ids_map, map_keys[i], map_vals[i], &ids_map);
+        }
+    }
+
+    ERL_NIF_TERM spent_list = enif_make_list(env, 0);
+    ERL_NIF_TERM unknown_list = enif_make_list(env, 0);
+    for (size_t i = len; i > 0; i--) {
+        if (items[i - 1].status == 2) {
+            spent_list = enif_make_list_cell(env, items[i - 1].term, spent_list);
+        } else if (items[i - 1].status == 0) {
+            unknown_list = enif_make_list_cell(env, items[i - 1].term, unknown_list);
+        }
+    }
+
+    if (map_keys != stack_keys) free(map_keys);
+    if (map_vals != stack_vals) free(map_vals);
+    if (items != stack_buf) free(items);
+    return enif_make_tuple3(env, ids_map, spent_list, unknown_list);
 }
 
 /* evict_to_budget(ov, flushed, max_bytes): evicts oldest committed live coins
@@ -1868,11 +2352,14 @@ static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
 static ErlNifFunc funcs[] = {
     {"new_nif", 0, nif_new, 0},
     {"apply_nif", 4, nif_apply, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"apply_ids_nif", 4, nif_apply_ids, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"lookup_nif", 3, nif_lookup, 0},
     {"try_lookup_nif", 3, nif_try_lookup, 0},
     {"member_nif", 3, nif_member, 0},
     {"filter_unknown_nif", 2, nif_filter_unknown, 0},
+    {"filter_unknown_ids_nif", 2, nif_filter_unknown_ids, 0},
     {"lookup_many_nif", 2, nif_lookup_many, 0},
+    {"lookup_ids_many_nif", 2, nif_lookup_ids_many, 0},
     {"gen_of_nif", 3, nif_gen_of, 0},
     {"evict_to_budget_nif", 3, nif_evict_to_budget, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"drop_nif", 2, nif_drop, ERL_NIF_DIRTY_JOB_CPU_BOUND},

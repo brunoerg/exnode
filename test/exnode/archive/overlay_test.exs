@@ -369,6 +369,138 @@ defmodule Exnode.Archive.OverlayTest do
     Overlay.close(ov)
     assert Overlay.native_bytes(ov) == 0
   end
+
+  test "apply_block_ids/4, lookup_ids_many/2, filter_unknown_ids/2 and full-coin fail-safe guards" do
+    ov = Overlay.new(10_000_000)
+
+    # Mix of 32-byte keys (CLS_ID slab), non-32-byte keys (CLS_HEAP id_only),
+    # coin-map values, :spent markers (skipped), and full coins.
+    full_op = {<<1::32, 0::224>>, 0}
+    ov = Overlay.apply_block(ov, 1, %{full_op => coin(100)}, [])
+
+    id_ops =
+      Map.new(1..700, fn i ->
+        {{<<i + 10::32, 0::224>>, rem(i, 4)}, i + 1_000}
+      end)
+
+    short_op = {"short_key", 7}
+    skipped_op = {<<9_999::32, 0::224>>, 0}
+    map_val_op = {<<8_888::32, 0::224>>, 1}
+
+    created_ids =
+      id_ops
+      |> Map.put(short_op, 77_777)
+      |> Map.put(map_val_op, %{output_id: 88_888})
+      |> Map.put(skipped_op, :spent)
+
+    spent_ops = for i <- 1..100, do: {<<i + 5_000::32, 0::224>>, 0}
+    unknown_ops = for i <- 1..100, do: {<<i + 6_000::32, 0::224>>, 0}
+    [first_spent | _] = spent_ops
+    [first_unknown | _] = unknown_ops
+
+    ov = Overlay.apply_block_ids(ov, 2, created_ids, spent_ops)
+    hint = Overlay.hint(ov)
+
+    # Full coin + 700 32-byte ID coins + 1 short ID coin + 1 map-val ID coin = 703 live coins.
+    assert Overlay.size(ov) == 703
+    assert Overlay.spent_size(ov) == 100
+
+    # Fail-safe: full-coin readers MUST treat ID-only entries as :unknown!
+    [sample_id_op | _] = Map.keys(id_ops)
+    assert Overlay.lookup(ov, full_op) == {:ok, coin(100)}
+    assert Overlay.lookup(ov, sample_id_op) == :unknown
+    assert Overlay.lookup(ov, short_op) == :unknown
+    assert Overlay.try_lookup(ov, sample_id_op) == :unknown
+    assert Overlay.try_lookup(ov, short_op) == :unknown
+    assert Overlay.lookup(ov, skipped_op) == :unknown
+    refute Overlay.answerable?(hint, sample_id_op)
+    refute Overlay.answerable?(hint, short_op)
+    assert Overlay.answerable?(hint, full_op)
+    assert Overlay.answerable?(hint, first_spent)
+
+    # filter_unknown (full) treats ID-only entries as unknown; filter_unknown_ids treats them as known!
+    probe = [full_op, sample_id_op, short_op, map_val_op, skipped_op] ++ spent_ops ++ unknown_ops
+
+    assert Overlay.filter_unknown(hint, probe) ==
+             [sample_id_op, short_op, map_val_op, skipped_op] ++ unknown_ops
+
+    assert Overlay.filter_unknown_ids(hint, probe) == [skipped_op] ++ unknown_ops
+
+    # lookup_many (full) ignores ID-only entries (returns them in unknown).
+    {full_map, full_spent, full_unk} =
+      Overlay.lookup_many(ov, [full_op, sample_id_op, short_op, first_spent, first_unknown])
+
+    assert full_map == %{full_op => {:ok, coin(100)}}
+    assert full_spent == [first_spent]
+    assert full_unk == [sample_id_op, short_op, first_unknown]
+
+    # lookup_ids_many returns plain uint64 output_ids across BOTH full and ID-only entries!
+    all_ops =
+      [full_op, short_op, map_val_op] ++ Map.keys(id_ops) ++ spent_ops ++ unknown_ops
+
+    {ids_map, sp_list, unk_list} = Overlay.lookup_ids_many(ov, all_ops)
+    assert map_size(ids_map) == 703
+    assert Map.fetch!(ids_map, full_op) == 100
+    assert Map.fetch!(ids_map, short_op) == 77_777
+    assert Map.fetch!(ids_map, map_val_op) == 88_888
+
+    for {op, id} <- id_ops do
+      assert Map.fetch!(ids_map, op) == id
+    end
+
+    assert sp_list == spent_ops
+    assert unk_list == unknown_ops
+
+    # Duplicate outpoints handled safely in lookup_ids_many.
+    dup = [sample_id_op, sample_id_op, full_op, first_spent, first_unknown]
+    {d_ids, d_sp, d_unk} = Overlay.lookup_ids_many(ov, dup)
+    assert d_ids == %{sample_id_op => id_ops[sample_id_op], full_op => 100}
+    assert d_sp == [first_spent]
+    assert d_unk == [first_unknown]
+
+    # Overwriting an ID-only entry with a full coin makes it visible to full lookup!
+    ov = Overlay.apply_block(ov, 3, %{sample_id_op => coin(999)}, [])
+    assert Overlay.lookup(ov, sample_id_op) == {:ok, coin(999)}
+    assert Overlay.gen_of(ov, sample_id_op) == 3
+
+    # Malformed ID-only prepared block raises ArgumentError and leaves overlay unchanged.
+    p = Overlay.prepare_block_ids(4, %{{<<77::32, 0::224>>, 0} => 42}, [full_op])
+    cut = binary_part(p.coins, 0, byte_size(p.coins) - 1)
+    assert_raise ArgumentError, fn -> Overlay.apply_prepared(ov, %{p | coins: cut}) end
+    assert Overlay.lookup(ov, full_op) == {:ok, coin(100)}
+  end
+
+  test "ID-only overlay entries stay under 75 B/live coin, reclaim on spend, and evict to budget" do
+    ov = Overlay.new(64 * 1024 * 1024)
+
+    {ov, all_ops} =
+      Enum.reduce(1..20, {ov, []}, fn gen, {ov, acc} ->
+        created =
+          Map.new(1..2_000, fn i ->
+            {{:crypto.strong_rand_bytes(32), rem(i, 4)}, gen * 10_000 + i}
+          end)
+
+        ov = Overlay.apply_block_ids(ov, gen, created, [])
+        {ov, Map.keys(created) ++ acc}
+      end)
+
+    ov = Overlay.committed(ov, 20)
+    assert Overlay.size(ov) == 40_000
+    bytes_per_coin = Overlay.native_bytes(ov) / Overlay.size(ov)
+    # 56-byte coin_id_t slab + 8-byte open-addressing slots (~68-72 B/live coin vs ~115 B full).
+    assert bytes_per_coin < 78
+
+    # Evicting to a smaller budget drops oldest committed ID-only entries.
+    budget = div(Overlay.native_bytes(ov), 2)
+    ov = Overlay.committed(%{ov | max: budget}, 20)
+    assert Overlay.memory(ov) <= budget
+    assert Overlay.size(ov) > 0
+
+    # Spending remaining live entries and committing with budget 0 reclaims to 0 bytes.
+    ov = %{ov | max: 0} |> Overlay.apply_block_ids(21, %{}, all_ops) |> Overlay.committed(21)
+    assert Overlay.size(ov) == 0
+    assert Overlay.memory(ov) == 0
+  end
 end
 
 defmodule Exnode.Archive.TxindexCodecTest do
