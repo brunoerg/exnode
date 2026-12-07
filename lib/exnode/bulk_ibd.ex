@@ -88,10 +88,455 @@ defmodule Exnode.BulkIBD do
   @spec ingest_blocks(Path.t(), ChainParams.t(), Enumerable.t(), term(), keyword()) ::
           {:ok, stats()} | {:error, term()}
   def ingest_blocks(chain_dir, %ChainParams{} = params, blocks_enum, milestone_spec, opts \\ []) do
+    with {:ok, session} <- open_session(chain_dir, params, milestone_spec, opts) do
+      stream_into_session(session, blocks_enum)
+    end
+  end
+
+  @doc """
+  Opens a streaming BulkIBD Phase 1 session on a fresh canonical store at
+  `chain_dir`. Callers feed authenticated pre-encoded blocks in height order
+  `1..milestone.height` via `append_session_block/6`, then call
+  `finish_session/1` to execute Phase 2 (parallel bucket join, double-spend
+  check, SST bulk ingest, snapshot, and clean close) or `abort_session/1` on
+  error (fail-closed: `flush.lock` is retained).
+  """
+  @spec open_session(Path.t(), ChainParams.t(), term(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def open_session(chain_dir, %ChainParams{} = params, milestone_spec, opts \\ []) do
     with {:ok, %Milestone{} = milestone} <- Milestone.parse(milestone_spec),
          :ok <- validate_milestone_height(milestone),
          {:ok, cfg} <- build_config(milestone, opts) do
-      run_pipeline(chain_dir, params, blocks_enum, milestone, cfg, opts)
+      do_open_session(chain_dir, params, milestone, cfg, opts)
+    end
+  end
+
+  @doc """
+  Appends one authenticated, pre-encoded block at `height` (`session.height + 1`)
+  to an open Phase 1 session.
+
+  Returns `{:ok, session, flushed_hashes}` (where `flushed_hashes` are block
+  hashes whose `:blockhash` rows were just flushed to `kv`) or `{:error, reason}`.
+  """
+  @spec append_session_block(
+          map(),
+          pos_integer(),
+          Header.t(),
+          binary(),
+          map(),
+          boolean()
+        ) :: {:ok, map(), [binary()]} | {:error, term()}
+  def append_session_block(session, height, header, header_bin, pre, wit_omitted?) do
+    cond do
+      height > session.milestone.height ->
+        {:error, {:exceeded_milestone_height, height, session.milestone.height}}
+
+      height != session.height + 1 ->
+        {:error, {:out_of_order_height, height, session.height + 1}}
+
+      header.prev_hash != session.prev_entry.hash ->
+        {:error, {:broken_chain_link, height, header.prev_hash, session.prev_entry.hash}}
+
+      true ->
+        do_append_session_block(session, height, header, header_bin, pre, wit_omitted?)
+    end
+  end
+
+  @doc """
+  Closes Phase 1 on the process that called `open_session/4` (flushing final
+  `:blockhash`/`:locs` ops, closing spools and `block_meta.bin`, syncing and
+  closing all archive segments and readers) and returns a process-independent
+  `{:ok, phase1_bundle}` ready to hand off to `finish_phase2/1` on any process.
+  """
+  @spec close_phase1_session(map()) :: {:ok, map()} | {:error, term()}
+  def close_phase1_session(session) do
+    cond do
+      session.height != session.milestone.height ->
+        abort_session(session)
+        {:error, {:incomplete_chain, session.height, session.milestone.height}}
+
+      session.prev_entry.hash != session.milestone.hash ->
+        abort_session(session)
+        {:error, {:milestone_hash_mismatch, session.prev_entry.hash, session.milestone.hash}}
+
+      true ->
+        try do
+          if session.kv_ops != [] do
+            :ok = KV.write(session.kv, Enum.reverse(session.kv_ops), sync: true)
+          end
+
+          :ok = Native.spool_close(session.spool)
+          :ok = :file.close(session.meta_fd)
+          session = %{session | spool: nil, meta_fd: nil, kv_ops: [], kv_ops_n: 0}
+
+          Enum.each(session.segs, fn {_, s} -> :ok = Segments.sync(s) end)
+          ends = Map.new(session.segs, fn {k, s} -> {k, Segments.position(s)} end)
+
+          Archive.close(%{session.archive | segs: session.segs})
+
+          p1 = %{
+            blocks: session.height,
+            next: session.next,
+            ends: ends,
+            wseg_max: session.wseg_max,
+            headers_ops: Enum.reverse(session.headers_ops),
+            provenance: session.provenance,
+            elapsed_ms: System.monotonic_time(:millisecond) - session.t_p1_0
+          }
+
+          {:ok,
+           %{
+             chain_dir: session.chain_dir,
+             hot_dir: session.hot_dir,
+             milestone: session.milestone,
+             cfg: session.cfg,
+             dirs: session.dirs,
+             guard: session.guard,
+             kv: session.kv,
+             p1: p1,
+             t_total0: session.t_total0
+           }}
+        rescue
+          e ->
+            abort_session(session)
+            reraise e, __STACKTRACE__
+        catch
+          kind, reason ->
+            abort_session(session)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+    end
+  end
+
+  @doc """
+  Executes Phase 2a, 2b, 2c, canonical snapshot, and clean `Guard` release on
+  a `phase1_bundle` returned by `close_phase1_session/1`. Safe to call from any
+  process. On any failure, closes `kv`, removes temp files, and retains
+  `flush.lock` (fail-closed).
+  """
+  @spec finish_phase2(map()) :: {:ok, stats()} | {:error, term()}
+  def finish_phase2(bundle) do
+    %{
+      chain_dir: chain_dir,
+      hot_dir: hot_dir,
+      milestone: milestone,
+      cfg: cfg,
+      dirs: dirs,
+      guard: guard,
+      kv: kv,
+      p1: p1,
+      t_total0: t_total0
+    } = bundle
+
+    try do
+      with {:ok, p2a} <- run_phase2a(p1, cfg, dirs),
+           {:ok, p2b} <- run_phase2b(p1, p2a, cfg, dirs),
+           {:ok, p2c_ms} <- run_phase2c(hot_dir, guard, kv, p1, p2a, p2b, milestone, cfg, dirs) do
+        finalize_clean_kv!(kv, guard, chain_dir, cfg.snapshot?, dirs.tmp)
+        total_ms = System.monotonic_time(:millisecond) - t_total0
+
+        {:ok,
+         %{
+           blocks: p1.blocks,
+           txs: p2a.txs,
+           inputs: p2a.inputs,
+           outputs: p1.next.out - 1,
+           phase1_ms: p1.elapsed_ms,
+           phase2a_ms: p2a.elapsed_ms,
+           phase2b_ms: p2b.elapsed_ms,
+           phase2c_ms: p2c_ms,
+           total_ms: total_ms
+         }}
+      else
+        {:error, reason} ->
+          abort_phase2(bundle)
+          {:error, reason}
+      end
+    rescue
+      e ->
+        abort_phase2(bundle)
+        reraise e, __STACKTRACE__
+    catch
+      kind, reason ->
+        abort_phase2(bundle)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  @doc "Fail-closed cleanup for a `phase1_bundle` if Phase 2 is aborted."
+  @spec abort_phase2(map()) :: :ok
+  def abort_phase2(%{kv: kv, dirs: %{tmp: tmp_dir}}) do
+    try do
+      KV.close(kv)
+    rescue
+      _ -> :ok
+    end
+
+    File.rm_rf(tmp_dir)
+    :ok
+  end
+
+  @doc """
+  Finalizes Phase 1 and executes Phase 2a, 2b, 2c, canonical snapshot, and
+  clean `Guard` release on the current process.
+  """
+  @spec finish_session(map()) :: {:ok, stats()} | {:error, term()}
+  def finish_session(session) do
+    with {:ok, bundle} <- close_phase1_session(session) do
+      finish_phase2(bundle)
+    end
+  end
+
+  @doc """
+  Fail-closed cleanup for an aborted Phase 1/2 session: closes open handles and
+  removes temporary spool files while retaining `flush.lock`.
+  """
+  @spec abort_session(map()) :: :ok
+  def abort_session(session) do
+    cleanup_on_failure(session, session.kv, session.dirs.tmp)
+  end
+
+  defp stream_into_session(session, blocks_enum) do
+    params = session.params
+    cfg = session.cfg
+    indexed = Stream.with_index(blocks_enum, 1)
+
+    worker_fun = fn {item, height} ->
+      wit_omitted? = height <= cfg.wit_cutoff
+
+      with {:ok, block} <- decode_item(item),
+           :ok <-
+             BlockRules.authenticate_block(block, %{height: height - 1}, params,
+               check_witness: not wit_omitted?
+             ) do
+        pre = Archive.pre_encode_block(block, witness_omitted: wit_omitted?)
+        header_bin = Header.encode(block.header)
+        {:ok, height, block.header, header_bin, pre, wit_omitted?}
+      else
+        {:error, reason} -> {:error, {:block_auth_failed, height, reason}}
+      end
+    end
+
+    stream =
+      Task.async_stream(indexed, worker_fun,
+        max_concurrency: cfg.workers,
+        ordered: true,
+        timeout: :infinity
+      )
+
+    try do
+      res =
+        Enum.reduce_while(stream, {:ok, session}, fn
+          {:ok, {:ok, height, header, header_bin, pre, wit_omitted?}}, {:ok, s} ->
+            case append_session_block(s, height, header, header_bin, pre, wit_omitted?) do
+              {:ok, s, _flushed} -> {:cont, {:ok, s}}
+              {:error, reason} -> {:halt, {:error, reason, s}}
+            end
+
+          {:ok, {:error, reason}}, {:ok, s} ->
+            {:halt, {:error, reason, s}}
+
+          {:exit, reason}, {:ok, s} ->
+            {:halt, {:error, {:phase1_worker_exit, reason}, s}}
+        end)
+
+      case res do
+        {:ok, s} ->
+          finish_session(s)
+
+        {:error, reason, s} ->
+          abort_session(s)
+          {:error, reason}
+      end
+    rescue
+      e ->
+        abort_session(session)
+        reraise e, __STACKTRACE__
+    catch
+      kind, reason ->
+        abort_session(session)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  defp do_open_session(chain_dir, params, milestone, cfg, opts) do
+    t_total0 = System.monotonic_time(:millisecond)
+    index_dir = Path.join(chain_dir, "index")
+    hot_dir = Path.join(chain_dir, "archive")
+    cold_dir = Keyword.get(opts, :cold_dir, hot_dir)
+    tmp_dir = Path.join(chain_dir, "bulk_ibd_tmp")
+
+    dirs = %{
+      tmp: tmp_dir,
+      spools: Path.join(tmp_dir, "spools"),
+      tx_sorted: Path.join(tmp_dir, "tx_sorted"),
+      spends_raw: Path.join(tmp_dir, "spends_raw"),
+      spends_sorted: Path.join(tmp_dir, "spends_sorted"),
+      undo_raw: Path.join(tmp_dir, "undo_raw"),
+      undo_sorted: Path.join(tmp_dir, "undo_sorted"),
+      ssts: Path.join(tmp_dir, "ssts"),
+      block_meta: Path.join(tmp_dir, "block_meta.bin")
+    }
+
+    File.rm_rf!(tmp_dir)
+
+    for k <- [:spools, :tx_sorted, :spends_raw, :spends_sorted, :undo_raw, :undo_sorted, :ssts],
+        do: File.mkdir_p!(Map.fetch!(dirs, k))
+
+    guard = Guard.acquire!(chain_dir, name: "canonical")
+
+    kv_opts =
+      [mode: :canonical, guard: guard, ibd_profile: true] ++ Keyword.get(opts, :kv_opts, [])
+
+    {:ok, kv} = KV.open(index_dir, kv_opts)
+
+    seg_opts =
+      [segwit_height: params.segwit_height] ++ Keyword.get(opts, :seg_opts, [])
+
+    archive = Archive.open(kv, hot_dir, cold_dir, params.genesis, seg_opts)
+
+    base = %{
+      chain_dir: chain_dir,
+      hot_dir: hot_dir,
+      params: params,
+      milestone: milestone,
+      cfg: cfg,
+      dirs: dirs,
+      guard: guard,
+      kv: kv,
+      archive: archive,
+      segs: archive.segs,
+      spool: nil,
+      meta_fd: nil
+    }
+
+    if archive.tip.height != 0 do
+      abort_session(base)
+      {:error, :store_not_at_genesis}
+    else
+      with {:ok, spool} <- Native.spool_open(dirs.spools, cfg.buckets),
+           {:ok, meta_fd} <-
+             :file.open(dirs.block_meta, [:write, :raw, :binary, {:delayed_write, 1_048_576, 500}]) do
+        gen_entry = HeaderIndex.make_entry(params.genesis.header, nil)
+
+        {:ok,
+         Map.merge(base, %{
+           spool: spool,
+           meta_fd: meta_fd,
+           next: archive.next,
+           wseg_max: archive.wseg_max,
+           prev_entry: gen_entry,
+           headers_ops: [],
+           kv_ops: [],
+           kv_ops_n: 0,
+           unflushed_hashes: [],
+           provenance: Provenance.empty(),
+           height: 0,
+           txs_spooled: 0,
+           t_total0: t_total0,
+           t_p1_0: System.monotonic_time(:millisecond)
+         })}
+      else
+        {:error, reason} ->
+          abort_session(base)
+          {:error, reason}
+      end
+    end
+  end
+
+  defp do_append_session_block(session, height, header, header_bin, pre, wit_omitted?) do
+    id = session.next.block
+    base_out = session.next.out
+    base_in = session.next.inp
+
+    out_layout =
+      Segments.layout_preencoded(pre.outputs_bin, pre.outputs_offs, pre.nouts, base_out, @sparse)
+
+    in_layout =
+      Segments.layout_preencoded(pre.inputs_bin, pre.inputs_offs, pre.nins, base_in, @sparse)
+
+    {out_seg, _out_first, out_sparse} = Segments.append_layout(session.segs.outputs, out_layout)
+    {in_seg, _in_first, in_sparse} = Segments.append_layout(session.segs.inputs, in_layout)
+
+    {wit_seg, wit_sparse, wit_fields, wseg_max} =
+      if wit_omitted? do
+        {session.segs.witness, [], %{witness_omitted: true}, session.wseg_max}
+      else
+        wit_layout =
+          Segments.layout_preencoded(
+            pre.witness_bin,
+            pre.witness_offs,
+            pre.nins,
+            base_in,
+            @sparse
+          )
+
+        {ws, {wseg, _} = wloc, wsp} = Segments.append_layout(session.segs.witness, wit_layout)
+
+        {ws, wsp, %{wseg: wseg, wloc: wloc},
+         Map.update(session.wseg_max, wseg, height, &max(&1, height))}
+      end
+
+    segs = %{outputs: out_seg, inputs: in_seg, witness: wit_seg}
+
+    case Native.spool_append_block(session.spool, id, base_out, base_in, pre.compact_txs) do
+      :ok ->
+        meta_term =
+          :erlang.term_to_binary(
+            {id, header.hash, header_bin, pre.tx_meta_bin, pre.n_tx, base_out, base_in,
+             wit_fields}
+          )
+
+        :ok = :file.write(session.meta_fd, <<byte_size(meta_term)::32, meta_term::binary>>)
+
+        entry = HeaderIndex.make_entry(header, session.prev_entry)
+        [hdr_op] = Headers.canonical_ops([entry])
+
+        block_ops =
+          [
+            {:put, :blockhash, header.hash, <<id::32>>},
+            {:put, :meta, "ntx" <> header.hash, <<pre.n_tx::32>>}
+          ] ++
+            sparse_ops(:outputs, out_sparse) ++
+            sparse_ops(:inputs, in_sparse) ++
+            sparse_ops(:witness, wit_sparse)
+
+        kv_ops = Enum.reverse(block_ops, session.kv_ops)
+        kv_ops_n = session.kv_ops_n + length(block_ops)
+        unflushed = [header.hash | session.unflushed_hashes]
+
+        {kv_ops, kv_ops_n, unflushed, flushed_hashes} =
+          if kv_ops_n >= @kv_batch_ops do
+            :ok = KV.write(session.kv, Enum.reverse(kv_ops), sync: true)
+            {[], 0, [], unflushed}
+          else
+            {kv_ops, kv_ops_n, unflushed, []}
+          end
+
+        prov =
+          Provenance.record(session.provenance, height, :milestone, session.milestone,
+            witness_omitted: wit_omitted?
+          )
+
+        session = %{
+          session
+          | segs: segs,
+            next: %{block: id + 1, out: base_out + pre.nouts, inp: base_in + pre.nins},
+            wseg_max: wseg_max,
+            prev_entry: entry,
+            headers_ops: [hdr_op | session.headers_ops],
+            kv_ops: kv_ops,
+            kv_ops_n: kv_ops_n,
+            unflushed_hashes: unflushed,
+            provenance: prov,
+            height: height,
+            txs_spooled: session.txs_spooled + pre.n_tx
+        }
+
+        {:ok, session, flushed_hashes}
+
+      {:error, reason} ->
+        {:error, {:spool_append_failed, height, reason}}
     end
   end
 
@@ -162,7 +607,7 @@ defmodule Exnode.BulkIBD do
         {16, 8, 8}
 
       high_fd? ->
-        {256, 64, 64}
+        {256, 128, 64}
 
       true ->
         {32, 16, 16}
@@ -178,91 +623,6 @@ defmodule Exnode.BulkIBD do
 
       _ ->
         workers
-    end
-  end
-
-  defp run_pipeline(chain_dir, params, blocks_enum, milestone, cfg, opts) do
-    t_total0 = System.monotonic_time(:millisecond)
-    index_dir = Path.join(chain_dir, "index")
-    hot_dir = Path.join(chain_dir, "archive")
-    cold_dir = Keyword.get(opts, :cold_dir, hot_dir)
-    tmp_dir = Path.join(chain_dir, "bulk_ibd_tmp")
-
-    dirs = %{
-      tmp: tmp_dir,
-      spools: Path.join(tmp_dir, "spools"),
-      tx_sorted: Path.join(tmp_dir, "tx_sorted"),
-      spends_raw: Path.join(tmp_dir, "spends_raw"),
-      spends_sorted: Path.join(tmp_dir, "spends_sorted"),
-      undo_raw: Path.join(tmp_dir, "undo_raw"),
-      undo_sorted: Path.join(tmp_dir, "undo_sorted"),
-      ssts: Path.join(tmp_dir, "ssts"),
-      block_meta: Path.join(tmp_dir, "block_meta.bin")
-    }
-
-    File.rm_rf!(tmp_dir)
-
-    for k <- [:spools, :tx_sorted, :spends_raw, :spends_sorted, :undo_raw, :undo_sorted, :ssts],
-        do: File.mkdir_p!(Map.fetch!(dirs, k))
-
-    guard = Guard.acquire!(chain_dir, name: "canonical")
-
-    kv_opts =
-      [mode: :canonical, guard: guard, ibd_profile: true] ++ Keyword.get(opts, :kv_opts, [])
-
-    {:ok, kv} = KV.open(index_dir, kv_opts)
-
-    seg_opts =
-      [segwit_height: params.segwit_height] ++ Keyword.get(opts, :seg_opts, [])
-
-    archive = Archive.open(kv, hot_dir, cold_dir, params.genesis, seg_opts)
-
-    state = %{archive: archive, segs: archive.segs, spool: nil, meta_fd: nil}
-
-    if archive.tip.height != 0 do
-      cleanup_on_failure(state, kv, tmp_dir)
-      {:error, :store_not_at_genesis}
-    else
-      try do
-        with {:ok, p1, state} <-
-               run_phase1(state, kv, params, blocks_enum, milestone, cfg, dirs),
-             {:ok, p2a} <- run_phase2a(p1, cfg, dirs),
-             {:ok, p2b} <- run_phase2b(p1, p2a, cfg, dirs),
-             {:ok, p2c_ms} <- run_phase2c(state, kv, p1, p2a, p2b, milestone, cfg, dirs) do
-          finalize_clean!(state, kv, guard, chain_dir, cfg.snapshot?, tmp_dir)
-
-          total_ms = System.monotonic_time(:millisecond) - t_total0
-
-          {:ok,
-           %{
-             blocks: p1.blocks,
-             txs: p2a.txs,
-             inputs: p2a.inputs,
-             outputs: p1.next.out - 1,
-             phase1_ms: p1.elapsed_ms,
-             phase2a_ms: p2a.elapsed_ms,
-             phase2b_ms: p2b.elapsed_ms,
-             phase2c_ms: p2c_ms,
-             total_ms: total_ms
-           }}
-        else
-          {:error, reason, failed_state} ->
-            cleanup_on_failure(failed_state, kv, tmp_dir)
-            {:error, reason}
-
-          {:error, reason} ->
-            cleanup_on_failure(state, kv, tmp_dir)
-            {:error, reason}
-        end
-      rescue
-        e ->
-          cleanup_on_failure(state, kv, tmp_dir)
-          reraise e, __STACKTRACE__
-      catch
-        kind, reason ->
-          cleanup_on_failure(state, kv, tmp_dir)
-          :erlang.raise(kind, reason, __STACKTRACE__)
-      end
     end
   end
 
@@ -286,7 +646,7 @@ defmodule Exnode.BulkIBD do
     :ok
   end
 
-  defp finalize_clean!(state, kv, guard, chain_dir, snapshot?, tmp_dir) do
+  defp finalize_clean_kv!(kv, guard, chain_dir, snapshot?, tmp_dir) do
     for cf <- [:txindex, :spends, :blocks, :blockhash, :locs, :headers, :meta],
         do: KV.flush(kv, cf)
 
@@ -294,139 +654,11 @@ defmodule Exnode.BulkIBD do
       Snapshot.take_canonical_from_kv!(kv, chain_dir)
     end
 
-    Archive.close(%{state.archive | segs: state.segs})
     KV.close(kv)
     Guard.mark_clean_close!(guard)
     Guard.release_clean!(guard)
     File.rm_rf!(tmp_dir)
     :ok
-  end
-
-  # --- Phase 1: Parallel auth + pre-encode + in-order segments & spools -------
-
-  defp run_phase1(state, kv, params, blocks_enum, milestone, cfg, dirs) do
-    t0 = System.monotonic_time(:millisecond)
-
-    with {:ok, spool} <- Native.spool_open(dirs.spools, cfg.buckets),
-         {:ok, meta_fd} <-
-           :file.open(dirs.block_meta, [:write, :raw, :binary, {:delayed_write, 1_048_576, 500}]) do
-      state = %{state | spool: spool, meta_fd: meta_fd}
-      gen_entry = HeaderIndex.make_entry(params.genesis.header, nil)
-
-      init_acc = %{
-        segs: state.segs,
-        next: state.archive.next,
-        wseg_max: state.archive.wseg_max,
-        prev_entry: gen_entry,
-        headers_ops: [],
-        kv_ops: [],
-        kv_ops_n: 0,
-        provenance: Provenance.empty(),
-        height: 0
-      }
-
-      indexed = Stream.with_index(blocks_enum, 1)
-
-      worker_fun = fn {item, height} ->
-        wit_omitted? = height <= cfg.wit_cutoff
-
-        with {:ok, block} <- decode_item(item),
-             :ok <-
-               BlockRules.authenticate_block(block, %{height: height - 1}, params,
-                 check_witness: not wit_omitted?
-               ) do
-          pre = Archive.pre_encode_block(block, witness_omitted: wit_omitted?)
-          header_bin = Header.encode(block.header)
-          {:ok, height, block.header, header_bin, pre, wit_omitted?}
-        else
-          {:error, reason} -> {:error, {:block_auth_failed, height, reason}}
-        end
-      end
-
-      stream =
-        Task.async_stream(indexed, worker_fun,
-          max_concurrency: cfg.workers,
-          ordered: true,
-          timeout: :infinity
-        )
-
-      res =
-        Enum.reduce_while(stream, {:ok, init_acc}, fn
-          {:ok, {:ok, height, header, header_bin, pre, wit_omitted?}}, {:ok, acc} ->
-            cond do
-              height > milestone.height ->
-                {:halt, {:error, {:exceeded_milestone_height, height, milestone.height}}}
-
-              header.prev_hash != acc.prev_entry.hash ->
-                {:halt,
-                 {:error, {:broken_chain_link, height, header.prev_hash, acc.prev_entry.hash}}}
-
-              true ->
-                case append_phase1_block(
-                       acc,
-                       kv,
-                       spool,
-                       meta_fd,
-                       milestone,
-                       height,
-                       header,
-                       header_bin,
-                       pre,
-                       wit_omitted?
-                     ) do
-                  {:ok, acc} -> {:cont, {:ok, acc}}
-                  {:error, reason} -> {:halt, {:error, reason}}
-                end
-            end
-
-          {:ok, {:error, reason}}, _acc ->
-            {:halt, {:error, reason}}
-
-          {:exit, reason}, _acc ->
-            {:halt, {:error, {:phase1_worker_exit, reason}}}
-        end)
-
-      case res do
-        {:ok, acc} ->
-          state = %{state | segs: acc.segs}
-
-          cond do
-            acc.height != milestone.height ->
-              {:error, {:incomplete_chain, acc.height, milestone.height}, state}
-
-            acc.prev_entry.hash != milestone.hash ->
-              {:error, {:milestone_hash_mismatch, acc.prev_entry.hash, milestone.hash}, state}
-
-            true ->
-              if acc.kv_ops != [] do
-                :ok = KV.write(kv, Enum.reverse(acc.kv_ops), sync: true)
-              end
-
-              :ok = Native.spool_close(spool)
-              :ok = :file.close(meta_fd)
-              state = %{state | spool: nil, meta_fd: nil}
-
-              Enum.each(acc.segs, fn {_, s} -> :ok = Segments.sync(s) end)
-
-              ends = Map.new(acc.segs, fn {k, s} -> {k, Segments.position(s)} end)
-
-              p1 = %{
-                blocks: acc.height,
-                next: acc.next,
-                ends: ends,
-                wseg_max: acc.wseg_max,
-                headers_ops: Enum.reverse(acc.headers_ops),
-                provenance: acc.provenance,
-                elapsed_ms: System.monotonic_time(:millisecond) - t0
-              }
-
-              {:ok, p1, state}
-          end
-
-        {:error, reason} ->
-          {:error, reason, state}
-      end
-    end
   end
 
   defp decode_item(%Block{} = b), do: {:ok, b}
@@ -435,109 +667,6 @@ defmodule Exnode.BulkIBD do
     case Block.decode_exact(raw) do
       {:ok, %Block{} = b} -> {:ok, b}
       {:error, reason} -> {:error, {:decode_failed, reason}}
-    end
-  end
-
-  defp append_phase1_block(
-         acc,
-         kv,
-         spool,
-         meta_fd,
-         milestone,
-         height,
-         header,
-         header_bin,
-         pre,
-         wit_omitted?
-       ) do
-    id = acc.next.block
-    base_out = acc.next.out
-    base_in = acc.next.inp
-
-    out_layout =
-      Segments.layout_preencoded(pre.outputs_bin, pre.outputs_offs, pre.nouts, base_out, @sparse)
-
-    in_layout =
-      Segments.layout_preencoded(pre.inputs_bin, pre.inputs_offs, pre.nins, base_in, @sparse)
-
-    {out_seg, _out_first, out_sparse} = Segments.append_layout(acc.segs.outputs, out_layout)
-    {in_seg, _in_first, in_sparse} = Segments.append_layout(acc.segs.inputs, in_layout)
-
-    {wit_seg, wit_sparse, wit_fields, wseg_max} =
-      if wit_omitted? do
-        {acc.segs.witness, [], %{witness_omitted: true}, acc.wseg_max}
-      else
-        wit_layout =
-          Segments.layout_preencoded(
-            pre.witness_bin,
-            pre.witness_offs,
-            pre.nins,
-            base_in,
-            @sparse
-          )
-
-        {ws, {wseg, _} = wloc, wsp} = Segments.append_layout(acc.segs.witness, wit_layout)
-
-        {ws, wsp, %{wseg: wseg, wloc: wloc},
-         Map.update(acc.wseg_max, wseg, height, &max(&1, height))}
-      end
-
-    segs = %{outputs: out_seg, inputs: in_seg, witness: wit_seg}
-
-    case Native.spool_append_block(spool, id, base_out, base_in, pre.compact_txs) do
-      :ok ->
-        meta_term =
-          :erlang.term_to_binary(
-            {id, header.hash, header_bin, pre.tx_meta_bin, pre.n_tx, base_out, base_in,
-             wit_fields}
-          )
-
-        :ok = :file.write(meta_fd, <<byte_size(meta_term)::32, meta_term::binary>>)
-
-        entry = HeaderIndex.make_entry(header, acc.prev_entry)
-        [hdr_op] = Headers.canonical_ops([entry])
-
-        block_ops =
-          [
-            {:put, :blockhash, header.hash, <<id::32>>},
-            {:put, :meta, "ntx" <> header.hash, <<pre.n_tx::32>>}
-          ] ++
-            sparse_ops(:outputs, out_sparse) ++
-            sparse_ops(:inputs, in_sparse) ++
-            sparse_ops(:witness, wit_sparse)
-
-        kv_ops = Enum.reverse(block_ops, acc.kv_ops)
-        kv_ops_n = acc.kv_ops_n + length(block_ops)
-
-        {kv_ops, kv_ops_n} =
-          if kv_ops_n >= @kv_batch_ops do
-            :ok = KV.write(kv, Enum.reverse(kv_ops), sync: true)
-            {[], 0}
-          else
-            {kv_ops, kv_ops_n}
-          end
-
-        prov =
-          Provenance.record(acc.provenance, height, :milestone, milestone,
-            witness_omitted: wit_omitted?
-          )
-
-        {:ok,
-         %{
-           acc
-           | segs: segs,
-             next: %{block: id + 1, out: base_out + pre.nouts, inp: base_in + pre.nins},
-             wseg_max: wseg_max,
-             prev_entry: entry,
-             headers_ops: [hdr_op | acc.headers_ops],
-             kv_ops: kv_ops,
-             kv_ops_n: kv_ops_n,
-             provenance: prov,
-             height: height
-         }}
-
-      {:error, reason} ->
-        {:error, {:spool_append_failed, height, reason}}
     end
   end
 
@@ -704,14 +833,24 @@ defmodule Exnode.BulkIBD do
 
   # --- Phase 2c: Bulk SST ingest, BIP30 overwritten, :blocks & final meta -----
 
-  defp run_phase2c(state, kv, p1, p2a, p2b, _milestone, _cfg, dirs) do
+  defp run_phase2c(hot_dir, guard, kv, p1, p2a, p2b, _milestone, _cfg, dirs) do
     t0 = System.monotonic_time(:millisecond)
 
     :ok = KV.ingest_external_files!(kv, :txindex, p2a.tx_ssts, move_files: true)
     :ok = KV.ingest_external_files!(kv, :spends, p2b.sp_ssts, move_files: true)
 
     overwritten_by_block =
-      resolve_bip30_overwritten(kv, state.archive.readers.outputs, p2a.dups)
+      if p2a.dups == [] do
+        %{}
+      else
+        out_reader = Segments.open_reader(hot_dir, :outputs, guard)
+
+        try do
+          resolve_bip30_overwritten(kv, out_reader, p2a.dups)
+        after
+          Segments.close_reader(out_reader)
+        end
+      end
 
     :ok =
       write_blocks_from_streams(
