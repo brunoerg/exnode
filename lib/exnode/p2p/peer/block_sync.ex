@@ -8,6 +8,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
   import Bitwise
   require Logger
 
+  alias Exnode.Archive
   alias Exnode.Chain.{HeaderIndex, Headers, Outcome}
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Codec.Block
@@ -206,9 +207,13 @@ defmodule Exnode.P2P.Peer.BlockSync do
                BlockRules.contextual_check_block(b, prev, params, idx, check_witness: false)}
             end
 
+          pre =
+            if checked == :ok, do: Archive.pre_encode_block(b, witness_omitted: false), else: nil
+
           ChainState.submit_raw_block(cs, b.header, b.raw,
             checked: checked,
             contextual: contextual,
+            pre: pre,
             requested: requested,
             source: peer
           )
@@ -238,8 +243,16 @@ defmodule Exnode.P2P.Peer.BlockSync do
           end
 
         if ibd and prev != nil and idx != nil and is_binary(b.raw) do
+          skip_wit? = not check_witness? and not has_wit?
+
+          pre =
+            if match?({:ok, _}, auth_res),
+              do: Archive.pre_encode_block(b, witness_omitted: skip_wit?),
+              else: nil
+
           ChainState.submit_raw_block(cs, b.header, b.raw,
             authenticated: auth_res,
+            pre: pre,
             requested: requested,
             source: peer
           )

@@ -1291,11 +1291,13 @@ defmodule Exnode.Archive do
             index_txs: true,
             history: opts[:history],
             prepared: prepared,
+            pre: opts[:pre],
             unique_txids: opts[:unique_txids],
             witness_omitted: witness_omitted
           )
 
         id ->
+          block = if block.txs == nil, do: elem(Block.decode_exact(block.raw), 1), else: block
           # Core AddCoins adds these outputs anew. Any earlier destruction
           # mark for this exact occurrence no longer applies on reconnect.
           rec = block_record!(a, id)
@@ -1366,7 +1368,15 @@ defmodule Exnode.Archive do
         }
     }
 
-    a = update_chain(a, %{id: id, height: height, hash: block.header.hash}, length(block.txs))
+    n_tx =
+      cond do
+        prepared != nil -> length(prepared.tx_meta)
+        opts[:pre] != nil -> opts[:pre].n_tx
+        is_list(block.txs) -> length(block.txs)
+        true -> Map.fetch!(a.batch.blocks, id).n_tx
+      end
+
+    a = update_chain(a, %{id: id, height: height, hash: block.header.hash}, n_tx)
     t3 = System.monotonic_time(:microsecond)
     count(:connect_overlay_us, t2 - t1)
     count(:connect_chain_us, t3 - t2)
@@ -1598,6 +1608,242 @@ defmodule Exnode.Archive do
   end
 
   @doc """
+  Pre-encodes a decoded `%Block{}` into contiguous refc binaries (segment record
+  payloads + 4-byte offset tables, `tx_meta`, `tx_shapes`, and `compact_txs` for
+  milestone reconstruction). Pure, so P2P decode workers or prefetch workers run
+  it once and downstream stages (`Prefetch`, `Connect.reconstruct_block`,
+  `Archive.prepare_append`) never re-decode the raw block or copy `%Tx{}` structs
+  onto `Chain.State`.
+  """
+  def pre_encode_block(%Block{header: header, txs: txs}, opts \\ []) do
+    witness_omitted = Keyword.get(opts, :witness_omitted, false) == true
+
+    {out_iod, out_offs, nouts, in_iod, in_offs, nins, wit_iod, wit_offs, tx_meta_rev, shapes_iod,
+     compact_iod, n_tx} =
+      pre_encode_txs(
+        txs,
+        witness_omitted,
+        [],
+        [],
+        0,
+        0,
+        [],
+        [],
+        0,
+        0,
+        [],
+        [],
+        0,
+        [],
+        [],
+        [],
+        0
+      )
+
+    %{
+      hash: header.hash,
+      header: header,
+      witness_omitted: witness_omitted,
+      n_tx: n_tx,
+      nouts: nouts,
+      nins: nins,
+      outputs_bin: IO.iodata_to_binary(Enum.reverse(out_iod)),
+      outputs_offs: IO.iodata_to_binary(Enum.reverse(out_offs)),
+      inputs_bin: IO.iodata_to_binary(Enum.reverse(in_iod)),
+      inputs_offs: IO.iodata_to_binary(Enum.reverse(in_offs)),
+      witness_bin: if(witness_omitted, do: nil, else: IO.iodata_to_binary(Enum.reverse(wit_iod))),
+      witness_offs:
+        if(witness_omitted, do: nil, else: IO.iodata_to_binary(Enum.reverse(wit_offs))),
+      tx_meta_bin: :erlang.term_to_binary(Enum.reverse(tx_meta_rev)),
+      tx_shapes_bin: IO.iodata_to_binary(Enum.reverse(shapes_iod)),
+      compact_txs: IO.iodata_to_binary(Enum.reverse(compact_iod))
+    }
+  end
+
+  @doc false
+  def pre_encode_bytes(nil), do: 0
+
+  def pre_encode_bytes(pre) do
+    byte_size(pre.outputs_bin) + byte_size(pre.outputs_offs) +
+      byte_size(pre.inputs_bin) + byte_size(pre.inputs_offs) +
+      if(is_binary(pre.witness_bin), do: byte_size(pre.witness_bin), else: 0) +
+      if(is_binary(pre.witness_offs), do: byte_size(pre.witness_offs), else: 0) +
+      byte_size(pre.tx_meta_bin) + byte_size(pre.tx_shapes_bin) + byte_size(pre.compact_txs)
+  end
+
+  @doc false
+  def pre_compatible?(nil, _witness_omitted), do: false
+  def pre_compatible?(%{witness_omitted: false}, _witness_omitted), do: true
+  def pre_compatible?(%{witness_omitted: true}, true), do: true
+  def pre_compatible?(%{witness_omitted: true}, false), do: false
+
+  defp pre_encode_txs(
+         [],
+         _wo,
+         out_iod,
+         out_offs,
+         _out_byte,
+         nouts,
+         in_iod,
+         in_offs,
+         _in_byte,
+         nins,
+         wit_iod,
+         wit_offs,
+         _wit_byte,
+         tx_meta,
+         shapes,
+         compact,
+         n_tx
+       ) do
+    {out_iod, out_offs, nouts, in_iod, in_offs, nins, wit_iod, wit_offs, tx_meta, shapes, compact,
+     n_tx}
+  end
+
+  defp pre_encode_txs(
+         [tx | rest],
+         wo,
+         out_iod,
+         out_offs,
+         out_byte,
+         nouts,
+         in_iod,
+         in_offs,
+         in_byte,
+         nins,
+         wit_iod,
+         wit_offs,
+         wit_byte,
+         tx_meta,
+         shapes,
+         compact,
+         n_tx
+       ) do
+    {out_iod, out_offs, out_byte, tx_nout, unsp_rev, n_unsp} =
+      pre_encode_outputs(tx.outputs, 0, out_iod, out_offs, out_byte, [], 0)
+
+    {in_iod, in_offs, in_byte, wit_iod, wit_offs, wit_byte, tx_nin, c_ins_rev} =
+      pre_encode_inputs(
+        tx.inputs,
+        wo,
+        in_iod,
+        in_offs,
+        in_byte,
+        wit_iod,
+        wit_offs,
+        wit_byte,
+        0,
+        []
+      )
+
+    has_wit = if wo, do: false, else: tx.has_witness
+    meta = {tx.version, tx.locktime, tx_nin, tx_nout, has_wit}
+    shape = <<tx.txid::binary-size(32), tx_nin::32, tx_nout::32>>
+
+    c_tx = [
+      <<tx.txid::binary-size(32), tx_nin::32, tx_nout::32, n_unsp::32>>,
+      Enum.reverse(c_ins_rev),
+      Enum.reverse(unsp_rev)
+    ]
+
+    pre_encode_txs(
+      rest,
+      wo,
+      out_iod,
+      out_offs,
+      out_byte,
+      nouts + tx_nout,
+      in_iod,
+      in_offs,
+      in_byte,
+      nins + tx_nin,
+      wit_iod,
+      wit_offs,
+      wit_byte,
+      [meta | tx_meta],
+      [shape | shapes],
+      [c_tx | compact],
+      n_tx + 1
+    )
+  end
+
+  defp pre_encode_outputs([], vout, out_iod, out_offs, out_byte, unsp, n_unsp),
+    do: {out_iod, out_offs, out_byte, vout, unsp, n_unsp}
+
+  defp pre_encode_outputs([o | rest], vout, out_iod, out_offs, out_byte, unsp, n_unsp) do
+    enc = Codec.encode_output(o)
+    len = IO.iodata_length(enc)
+
+    {unsp, n_unsp} =
+      if Script.unspendable?(o.script_pubkey),
+        do: {[<<vout::32>> | unsp], n_unsp + 1},
+        else: {unsp, n_unsp}
+
+    pre_encode_outputs(
+      rest,
+      vout + 1,
+      [enc | out_iod],
+      [<<out_byte::32>> | out_offs],
+      out_byte + len,
+      unsp,
+      n_unsp
+    )
+  end
+
+  defp pre_encode_inputs(
+         [],
+         _wo,
+         in_iod,
+         in_offs,
+         in_byte,
+         wit_iod,
+         wit_offs,
+         wit_byte,
+         nin,
+         c_ins
+       ),
+       do: {in_iod, in_offs, in_byte, wit_iod, wit_offs, wit_byte, nin, c_ins}
+
+  defp pre_encode_inputs(
+         [i | rest],
+         wo,
+         in_iod,
+         in_offs,
+         in_byte,
+         wit_iod,
+         wit_offs,
+         wit_byte,
+         nin,
+         c_ins
+       ) do
+    enc_in = Codec.encode_input(i)
+    in_len = IO.iodata_length(enc_in)
+    c_in = <<i.prev_hash::binary-size(32), i.prev_index::32>>
+
+    {wit_iod, wit_offs, wit_byte} =
+      if wo do
+        {wit_iod, wit_offs, wit_byte}
+      else
+        enc_w = Codec.encode_witness(i.witness)
+        w_len = IO.iodata_length(enc_w)
+        {[enc_w | wit_iod], [<<wit_byte::32>> | wit_offs], wit_byte + w_len}
+      end
+
+    pre_encode_inputs(
+      rest,
+      wo,
+      [enc_in | in_iod],
+      [<<in_byte::32>> | in_offs],
+      in_byte + in_len,
+      wit_iod,
+      wit_offs,
+      wit_byte,
+      nin + 1,
+      [c_in | c_ins]
+    )
+  end
+
+  @doc """
   The part of archiving a new block that depends only on the block, its
   `spent` output ids, its ids (`%{block: id, out: base_out, inp: base_in}`,
   as `next_ids/1` will return just before it is connected) and, optionally,
@@ -1615,7 +1861,16 @@ defmodule Exnode.Archive do
         opts \\ []
       ) do
     t0 = System.monotonic_time(:microsecond)
-    p = encode_append(block, height, spent, ids, opts)
+    witness_omitted = Keyword.get(opts, :witness_omitted, false) == true
+    pre = Keyword.get(opts, :pre)
+
+    p =
+      if pre_compatible?(pre, witness_omitted) do
+        encode_append_pre(pre, height, spent, ids, witness_omitted)
+      else
+        block = if block.txs == nil, do: elem(Block.decode_exact(block.raw), 1), else: block
+        encode_append(block, height, spent, ids, opts)
+      end
 
     p =
       case delta do
@@ -1648,12 +1903,150 @@ defmodule Exnode.Archive do
 
     # Records as one binary each: sent between processes by reference.
     segs =
-      Map.new(p.segs, fn {k, {recs, rel, total}} ->
-        {k, {IO.iodata_to_binary(recs), rel, total}}
+      Map.new(p.segs, fn
+        {k, {bin, rel, total}} when is_binary(bin) ->
+          {k, {bin, rel, total}}
+
+        {k, {recs, rel, total}} ->
+          {k, {IO.iodata_to_binary(recs), rel, total}}
       end)
 
     Map.merge(p, %{segs: segs, prepare_us: System.monotonic_time(:microsecond) - t0})
   end
+
+  defp encode_append_pre(
+         pre,
+         height,
+         spent,
+         %{block: id, out: base_out, inp: base_in} = ids,
+         witness_omitted
+       ) do
+    segs =
+      if witness_omitted do
+        %{
+          outputs:
+            Segments.layout_preencoded(
+              pre.outputs_bin,
+              pre.outputs_offs,
+              pre.nouts,
+              base_out,
+              @sparse
+            ),
+          inputs:
+            Segments.layout_preencoded(
+              pre.inputs_bin,
+              pre.inputs_offs,
+              pre.nins,
+              base_in,
+              @sparse
+            )
+        }
+      else
+        %{
+          outputs:
+            Segments.layout_preencoded(
+              pre.outputs_bin,
+              pre.outputs_offs,
+              pre.nouts,
+              base_out,
+              @sparse
+            ),
+          inputs:
+            Segments.layout_preencoded(
+              pre.inputs_bin,
+              pre.inputs_offs,
+              pre.nins,
+              base_in,
+              @sparse
+            ),
+          witness:
+            Segments.layout_preencoded(
+              pre.witness_bin,
+              pre.witness_offs,
+              pre.nins,
+              base_in,
+              @sparse
+            )
+        }
+      end
+
+    tx_meta =
+      case :erlang.binary_to_term(pre.tx_meta_bin) do
+        list when witness_omitted and not pre.witness_omitted ->
+          for {v, l, ni, no, _hw} <- list, do: {v, l, ni, no, false}
+
+        list ->
+          list
+      end
+
+    %{
+      ids: ids,
+      hash: pre.hash,
+      height: height,
+      witness_omitted: witness_omitted,
+      segs: segs,
+      nouts: pre.nouts,
+      nins: pre.nins,
+      tx_meta: tx_meta,
+      own: own_txindex_shapes(id, pre.tx_shapes_bin, 0, base_out, base_in, %{}),
+      spend: if(spent, do: spend_ops_shapes(id, base_in, pre.tx_shapes_bin, spent), else: [])
+    }
+  end
+
+  defp own_txindex_shapes(_id, <<>>, _pos, _o, _i, m), do: m
+
+  defp own_txindex_shapes(
+         id,
+         <<t::binary-size(32), ni::32, no::32, rest::binary>>,
+         pos,
+         o,
+         i,
+         m
+       ) do
+    e = {id, pos, o, no, i}
+
+    m =
+      case m do
+        %{^t => es} -> %{m | t => [e | es]}
+        _ -> Map.put(m, t, [e])
+      end
+
+    own_txindex_shapes(id, rest, pos + 1, o + no, i + ni, m)
+  end
+
+  defp spend_ops_shapes(
+         block_id,
+         base_in,
+         <<_cb_txid::binary-size(32), cb_nin::32, _cb_no::32, rest::binary>>,
+         spent
+       ) do
+    case spend_shapes_loop(rest, base_in + cb_nin, spent, block_id, <<>>) do
+      {<<>>, []} -> []
+      {bin, []} -> [{:put_packed, :spends, 8, 12, bin}]
+      {_, _} -> raise ArgumentError, "more spent output ids than non-coinbase inputs"
+    end
+  end
+
+  defp spend_shapes_loop(<<>>, _i, rest, _b, acc), do: {acc, rest}
+
+  defp spend_shapes_loop(
+         <<_txid::binary-size(32), nin::32, _no::32, rest::binary>>,
+         i,
+         spent,
+         b,
+         acc
+       ) do
+    {acc, i, spent} = spend_n_inputs(nin, i, spent, b, acc)
+    spend_shapes_loop(rest, i, spent, b, acc)
+  end
+
+  defp spend_n_inputs(0, i, spent, _b, acc), do: {acc, i, spent}
+
+  defp spend_n_inputs(n, i, [out | spent], b, acc),
+    do: spend_n_inputs(n - 1, i + 1, spent, b, <<acc::binary, out::64, b::32, i::64>>)
+
+  defp spend_n_inputs(_n, _i, [], _b, _acc),
+    do: raise(ArgumentError, "fewer spent output ids than non-coinbase inputs")
 
   # Encoding shared by both paths of append/5.
   defp encode_append(
@@ -1724,8 +2117,17 @@ defmodule Exnode.Archive do
 
     # connect/5 passes :prepared only when it matches this block and a.next.
     p =
-      opts[:prepared] ||
-        encode_append(block, height, spent, a.next, witness_omitted: witness_omitted)
+      cond do
+        opts[:prepared] != nil ->
+          opts[:prepared]
+
+        pre_compatible?(opts[:pre], witness_omitted) ->
+          encode_append_pre(opts[:pre], height, spent, a.next, witness_omitted)
+
+        true ->
+          block = if block.txs == nil, do: elem(Block.decode_exact(block.raw), 1), else: block
+          encode_append(block, height, spent, a.next, witness_omitted: witness_omitted)
+      end
 
     %{block: id, out: base_out, inp: base_in} = p.ids
     t1 = System.monotonic_time(:microsecond)

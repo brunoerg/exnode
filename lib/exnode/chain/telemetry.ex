@@ -109,7 +109,7 @@ defmodule Exnode.Chain.Telemetry do
   end
 
   @doc false
-  def perf(st, block, validate_us, archive_us, mode \\ :full) do
+  def perf(st, block, validate_us, archive_us, mode \\ :full, counts \\ nil) do
     p =
       st.perf ||
         %{
@@ -126,7 +126,12 @@ defmodule Exnode.Chain.Telemetry do
           since: System.monotonic_time(:millisecond)
         }
 
-    inputs = Enum.reduce(block.txs, 0, &(&2 + length(&1.inputs)))
+    {n_tx, inputs} =
+      case counts do
+        {nt, ni} -> {nt, ni}
+        nil -> {length(block.txs), Enum.reduce(block.txs, 0, &(&2 + length(&1.inputs)))}
+      end
+
     scripts = Process.delete(:perf_scripts_us) || 0
     resolve = Process.delete(:perf_resolve_us) || 0
     pfwait = Process.delete(:perf_pfwait_us) || 0
@@ -138,7 +143,7 @@ defmodule Exnode.Chain.Telemetry do
       | blocks: p.blocks + 1,
         milestone_blocks: p.milestone_blocks + ms_inc,
         full_blocks: p.full_blocks + full_inc,
-        txs: p.txs + length(block.txs),
+        txs: p.txs + n_tx,
         inputs: p.inputs + inputs,
         validate: p.validate + validate_us,
         archive: p.archive + archive_us,

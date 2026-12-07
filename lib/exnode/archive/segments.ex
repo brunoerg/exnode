@@ -127,6 +127,25 @@ defmodule Exnode.Archive.Segments do
   end
 
   @doc """
+  Position-independent layout for a pre-encoded contiguous record binary `bin`
+  and its 4-byte-per-record offset table `offs_bin` (`<<off::32>>` per record).
+  Computes the sparse index in O(count / every) without re-traversing records.
+  """
+  def layout_preencoded(bin, offs_bin, count, base, every)
+      when is_binary(bin) and is_binary(offs_bin) do
+    first = rem(every - rem(base, every), every)
+    rel = sparse_from_offs(offs_bin, first, count, base, every, [])
+    {bin, rel, byte_size(bin)}
+  end
+
+  defp sparse_from_offs(_offs_bin, i, count, _base, _every, acc) when i >= count, do: acc
+
+  defp sparse_from_offs(offs_bin, i, count, base, every, acc) do
+    <<off::32>> = binary_part(offs_bin, i * 4, 4)
+    sparse_from_offs(offs_bin, i + every, count, base, every, [{base + i, off} | acc])
+  end
+
+  @doc """
   Writes a `layout/3` result; returns `{segments, first, sparse}`, where
   `first` is the first record's `{seg, offset}` and `sparse` is
   `[{id, {seg, offset}}]` for the ids that are multiples of `every`, in order.

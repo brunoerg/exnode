@@ -187,6 +187,7 @@ defmodule Exnode.Chain.State do
       checked: Keyword.get(opts, :checked),
       contextual: Keyword.get(opts, :contextual),
       authenticated: Keyword.get(opts, :authenticated),
+      pre: Keyword.get(opts, :pre),
       defer: true,
       requested: Keyword.get(opts, :requested, false),
       source: Keyword.get(opts, :source)
@@ -604,24 +605,25 @@ defmodule Exnode.Chain.State do
     st
   end
 
-  defp hold(st, hash, %Block{raw: raw}) do
-    st = store_pending(st, hash, raw)
+  defp hold(st, hash, %Block{raw: raw}, pre) do
+    st = store_pending(st, hash, raw, pre)
     View.hold(st.view, hash)
     %{st | blocks: MapSet.put(st.blocks, hash), retarget: true} |> received_block(hash)
   end
 
-  defp store_pending(%__MODULE__{pending_ets: ets} = st, hash, raw)
+  defp store_pending(%__MODULE__{pending_ets: ets} = st, hash, raw, pre)
        when ets != nil and is_binary(raw) do
     prev_sz =
       case :ets.lookup(ets, hash) do
-        [{_, prev_raw}] -> byte_size(prev_raw)
+        [{_, prev_raw, prev_pre}] -> byte_size(prev_raw) + Archive.pre_encode_bytes(prev_pre)
         [] -> 0
       end
 
-    next_bytes = st.pending_mem_bytes - prev_sz + byte_size(raw)
+    entry_sz = byte_size(raw) + Archive.pre_encode_bytes(pre)
+    next_bytes = st.pending_mem_bytes - prev_sz + entry_sz
 
     if next_bytes <= st.pending_memory_bytes do
-      :ets.insert(ets, {hash, raw})
+      :ets.insert(ets, {hash, raw, pre})
       %{st | pending_mem_bytes: next_bytes}
     else
       :ok = KV.write(st.staging_kv, [{:put, :pending, hash, raw}], sync: false)
@@ -629,7 +631,7 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp store_pending(st, hash, raw) do
+  defp store_pending(st, hash, raw, _pre) do
     :ok = KV.write(st.staging_kv, [{:put, :pending, hash, raw}], sync: false)
     %{st | pending_disk: MapSet.put(st.pending_disk, hash)}
   end
@@ -638,8 +640,12 @@ defmodule Exnode.Chain.State do
 
   defp drop_pending_mem(%__MODULE__{pending_ets: ets} = st, hash) do
     case :ets.take(ets, hash) do
-      [{_, raw}] -> %{st | pending_mem_bytes: max(0, st.pending_mem_bytes - byte_size(raw))}
-      [] -> st
+      [{_, raw, pre}] ->
+        sz = byte_size(raw) + Archive.pre_encode_bytes(pre)
+        %{st | pending_mem_bytes: max(0, st.pending_mem_bytes - sz)}
+
+      [] ->
+        st
     end
   end
 
@@ -651,10 +657,10 @@ defmodule Exnode.Chain.State do
     if entries == [] do
       st
     else
-      ops = for {h, raw} <- entries, do: {:put, :pending, h, raw}
+      ops = for {h, raw, _pre} <- entries, do: {:put, :pending, h, raw}
       :ok = KV.write(st.staging_kv, ops, sync: false)
       :ets.delete_all_objects(ets)
-      disk = Enum.reduce(entries, st.pending_disk, fn {h, _}, acc -> MapSet.put(acc, h) end)
+      disk = Enum.reduce(entries, st.pending_disk, fn {h, _, _}, acc -> MapSet.put(acc, h) end)
       %{st | pending_mem_bytes: 0, pending_disk: disk}
     end
   end
@@ -668,7 +674,7 @@ defmodule Exnode.Chain.State do
         _ ->
           if st.pending_ets != nil do
             case :ets.lookup(st.pending_ets, hash) do
-              [{_, r}] -> r
+              [{_, r, _}] -> r
               [] -> nil
             end
           end
@@ -969,7 +975,7 @@ defmodule Exnode.Chain.State do
 
         ets ->
           case :ets.lookup(ets, hash) do
-            [{_, r}] -> r
+            [{_, r, _}] -> r
             [] -> nil
           end
       end
@@ -1406,7 +1412,7 @@ defmodule Exnode.Chain.State do
                st.p
              ) do
           :ok ->
-            st = hold(st, hash, b)
+            st = hold(st, hash, b, Map.get(opts, :pre))
 
             st =
               if milestone? do
@@ -1856,7 +1862,10 @@ defmodule Exnode.Chain.State do
           policy: st.policy,
           current: current_block(st),
           hint: Archive.overlay_hint(st.a),
-          read_handles: st.prefetch_read_handles
+          read_handles: st.prefetch_read_handles,
+          keep_decoded:
+            st.rule_override != nil or st.test_archive_hook != nil or
+              st.test_archive_prep_hook != nil
         }
 
         plan = %{
@@ -1964,10 +1973,18 @@ defmodule Exnode.Chain.State do
   end
 
   defp launch_archive_prep(st, %{ref: ref, block: block, res: res, entry: entry} = item, ids) do
+    witness_omitted = Map.get(res, :witness_omitted, false)
+    pre = Map.get(item, :pre)
+    use_pre? = Archive.pre_compatible?(pre, witness_omitted) and st.test_archive_prep_hook == nil
+
     {nouts, nins} =
-      Enum.reduce(block.txs, {0, 0}, fn tx, {o, i} ->
-        {o + length(tx.outputs), i + length(tx.inputs)}
-      end)
+      if use_pre? do
+        {pre.nouts, pre.nins}
+      else
+        Enum.reduce(block.txs, {0, 0}, fn tx, {o, i} ->
+          {o + length(tx.outputs), i + length(tx.inputs)}
+        end)
+      end
 
     next = %{block: ids.block + 1, out: ids.out + nouts, inp: ids.inp + nins}
     owner = self()
@@ -1981,9 +1998,14 @@ defmodule Exnode.Chain.State do
         true -> item.history
       end
 
-    body = if is_binary(block.raw), do: {:raw, block.raw}, else: {:decoded, block}
+    body =
+      cond do
+        use_pre? -> {:pre, %Block{header: block.header, txs: nil, raw: nil}, pre}
+        is_binary(block.raw) -> {:raw, block.raw}
+        true -> {:decoded, block}
+      end
+
     %{spent: spent, delta: %{created: created, spent: sp} = res_delta} = res
-    witness_omitted = Map.get(res, :witness_omitted, false)
     delta = %{created: created, spent: sp, id_only: Map.get(res_delta, :id_only, false)}
     height = entry.height
     hook = st.test_archive_prep_hook
@@ -1993,17 +2015,31 @@ defmodule Exnode.Chain.State do
       spawn_monitor(fn ->
         result =
           try do
-            block =
+            {block_arg, prep_opts} =
               case body do
-                {:raw, raw} -> elem(Block.decode_exact(raw), 1)
-                {:decoded, b} -> b
+                {:pre, min_block, pre_data} ->
+                  {min_block, [witness_omitted: witness_omitted, pre: pre_data]}
+
+                {:raw, raw} ->
+                  b = elem(Block.decode_exact(raw), 1)
+                  if hook, do: hook.(b)
+                  {b, [witness_omitted: witness_omitted]}
+
+                {:decoded, b} ->
+                  if hook, do: hook.(b)
+                  {b, [witness_omitted: witness_omitted]}
               end
 
-            if hook, do: hook.(block)
-
             p =
-              Archive.prepare_append(block, height, spent, ids, delta, reader, history,
-                witness_omitted: witness_omitted
+              Archive.prepare_append(
+                block_arg,
+                height,
+                spent,
+                ids,
+                delta,
+                reader,
+                history,
+                prep_opts
               )
 
             {:ok,
@@ -2205,17 +2241,22 @@ defmodule Exnode.Chain.State do
             pf_window: Telemetry.add_counts(st.pf_window, stats)
         }
 
-        {pf_mode, answers} = unwrap_prefetch_answers(tagged_answers)
+        {pf_mode, answers, pre} = unwrap_prefetch_answers(tagged_answers)
 
         cond do
           pf_mode != expected_mode ->
             # Validation mode changed (e.g. header reorg away from milestone)
-            # while prefetch was in flight: keep decoded block, discard answers.
-            {block, nil, history,
+            # while prefetch was in flight: ensure decoded block if needed, discard answers.
+            block =
+              if expected_mode == :full and block.txs == nil,
+                do: elem(Block.decode_exact(block.raw), 1),
+                else: block
+
+            {block, pre, nil, history,
              maybe_clear_last_commit(update_in(st.pf_stats.stale, &(&1 + 1)))}
 
           epoch == Archive.epoch(st.a) ->
-            {block, answers, history,
+            {block, pre, answers, history,
              maybe_clear_last_commit(update_in(st.pf_stats.used, &(&1 + 1)))}
 
           true ->
@@ -2237,10 +2278,10 @@ defmodule Exnode.Chain.State do
                   }
                   |> maybe_clear_last_commit()
 
-                {block, answers, history, st}
+                {block, pre, answers, history, st}
 
               :stale ->
-                {block, nil, nil,
+                {block, pre, nil, nil,
                  maybe_clear_last_commit(update_in(st.pf_stats.stale, &(&1 + 1)))}
             end
         end
@@ -2250,13 +2291,15 @@ defmodule Exnode.Chain.State do
           if(pf.depth > 0, do: update_in(st.pf_stats.none, &(&1 + 1)), else: st)
           |> maybe_clear_last_commit()
 
-        {load_block(st, entry), nil, nil, st}
+        {load_block(st, entry), nil, nil, nil, st}
     end
   end
 
-  defp unwrap_prefetch_answers({:ids, answers}), do: {:milestone, answers}
-  defp unwrap_prefetch_answers({:full, answers}), do: {:full, answers}
-  defp unwrap_prefetch_answers(answers) when is_map(answers), do: {:full, answers}
+  defp unwrap_prefetch_answers({:ids, answers, pre}), do: {:milestone, answers, pre}
+  defp unwrap_prefetch_answers({:full, answers, pre}), do: {:full, answers, pre}
+  defp unwrap_prefetch_answers({:ids, answers}), do: {:milestone, answers, nil}
+  defp unwrap_prefetch_answers({:full, answers}), do: {:full, answers, nil}
+  defp unwrap_prefetch_answers(answers) when is_map(answers), do: {:full, answers, nil}
 
   defp prepare_next(st) do
     [entry | rest] = st.plan.todo
@@ -2298,9 +2341,9 @@ defmodule Exnode.Chain.State do
         {:wait, %{st | pf_wait_since: st.pf_wait_since || now}}
 
       {:crash, crash, st} ->
-        {:ok, add_item(st, entry, rest, nil, crash, 0, false, nil)}
+        {:ok, add_item(st, entry, rest, nil, nil, crash, 0, false, nil)}
 
-      {block, answers, history, st} ->
+      {block, pre, answers, history, st} ->
         since = st.pf_wait_since
         st = %{st | pf_wait_since: nil}
 
@@ -2346,7 +2389,11 @@ defmodule Exnode.Chain.State do
                            ta
                        ) do
                   opts =
-                    [view: view, committed_ids: answers] ++
+                    [
+                      view: view,
+                      committed_ids: answers,
+                      compact_txs: pre && pre.compact_txs
+                    ] ++
                       if(archived, do: [], else: [base_out: spec_out])
 
                   trec = System.monotonic_time(:microsecond)
@@ -2427,10 +2474,11 @@ defmodule Exnode.Chain.State do
 
         case result do
           {:ok, res} ->
-            {:ok, add_item(st, entry, rest, block, {:ok, res}, validate_us, archived, history)}
+            {:ok,
+             add_item(st, entry, rest, block, pre, {:ok, res}, validate_us, archived, history)}
 
           other ->
-            {:ok, add_item(st, entry, rest, block, other, validate_us, false, nil)}
+            {:ok, add_item(st, entry, rest, block, pre, other, validate_us, false, nil)}
         end
     end
   end
@@ -2484,11 +2532,12 @@ defmodule Exnode.Chain.State do
     if MapSet.member?(st.authenticated, entry.hash) or MapSet.member?(st.checked, entry.hash) do
       :ok
     else
+      block = if block.txs == nil, do: elem(Block.decode_exact(block.raw), 1), else: block
       authenticate_block(block, prev, st.p, check_witness: not skip_wit?)
     end
   end
 
-  defp add_item(st, entry, rest, block, result, validate_us, archived, history) do
+  defp add_item(st, entry, rest, block, pre, result, validate_us, archived, history) do
     plan = st.plan
     ref = make_ref()
     order = st.plan_seq
@@ -2499,6 +2548,7 @@ defmodule Exnode.Chain.State do
       order: order,
       entry: entry,
       block: block,
+      pre: pre,
       res: nil,
       state: :failed,
       failure: nil,
@@ -2548,7 +2598,13 @@ defmodule Exnode.Chain.State do
       {:ok, res} ->
         checks = res.checks || []
         chunks = Scripts.chunk_checks(checks)
-        item = %{item | res: res, new_outputs: res.n_outputs, bytes: item_bytes(block, res)}
+
+        item = %{
+          item
+          | res: res,
+            new_outputs: res.n_outputs,
+            bytes: item_bytes(block, res, item.pre)
+        }
 
         if chunks == [] do
           {%{item | state: :ready, res: %{res | checks: nil}}, false}
@@ -2584,8 +2640,13 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp item_bytes(%Block{raw: raw}, res) do
+  defp item_bytes(%Block{raw: raw, txs: txs}, res, pre) do
     raw_b = if is_binary(raw), do: byte_size(raw), else: 0
+
+    body_b =
+      if txs == nil,
+        do: raw_b + Archive.pre_encode_bytes(pre),
+        else: 3 * raw_b + Archive.pre_encode_bytes(pre)
 
     checks_b =
       Enum.reduce(res.checks || [], 0, fn {_tx, spent}, acc ->
@@ -2599,7 +2660,7 @@ defmodule Exnode.Chain.State do
       end
 
     created_b = if Map.get(res.delta, :id_only, false), do: 64, else: 160
-    3 * raw_b + checks_b + created_b * map_size(res.delta.created) + 48 * spent_n
+    body_b + checks_b + created_b * map_size(res.delta.created) + 48 * spent_n
   end
 
   defp script_result(st, {:blk, gen, ref, _i}, outcome, wstats) do
@@ -2960,11 +3021,19 @@ defmodule Exnode.Chain.State do
             commit: false,
             history: item.history,
             prepared: prepared,
+            pre: Map.get(item, :pre),
             unique_txids: unique_txids?(st, entry),
             witness_omitted: Map.get(res, :witness_omitted, false)
           )
 
-        View.put_tip(st.view, Archive.tip(a), Enum.map(block.txs, & &1.txid), a.batch.has_id_only)
+        txids =
+          case res.delta.txids do
+            %MapSet{} = s -> MapSet.to_list(s)
+            m when is_map(m) -> Map.keys(m)
+            _ -> Enum.map(block.txs, & &1.txid)
+          end
+
+        View.put_tip(st.view, Archive.tip(a), txids, a.batch.has_id_only)
         a
       end)
 
@@ -3011,7 +3080,9 @@ defmodule Exnode.Chain.State do
        ) do
     Process.put(:perf_scripts_us, (Process.get(:perf_scripts_us) || 0) + scripts_us)
     mode = Map.get(res, :validation_mode, :full)
-    st = Telemetry.perf(st, block, item.validate_us, archive_us, mode)
+    pre = Map.get(item, :pre)
+    counts = if pre != nil, do: {pre.n_tx, pre.nins}, else: nil
+    st = Telemetry.perf(st, block, item.validate_us, archive_us, mode, counts)
     key = if res.scripts_checked, do: :checked, else: :skipped
     st = %{st | script_stats: Map.update!(st.script_stats, key, &(&1 + 1))}
 
@@ -3023,21 +3094,29 @@ defmodule Exnode.Chain.State do
     notify(st, {:block_connected, entry.hash, entry.height})
 
     st =
-      if ibd_mempool_idle?(st, entry.height) do
-        mempool_event(st, {:connected_tip_only})
-      else
-        mempool_event(
-          st,
-          {:connected,
-           for(
-             tx <- block.txs,
-             do: %{
-               txid: tx.txid,
-               wtxid: tx.wtxid,
-               prevouts: for(i <- tx.inputs, do: {i.prev_hash, i.prev_index})
-             }
-           )}
-        )
+      cond do
+        st.mempool == nil ->
+          st
+
+        ibd_mempool_idle?(st, entry.height) ->
+          mempool_event(st, {:connected_tip_only})
+
+        true ->
+          mempool_block =
+            if block.txs == nil, do: elem(Block.decode_exact(block.raw), 1), else: block
+
+          mempool_event(
+            st,
+            {:connected,
+             for(
+               tx <- mempool_block.txs,
+               do: %{
+                 txid: tx.txid,
+                 wtxid: tx.wtxid,
+                 prevouts: for(i <- tx.inputs, do: {i.prev_hash, i.prev_index})
+               }
+             )}
+          )
       end
 
     st = drop_pending_mem(st, entry.hash)
@@ -3109,7 +3188,7 @@ defmodule Exnode.Chain.State do
         _ ->
           if st.pending_ets != nil do
             case :ets.lookup(st.pending_ets, hash) do
-              [{_, r}] -> %Block{raw: r}
+              [{_, r, _}] -> %Block{raw: r}
               [] -> block
             end
           else
