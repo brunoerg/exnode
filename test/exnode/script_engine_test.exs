@@ -61,6 +61,51 @@ defmodule Exnode.ScriptEngineTest do
     end
   end
 
+  # No verify_tx_range_all/5: exercises the verify_tx_all/3 fallback in
+  # ScriptEngine.verify_tx_range_all/6.
+  defmodule FallbackEngine do
+    @behaviour Exnode.ScriptEngine
+
+    @impl true
+    def verify_tx(_raw, spent, _flags), do: {:ok, List.duplicate(:ok, length(spent))}
+
+    @impl true
+    def verify_tx_all(raw, spent, flags) do
+      record({:verify_tx_all, byte_size(raw), length(spent), flags})
+      raw |> verify_tx(spent, flags) |> ScriptEngine.fold_results()
+    end
+
+    defp record(call) do
+      if pid = :persistent_term.get(__MODULE__, nil), do: send(pid, {:engine_call, call})
+    end
+  end
+
+  # Implements the optional verify_tx_range_all/5 callback.
+  defmodule RangeEngine do
+    @behaviour Exnode.ScriptEngine
+
+    @impl true
+    def verify_tx(_raw, spent, _flags), do: {:ok, List.duplicate(:ok, length(spent))}
+
+    @impl true
+    def verify_tx_all(raw, spent, flags) do
+      record({:verify_tx_all, byte_size(raw), length(spent), flags})
+      raw |> verify_tx(spent, flags) |> ScriptEngine.fold_results()
+    end
+
+    @impl true
+    def verify_tx_range_all(raw, _spent, flags, start_idx, count) do
+      record({:verify_tx_range_all, byte_size(raw), start_idx, count, flags})
+
+      {:ok, List.duplicate(:ok, count)}
+      |> ScriptEngine.fold_results(start_idx)
+    end
+
+    defp record(call) do
+      if pid = :persistent_term.get(__MODULE__, nil), do: send(pid, {:engine_call, call})
+    end
+  end
+
   setup do
     prev = Application.get_env(:exnode, :script_engine)
     :persistent_term.put(RecordingEngine, self())
@@ -130,6 +175,58 @@ defmodule Exnode.ScriptEngineTest do
     assert_raise Scripts.LocalError, fn ->
       Scripts.verify_all([{raw, spent}], flags, LocalErrorEngine)
     end
+  end
+
+  test "fold_results/2 keeps absolute input indexes for range slices" do
+    assert ScriptEngine.fold_results({:ok, [:ok, :ok]}, 5) == :ok
+    assert ScriptEngine.fold_results({:ok, [:ok, :invalid]}, 5) == {:error, {6, :invalid}}
+    assert ScriptEngine.fold_results({:error, :bad_tx}, 5) == {:error, :bad_tx}
+  end
+
+  test "verify_fun/1 resolves :verify, :script_engine, or the default, and rejects both" do
+    fun = fn _, _, _ -> :ok end
+    assert ScriptEngine.verify_fun(verify: fun) == fun
+    assert ScriptEngine.verify_fun([]) == Function.capture(Exnode.Kernel, :verify_tx_all, 3)
+
+    assert ScriptEngine.verify_fun(script_engine: RecordingEngine) ==
+             Function.capture(RecordingEngine, :verify_tx_all, 3)
+
+    assert_raise ArgumentError, ~r/either :verify or :script_engine/, fn ->
+      ScriptEngine.verify_fun(verify: fun, script_engine: RecordingEngine)
+    end
+  end
+
+  test "verify_all/3 splits large txs into range slices: engines with verify_tx_range_all/5 get slices, others fall back to verify_tx_all/3" do
+    :persistent_term.put(FallbackEngine, self())
+    :persistent_term.put(RangeEngine, self())
+
+    on_exit(fn ->
+      :persistent_term.erase(FallbackEngine)
+      :persistent_term.erase(RangeEngine)
+    end)
+
+    # 200 inputs > @split_tx_inputs (128): chunk_checks splits into slices of
+    # @target_inputs (64) -> {raw, spent, 0, 64}, {64, 64}, {128, 64}, {192, 8}.
+    # The raw bytes are never parsed by these engines, so a dummy binary is fine.
+    raw = <<0xDE, 0xAD, 0xBE, 0xEF>>
+    spent = List.duplicate({<<0x51>>, 2_000}, 200)
+
+    assert :ok = Scripts.verify_all([{raw, spent}], 0, RangeEngine)
+
+    # Task.async_stream runs unordered, so compare as a set.
+    assert drain_calls() |> Enum.sort() ==
+             Enum.sort([
+               {:verify_tx_range_all, 4, 0, 64, 0},
+               {:verify_tx_range_all, 4, 64, 64, 0},
+               {:verify_tx_range_all, 4, 128, 64, 0},
+               {:verify_tx_range_all, 4, 192, 8, 0}
+             ])
+
+    assert :ok = Scripts.verify_all([{raw, spent}], 0, FallbackEngine)
+
+    # Fallback: one verify_tx_all per slice, always with the full input list.
+    assert drain_calls() |> Enum.sort() ==
+             Enum.sort(List.duplicate({:verify_tx_all, 4, 200, 0}, 4))
   end
 
   test "ScriptExec routes both block chunks and mempool verify/4 through :engine" do

@@ -215,6 +215,10 @@ defmodule Exnode.Chain.State do
   @doc """
   Core `CheckBlock` for `b`, run by the caller (a peer process, in parallel
   with other peers) instead of the chain state.
+
+  `opts` are passed to `BlockRules.check_block/3` (e.g. `:check_merkle`);
+  `:script_engine` selects the `Exnode.ScriptEngine` module for the signet
+  check (default `Exnode.ScriptEngine.default/0`).
   """
   def check_block(%Block{} = b, p, opts \\ []) do
     engine = Keyword.get(opts, :script_engine) || Exnode.ScriptEngine.default()

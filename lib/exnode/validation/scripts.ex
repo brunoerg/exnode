@@ -7,7 +7,8 @@ defmodule Exnode.Validation.Scripts do
   kernel NIF call per tx (the kernel shares its precomputed tx data across
   the tx's inputs). The chain state sends a block's txs in chunks of
   `chunk_size/0` to the node's shared executor (`Exnode.Validation.ScriptExec`);
-  `verify_all/2` is the standalone form (callers outside a node).
+  `verify_all/3` is the standalone form (callers outside a node; `engine`
+  defaults to `Exnode.ScriptEngine.default/0`).
 
   Outcomes are classified (`classify/1`), because only one of them proves
   anything about the block:
@@ -86,7 +87,11 @@ defmodule Exnode.Validation.Scripts do
 
   @doc """
   Verifies a chunk of `{raw_tx, [{script_pubkey, value}]}` jobs with `flags`
-  using `engine` (default `Exnode.ScriptEngine.default/0`).
+  using `engine` (default `Exnode.ScriptEngine.default/0`). Range-sliced jobs
+  `{raw_tx, spent, start_idx, count}` (from `chunk_checks/2` splitting large
+  transactions) go through `ScriptEngine.verify_tx_range_all/6`, which uses
+  the engine's optional `verify_tx_range_all/5` or falls back to
+  `verify_tx_all/3`.
   The first proven failure stops the chunk; a local error is remembered
   but the chunk continues, since a later tx may still prove the block
   invalid (proof outranks a local error). Returns `:ok`, `{:invalid, r}` or

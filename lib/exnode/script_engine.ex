@@ -88,19 +88,49 @@ defmodule Exnode.ScriptEngine do
 
   @doc """
   Convenience helper that folds a `verify_tx/3` result into the `verify_tx_all/3`
-  shape (`:ok` or `{:error, {input_index, reason}}`).
+  shape (`:ok` or `{:error, {input_index, reason}}`), starting the input index
+  at 0.
   """
   @spec fold_results({:ok, [input_result()]} | {:error, atom()}) :: verify_result()
-  def fold_results({:ok, results}) do
+  def fold_results(result), do: fold_results(result, 0)
+
+  @doc """
+  `fold_results/1` with an explicit first input index, for range-sliced
+  verifications (`verify_tx_range_all/5`): error indexes stay absolute.
+  """
+  @spec fold_results({:ok, [input_result()]} | {:error, atom()}, non_neg_integer()) ::
+          verify_result()
+  def fold_results({:error, _} = err, _start_idx), do: err
+
+  def fold_results({:ok, results}, start_idx) do
     results
-    |> Enum.with_index()
+    |> Enum.with_index(start_idx)
     |> Enum.find_value(:ok, fn
       {:ok, _} -> nil
       {r, i} -> {:error, {i, r}}
     end)
   end
 
-  def fold_results({:error, _} = err), do: err
+  @doc """
+  Resolves the mempool script-verifier fun from `opts`: an explicit `:verify`
+  fun wins; otherwise `verify_tx_all/3` is captured from `:script_engine` (or
+  `default/0`). Raises `ArgumentError` when both are given — passing both is
+  almost certainly a mistake.
+  """
+  @spec verify_fun(keyword() | map()) ::
+          (binary(), [spent_output()], non_neg_integer() -> verify_result())
+  def verify_fun(opts) when is_map(opts), do: verify_fun(Map.to_list(opts))
+
+  def verify_fun(opts) when is_list(opts) do
+    if Keyword.has_key?(opts, :verify) and Keyword.has_key?(opts, :script_engine) do
+      raise ArgumentError, "pass either :verify or :script_engine, not both"
+    end
+
+    Keyword.get_lazy(opts, :verify, fn ->
+      engine = Keyword.get(opts, :script_engine) || default()
+      Function.capture(engine, :verify_tx_all, 3)
+    end)
+  end
 
   @doc """
   Dispatches a range-slice verification to `engine.verify_tx_range_all/5` when
