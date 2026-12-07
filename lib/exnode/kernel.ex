@@ -83,15 +83,55 @@ defmodule Exnode.Kernel do
   @doc "Verifies a tx and folds the per-input results into `:ok` or `{:error, {input_index, reason}}`."
   def verify_tx_all(raw_tx, spent_outputs, flags) do
     with {:ok, results} <- verify_tx(raw_tx, spent_outputs, flags) do
-      results
-      |> Enum.with_index()
-      |> Enum.find_value(:ok, fn
-        {:ok, _} -> nil
-        {r, i} -> {:error, {i, r}}
-      end)
+      fold_results(results, 0)
     end
   end
 
+  @doc """
+  Verifies inputs `start_idx .. start_idx + count - 1` of `raw_tx` so large
+  consolidation transactions can be verified in parallel across workers.
+  """
+  @spec verify_tx_range(
+          binary(),
+          [spent_output()],
+          non_neg_integer(),
+          non_neg_integer(),
+          non_neg_integer()
+        ) :: {:ok, [input_result()]} | {:error, atom()}
+  def verify_tx_range(raw_tx, spent_outputs, flags, start_idx, count)
+      when is_binary(raw_tx) and is_list(spent_outputs) and is_integer(flags) and
+             is_integer(start_idx) and start_idx >= 0 and is_integer(count) and count >= 0 do
+    cond do
+      flags < 0 or (flags &&& bnot(@all)) != 0 ->
+        {:error, :unsupported_flags}
+
+      not Enum.all?(spent_outputs, &valid_spent_output?/1) ->
+        {:error, :bad_spent_outputs}
+
+      true ->
+        try do
+          verify_tx_range_nif(raw_tx, spent_outputs, flags, start_idx, count)
+        rescue
+          ArgumentError -> {:error, :input_count_mismatch}
+        end
+    end
+  end
+
+  @doc "Verifies an input range of `raw_tx` and folds results into `:ok` or `{:error, {input_index, reason}}`."
+  def verify_tx_range_all(raw_tx, spent_outputs, flags, start_idx, count) do
+    with {:ok, results} <- verify_tx_range(raw_tx, spent_outputs, flags, start_idx, count) do
+      fold_results(results, start_idx)
+    end
+  end
+
+  defp fold_results([], _idx), do: :ok
+  defp fold_results([:ok | rest], idx), do: fold_results(rest, idx + 1)
+  defp fold_results([r | _rest], idx), do: {:error, {idx, r}}
+
   defp verify_tx_nif(_tx, _spent, _flags), do: :erlang.nif_error(:nif_not_loaded)
+
+  defp verify_tx_range_nif(_tx, _spent, _flags, _start, _count),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def flags_all_nif, do: :erlang.nif_error(:nif_not_loaded)
 end

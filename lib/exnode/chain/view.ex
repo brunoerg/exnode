@@ -199,14 +199,16 @@ defmodule Exnode.Chain.View do
   `Archive.have_block_data?/2`), or quarantined (no call).
   """
   def view_have_many(view, hashes) do
-    reader = view_reader(view)
-
-    MapSet.new(
-      Enum.filter(hashes, fn h ->
-        :ets.member(view, {:held, h}) or :ets.member(view, {:quarantined, h}) or
-          Archive.have_block_data?(reader, h)
+    {known, rest} =
+      Enum.reduce(hashes, {MapSet.new(), []}, fn h, {k, r} ->
+        if :ets.member(view, {:held, h}) or :ets.member(view, {:quarantined, h}),
+          do: {MapSet.put(k, h), r},
+          else: {k, [h | r]}
       end)
-    )
+
+    if rest == [],
+      do: known,
+      else: MapSet.union(known, Archive.have_block_data_many(view_reader(view), rest))
   end
 
   # --- writer updates (owned by Chain.State) -----------------------------------
@@ -220,6 +222,15 @@ defmodule Exnode.Chain.View do
       :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
     end
 
+    publish_meta(view, a)
+  end
+
+  # Updates tip/committed/reader/overlay without rebuilding `batch_txs`.
+  # Used on every `Chain.State.drive/1` turn where `put_tip/3` already
+  # maintained `batch_txs` incrementally and `put_committed/2` cleared it on
+  # commit (avoiding O(B^2) full-table rebuilds and an unlocked wipe race).
+  @doc false
+  def publish_meta(view, %Archive{} = a) do
     :ets.insert(view, [
       {:tip, Archive.tip(a)},
       {:committed, Archive.committed_tip(a).height},

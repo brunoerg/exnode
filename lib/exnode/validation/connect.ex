@@ -102,16 +102,24 @@ defmodule Exnode.Validation.Connect do
         prepare_checks: scripts? != false
       }
 
+      # Precompute sigop flag booleans once per block instead of calling
+      # Kernel.flags/0 on every transaction.
+      kf = Exnode.Kernel.flags()
+      sigop_flags = {(flags &&& kf.p2sh) != 0, (flags &&& kf.witness) != 0}
+
       result =
         timed(:perf_v_txloop_us, fn ->
-          block.txs
-          |> Enum.with_index()
-          |> Enum.reduce_while({:ok, st}, fn {tx, pos}, {:ok, st} ->
-            case connect_tx(a, tx, pos, st, entry, {prev, prev_mtp}, idx, flags, lock_flags_csv) do
-              {:ok, st} -> {:cont, {:ok, st}}
-              {:error, _} = e -> {:halt, e}
-            end
-          end)
+          connect_txs(
+            block.txs,
+            0,
+            a,
+            st,
+            entry,
+            {prev, prev_mtp},
+            idx,
+            sigop_flags,
+            lock_flags_csv
+          )
         end)
 
       timed(:perf_v_finish_us, fn ->
@@ -156,7 +164,16 @@ defmodule Exnode.Validation.Connect do
     end
   end
 
-  defp connect_tx(a, tx, pos, st, entry, {prev, prev_mtp}, idx, flags, csv) do
+  defp connect_txs([], _pos, _a, st, _entry, _prev, _idx, _sigop_flags, _csv), do: {:ok, st}
+
+  defp connect_txs([tx | rest], pos, a, st, entry, prev_info, idx, sigop_flags, csv) do
+    case connect_tx(a, tx, pos, st, entry, prev_info, idx, sigop_flags, csv) do
+      {:ok, st} -> connect_txs(rest, pos + 1, a, st, entry, prev_info, idx, sigop_flags, csv)
+      {:error, _} = e -> e
+    end
+  end
+
+  defp connect_tx(a, tx, pos, st, entry, {prev, prev_mtp}, idx, {p2sh?, witness?}, csv) do
     coinbase = pos == 0
 
     with {:ok, coins} <- if(coinbase, do: {:ok, []}, else: have_inputs(a, tx, st)),
@@ -172,7 +189,7 @@ defmodule Exnode.Validation.Connect do
              do: :ok,
              else: {:error, {:consensus, "bad-txns-nonfinal"}}
            ),
-         sigops = st.sigops + sigop_cost(tx, coins, flags, coinbase),
+         sigops = st.sigops + sigop_cost_flags(tx, coins, p2sh?, witness?, coinbase),
          :ok <-
            if(sigops > Consensus.max_block_sigops_cost(),
              do: {:error, {:consensus, "bad-blk-sigops"}},
@@ -250,34 +267,58 @@ defmodule Exnode.Validation.Connect do
   # Core: UpdateCoins / AddCoins. Unspendable outputs are never added.
   @doc false
   def update_coins(tx, coins, coinbase, height, st) do
-    spent_keys = for i <- tx.inputs, do: {i.prev_hash, i.prev_index}
+    {ov, spent_in_block, spent} =
+      if coinbase do
+        # Coinbase has one dummy input; preserve exact spent_in_block behavior.
+        {ov, sib} = mark_coinbase_inputs(tx.inputs, st.overlay, st.spent_in_block)
+        {ov, sib, st.spent}
+      else
+        consume_inputs(tx.inputs, coins, st.overlay, st.spent_in_block, st.spent)
+      end
 
     {overlay, next} =
-      tx.outputs
-      |> Enum.with_index()
-      |> Enum.reduce({Map.drop(st.overlay, spent_keys), st.next_out}, fn {o, vout}, {ov, id} ->
-        ov =
-          if Script.unspendable?(o.script_pubkey),
-            do: ov,
-            else:
-              Map.put(ov, {tx.txid, vout}, %{
-                output_id: id,
-                value: o.value,
-                script_pubkey: o.script_pubkey,
-                height: height,
-                coinbase: coinbase
-              })
-
-        {ov, id + 1}
-      end)
+      add_outputs(tx.outputs, 0, tx.txid, height, coinbase, ov, st.next_out)
 
     %{
       st
       | overlay: overlay,
         next_out: next,
-        spent_in_block: MapSet.union(st.spent_in_block, MapSet.new(spent_keys)),
-        spent: Enum.reverse(Enum.map(coins, & &1.output_id)) ++ st.spent
+        spent_in_block: spent_in_block,
+        spent: spent
     }
+  end
+
+  defp mark_coinbase_inputs([], ov, sib), do: {ov, sib}
+
+  defp mark_coinbase_inputs([i | rest], ov, sib) do
+    key = {i.prev_hash, i.prev_index}
+    mark_coinbase_inputs(rest, Map.delete(ov, key), MapSet.put(sib, key))
+  end
+
+  defp consume_inputs([], [], ov, sib, spent), do: {ov, sib, spent}
+
+  defp consume_inputs([i | irest], [c | crest], ov, sib, spent) do
+    key = {i.prev_hash, i.prev_index}
+    consume_inputs(irest, crest, Map.delete(ov, key), MapSet.put(sib, key), [c.output_id | spent])
+  end
+
+  defp add_outputs([], _vout, _txid, _height, _coinbase, ov, id), do: {ov, id}
+
+  defp add_outputs([o | rest], vout, txid, height, coinbase, ov, id) do
+    ov =
+      if Script.unspendable?(o.script_pubkey) do
+        ov
+      else
+        Map.put(ov, {txid, vout}, %{
+          output_id: id,
+          value: o.value,
+          script_pubkey: o.script_pubkey,
+          height: height,
+          coinbase: coinbase
+        })
+      end
+
+    add_outputs(rest, vout + 1, txid, height, coinbase, ov, id + 1)
   end
 
   # --- rules -----------------------------------------------------------------
@@ -321,22 +362,7 @@ defmodule Exnode.Validation.Connect do
   def sequence_locks?(tx, coins, csv, entry, prev, idx, block_mtp \\ nil) do
     {min_height, min_time} =
       if tx.version >= 2 and csv do
-        tx.inputs
-        |> Enum.zip(coins)
-        |> Enum.reduce({-1, -1}, fn {i, c}, {mh, mt} ->
-          cond do
-            (i.sequence &&& @seq_disable) != 0 ->
-              {mh, mt}
-
-            (i.sequence &&& @seq_type) != 0 ->
-              anc = Index.ancestor(idx, entry, max(c.height - 1, 0))
-              coin_time = Index.median_time_past(idx, anc)
-              {mh, max(mt, coin_time + ((i.sequence &&& @seq_mask) <<< @seq_granularity) - 1)}
-
-            true ->
-              {max(mh, c.height + (i.sequence &&& @seq_mask) - 1), mt}
-          end
-        end)
+        calc_sequence_locks(tx.inputs, coins, entry, idx, -1, -1)
       else
         {-1, -1}
       end
@@ -352,38 +378,63 @@ defmodule Exnode.Validation.Connect do
     end
   end
 
-  # Core: GetTransactionSigOpCost (consensus/tx_verify.cpp)
-  @doc false
-  def sigop_cost(tx, coins, flags, coinbase) do
-    legacy = Exnode.Validation.Block.legacy_sigop_count(tx) * 4
+  defp calc_sequence_locks([], [], _entry, _idx, mh, mt), do: {mh, mt}
 
-    if coinbase do
-      legacy
-    else
-      kf = Exnode.Kernel.flags()
-      p2sh = if (flags &&& kf.p2sh) != 0, do: p2sh_sigops(tx, coins) * 4, else: 0
-      witness = (flags &&& kf.witness) != 0
+  defp calc_sequence_locks([i | irest], [c | crest], entry, idx, mh, mt) do
+    seq = i.sequence
 
-      wit =
-        tx.inputs
-        |> Enum.zip(coins)
-        |> Enum.reduce(0, fn {i, c}, acc ->
-          acc + Script.witness_sigops(i.script_sig, c.script_pubkey, i.witness, witness)
-        end)
+    cond do
+      (seq &&& @seq_disable) != 0 ->
+        calc_sequence_locks(irest, crest, entry, idx, mh, mt)
 
-      legacy + p2sh + wit
+      (seq &&& @seq_type) != 0 ->
+        anc = Index.ancestor(idx, entry, max(c.height - 1, 0))
+        coin_time = Index.median_time_past(idx, anc)
+        mt = max(mt, coin_time + ((seq &&& @seq_mask) <<< @seq_granularity) - 1)
+        calc_sequence_locks(irest, crest, entry, idx, mh, mt)
+
+      true ->
+        mh = max(mh, c.height + (seq &&& @seq_mask) - 1)
+        calc_sequence_locks(irest, crest, entry, idx, mh, mt)
     end
   end
 
-  # Core: GetP2SHSigOpCount
-  defp p2sh_sigops(tx, coins) do
-    tx.inputs
-    |> Enum.zip(coins)
-    |> Enum.reduce(0, fn {i, c}, acc ->
-      if Script.p2sh?(c.script_pubkey),
-        do: acc + Script.p2sh_sigop_count(c.script_pubkey, i.script_sig),
+  # Core: GetTransactionSigOpCost (consensus/tx_verify.cpp)
+  @doc false
+  def sigop_cost(tx, coins, flags, coinbase) do
+    if coinbase do
+      Exnode.Validation.Block.legacy_sigop_count(tx) * 4
+    else
+      kf = Exnode.Kernel.flags()
+      sigop_cost_flags(tx, coins, (flags &&& kf.p2sh) != 0, (flags &&& kf.witness) != 0, false)
+    end
+  end
+
+  defp sigop_cost_flags(tx, _coins, _p2sh?, _witness?, true),
+    do: Exnode.Validation.Block.legacy_sigop_count(tx) * 4
+
+  defp sigop_cost_flags(tx, coins, p2sh?, witness?, false) do
+    legacy = Exnode.Validation.Block.legacy_sigop_count(tx) * 4
+    extra = input_sigop_cost(tx.inputs, coins, p2sh?, witness?, 0)
+    legacy + extra
+  end
+
+  defp input_sigop_cost([], [], _p2sh?, _witness?, acc), do: acc
+
+  defp input_sigop_cost([i | irest], [c | crest], p2sh?, witness?, acc) do
+    spk = c.script_pubkey
+
+    acc =
+      if p2sh? and Script.p2sh?(spk),
+        do: acc + Script.p2sh_sigop_count(spk, i.script_sig) * 4,
         else: acc
-    end)
+
+    acc =
+      if witness?,
+        do: acc + Script.witness_sigops(i.script_sig, spk, i.witness, true),
+        else: acc
+
+    input_sigop_cost(irest, crest, p2sh?, witness?, acc)
   end
 
   @doc """
@@ -467,8 +518,7 @@ defmodule Exnode.Validation.Connect do
     counts =
       Enum.reduce(answers, %{}, fn
         {_, {:ok, c}}, acc ->
-          age = height - c.height
-          k = Enum.find_value(@age_buckets, :age_gt_10k, fn {lim, k} -> if age <= lim, do: k end)
+          k = age_bucket(height - c.height)
           Map.update(acc, k, 1, &(&1 + 1))
 
         {_, :missing}, acc ->
@@ -477,6 +527,13 @@ defmodule Exnode.Validation.Connect do
 
     Enum.each(counts, fn {k, n} -> stat(k, n) end)
   end
+
+  defp age_bucket(age) when age <= 1, do: :age_le_1
+  defp age_bucket(age) when age <= 10, do: :age_le_10
+  defp age_bucket(age) when age <= 100, do: :age_le_100
+  defp age_bucket(age) when age <= 1_000, do: :age_le_1k
+  defp age_bucket(age) when age <= 10_000, do: :age_le_10k
+  defp age_bucket(_age), do: :age_gt_10k
 
   @doc """
   Takes (and resets) this process's population counters: `perf_bip30_us`

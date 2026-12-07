@@ -121,11 +121,24 @@ defmodule Exnode.Store.KV do
     else
       if create?, do: File.mkdir_p!(path)
 
-      {:ok, cache} =
-        :rocksdb.new_cache(:lru, Keyword.get(opts, :block_cache_bytes, 256 * 1024 * 1024))
+      block_cache_bytes = Keyword.get(opts, :block_cache_bytes, 256 * 1024 * 1024)
+      {:ok, cache} = :rocksdb.new_cache(:lru, block_cache_bytes)
+
+      # Cap total memtable RAM across all column families and account it inside
+      # the shared block cache so 16 GB RAM hosts stay within their KV budget.
+      wbm_bytes =
+        Keyword.get(
+          opts,
+          :write_buffer_manager_bytes,
+          min(256 * 1024 * 1024, max(32 * 1024 * 1024, div(block_cache_bytes, 2)))
+        )
+
+      {:ok, wbm} = :rocksdb.new_write_buffer_manager(wbm_bytes, cache)
 
       bg_jobs =
         Keyword.get(opts, :max_background_jobs, max(4, min(System.schedulers_online(), 8)))
+
+      direct_io? = Keyword.get_lazy(opts, :direct_io, fn -> direct_io_supported?(path) end)
 
       # Table files RocksDB keeps open (its default, -1, keeps every SST open:
       # 920 descriptors on a mainnet store at 593k, past a 1,024 soft limit).
@@ -135,6 +148,8 @@ defmodule Exnode.Store.KV do
         [
           create_if_missing: create?,
           create_missing_column_families: create?,
+          write_buffer_manager: wbm,
+          use_direct_io_for_flush_and_compaction: direct_io?,
           max_background_jobs: bg_jobs,
           max_subcompactions: Keyword.get(opts, :max_subcompactions, 2),
           compaction_readahead_size: 2 * 1024 * 1024,
@@ -311,8 +326,14 @@ defmodule Exnode.Store.KV do
         do: [],
         else: [bloom_filter_policy: 10]
 
+    block_size_opts =
+      if cf in [:txindex, :spends],
+        do: [block_size: 16 * 1024],
+        else: []
+
     table =
       bloom ++
+        block_size_opts ++
         [
           block_cache: cache,
           cache_index_and_filter_blocks: true,
@@ -332,11 +353,27 @@ defmodule Exnode.Store.KV do
         do: [optimize_filters_for_hits: true],
         else: []
 
+    # High-volume IBD index families (`txindex`, `spends`) use 16 KiB SST data
+    # blocks (4x smaller index blocks in RAM + better LZ4 ratio), 128 MiB SST
+    # files (2x fewer open files/MANIFEST entries), and larger L1 to lower
+    # compaction write amplification.
+    lsm_opts =
+      if cf in [:txindex, :spends] do
+        [
+          target_file_size_base: 128 * 1024 * 1024,
+          max_bytes_for_level_base: 512 * 1024 * 1024,
+          level0_file_num_compaction_trigger: 8
+        ]
+      else
+        []
+      end
+
     # LZ4 when the RocksDB build has it (liblz4-dev present at build time).
     # Compression is recorded per SST block, so stores written uncompressed
     # stay readable and are compressed as they compact.
     base =
       hit_opts ++
+        lsm_opts ++
         [
           block_based_table_options: table,
           write_buffer_size: wb_size,
@@ -419,6 +456,65 @@ defmodule Exnode.Store.KV do
         {:error, _} ->
           false
       end
+    after
+      File.rm_rf(dir)
+    end
+  end
+
+  @doc """
+  True if the filesystem holding `path` supports `O_DIRECT` for RocksDB flush
+  and compaction (keeps hundreds of GB of compaction I/O out of the OS page
+  cache on 16 GB RAM hosts). Probed once per filesystem device and cached.
+  """
+  def direct_io_supported?(path) do
+    dev = fs_device(path)
+
+    case :persistent_term.get({__MODULE__, :direct_io, dev}, nil) do
+      nil ->
+        ok = probe_direct_io(path, dev)
+        :persistent_term.put({__MODULE__, :direct_io, dev}, ok)
+        ok
+
+      ok ->
+        ok
+    end
+  end
+
+  defp fs_device(path) do
+    probe_target = if File.exists?(path), do: path, else: Path.dirname(path)
+
+    case File.stat(probe_target) do
+      {:ok, %{major_device: maj, minor_device: min}} -> {maj, min}
+      _ -> :unknown
+    end
+  end
+
+  defp probe_direct_io(path, dev) do
+    tmp_dir = System.tmp_dir!()
+
+    base =
+      if dev != :unknown and dev == fs_device(tmp_dir),
+        do: tmp_dir,
+        else: Path.dirname(path)
+
+    dir = Path.join(base, ".exnode-dio-probe-#{System.unique_integer([:positive])}")
+
+    try do
+      case :rocksdb.open(String.to_charlist(dir),
+             create_if_missing: true,
+             use_direct_io_for_flush_and_compaction: true
+           ) do
+        {:ok, db} ->
+          :ok = :rocksdb.put(db, "k", :binary.copy("v", 8192), [])
+          ok = :rocksdb.flush(db, []) == :ok
+          :rocksdb.close(db)
+          ok
+
+        {:error, _} ->
+          false
+      end
+    rescue
+      _ -> false
     after
       File.rm_rf(dir)
     end

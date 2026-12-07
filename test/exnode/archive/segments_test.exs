@@ -466,4 +466,24 @@ defmodule Exnode.Archive.SegmentsHandlesTest do
 
     assert {16, 2} = Task.await(task, 30_000)
   end
+
+  test "cold segments (:inputs, :witness) sync and roll cleanly with Fadvise.dontneed", %{
+    tmp_dir: root
+  } do
+    assert :ok = Exnode.Archive.Fadvise.dontneed(Path.join(root, "does-not-exist.seg"))
+
+    for kind <- [:inputs, :witness] do
+      s = Segments.open(root, kind, max: 200)
+      {s, locs} = write(s, 0, 20)
+      assert :ok = Segments.sync(s)
+      r = Segments.open_reader(root, kind)
+
+      for {loc, i} <- locs do
+        assert Segments.read_nth(r, loc, 0, &decode/1) == payload(i)
+      end
+
+      Segments.close_reader(r)
+      Segments.close(s)
+    end
+  end
 end

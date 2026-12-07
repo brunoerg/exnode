@@ -25,9 +25,55 @@ defmodule Exnode.Validation.Scripts do
   alias Exnode.Kernel
 
   @chunk 32
+  @target_inputs 64
+  @split_tx_inputs 128
 
-  @doc "Txs per executor job (fixed-size chunks; cost-aware chunking is a later measured change)."
+  @doc "Max txs per executor job."
   def chunk_size, do: @chunk
+
+  @doc """
+  Groups `checks` (`[{raw_tx, spent}]`) into input-weighted chunks targeting
+  `target_inputs` inputs (at most `max_txs` transactions per chunk). Any single
+  transaction with more than `split_threshold` inputs is split into parallel
+  input-range slices `{raw_tx, spent, start_idx, count}` so large consolidation
+  transactions do not create tail stragglers across script workers.
+  """
+  def chunk_checks(checks, opts \\ []) do
+    target = Keyword.get(opts, :target_inputs, @target_inputs)
+    max_txs = Keyword.get(opts, :max_txs, @chunk)
+    split_threshold = Keyword.get(opts, :split_threshold, @split_tx_inputs)
+
+    {chunks, cur, _cur_txs, _cur_ins} =
+      Enum.reduce(checks, {[], [], 0, 0}, fn {raw, spent} = item,
+                                             {chunks, cur, cur_txs, cur_ins} ->
+        nin = length(spent)
+
+        cond do
+          nin > split_threshold ->
+            chunks = if cur == [], do: chunks, else: [Enum.reverse(cur) | chunks]
+            slices = split_tx_ranges(raw, spent, nin, target)
+            {Enum.reverse(slices, chunks), [], 0, 0}
+
+          cur != [] and (cur_txs >= max_txs or cur_ins + nin > target) ->
+            {[Enum.reverse(cur) | chunks], [item], 1, nin}
+
+          true ->
+            {chunks, [item | cur], cur_txs + 1, cur_ins + nin}
+        end
+      end)
+
+    chunks = if cur == [], do: chunks, else: [Enum.reverse(cur) | chunks]
+    Enum.reverse(chunks)
+  end
+
+  defp split_tx_ranges(raw, spent, nin, step), do: do_split_tx(raw, spent, 0, nin, step, [])
+
+  defp do_split_tx(_raw, _spent, start, nin, _step, acc) when start >= nin, do: Enum.reverse(acc)
+
+  defp do_split_tx(raw, spent, start, nin, step, acc) do
+    count = min(step, nin - start)
+    do_split_tx(raw, spent, start + count, nin, step, [[{raw, spent, start, count}] | acc])
+  end
 
   @doc """
   Classifies one `Exnode.Kernel.verify_tx_all/3` result. `{:error, {i,
@@ -46,8 +92,17 @@ defmodule Exnode.Validation.Scripts do
   `{:local, r}`.
   """
   def check_chunk(checks, flags) do
-    Enum.reduce_while(checks, :ok, fn {raw, spent}, acc ->
-      case classify(Kernel.verify_tx_all(raw, spent, flags)) do
+    Enum.reduce_while(checks, :ok, fn item, acc ->
+      res =
+        case item do
+          {raw, spent} ->
+            Kernel.verify_tx_all(raw, spent, flags)
+
+          {raw, spent, start, count} ->
+            Kernel.verify_tx_range_all(raw, spent, flags, start, count)
+        end
+
+      case classify(res) do
         :ok -> {:cont, acc}
         {:invalid, _} = inv -> {:halt, inv}
         {:local, _} = l -> {:cont, if(acc == :ok, do: l, else: acc)}
@@ -84,7 +139,7 @@ defmodule Exnode.Validation.Scripts do
   """
   def verify_all(checks, flags) do
     checks
-    |> Enum.chunk_every(@chunk)
+    |> chunk_checks()
     |> Task.async_stream(&check_chunk(&1, flags),
       max_concurrency: System.schedulers_online(),
       ordered: false,

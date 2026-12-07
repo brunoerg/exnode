@@ -56,7 +56,7 @@ defmodule Exnode.Node do
     * `:cache_bytes`: coin cache budget (default 450 MiB, Core `DEFAULT_KERNEL_CACHE`)
     * `:kv_cache_bytes`: RocksDB shared block cache budget (default 256 MiB)
     * `:chain_state_min_heap`: the chain state's minimum heap in words
-      (default `Exnode.Chain.State.default_min_heap_size/0`, 384 MiB)
+      (default `Exnode.Chain.State.default_min_heap_size/0`, 128 MiB)
     * `:chain_state_min_bin_vheap`: the chain state's minimum binary virtual
       heap in words (default `Exnode.Chain.State.default_min_bin_vheap_size/0`;
       `nil`: the VM default)
@@ -493,6 +493,18 @@ defmodule Exnode.Node do
 
     runtime_boot_open = :atomics.new(1, [])
 
+    prefetch_depth =
+      Keyword.get(opts, :prefetch_depth, Exnode.Chain.State.default_prefetch_depth())
+
+    max_conn = Keyword.get(opts, :max_connections, Exnode.P2P.Connman.default_max_connections())
+
+    prefetch_read_handles =
+      Keyword.get_lazy(opts, :prefetch_read_handles, fn ->
+        Exnode.FdBudget.prefetch_read_handles(budget.limit, max_conn, prefetch_depth)
+      end)
+
+    mempool_activity = :atomics.new(1, signed: false)
+
     runtime_spec =
       {Runtime,
        name: n.runtime,
@@ -545,10 +557,16 @@ defmodule Exnode.Node do
             batch_bytes:
               Keyword.get(opts, :batch_bytes, elem(ChainState.default_batch_limits(), 1)),
             snapshots: snapshots?,
-            snapshot_every_commits: Keyword.get(opts, :snapshot_every_commits, 1),
-            prefetch_depth:
-              Keyword.get(opts, :prefetch_depth, Exnode.Chain.State.default_prefetch_depth()),
+            snapshot_every_commits:
+              Keyword.get(
+                opts,
+                :snapshot_every_commits,
+                ChainState.default_snapshot_every_commits()
+              ),
+            prefetch_depth: prefetch_depth,
+            prefetch_read_handles: prefetch_read_handles,
             mempool: n.mempool,
+            mempool_activity: mempool_activity,
             cache_bytes: Keyword.get(opts, :cache_bytes, 450 * 1024 * 1024),
             shadow_monitor: if(Keyword.get(opts, :shadow, false), do: n.shadow_monitor),
             hot: Path.join([datadir, Atom.to_string(chain), "archive"]),
@@ -573,6 +591,7 @@ defmodule Exnode.Node do
               params: params,
               clock: fn -> Exnode.Clock.now(clock) end,
               index_scripts: Keyword.get(opts, :index_scripthash, false),
+              mempool_activity: mempool_activity,
               listeners: [n.tx_relay]
             },
             # Core times tx requests, the trickle and the inv buckets on

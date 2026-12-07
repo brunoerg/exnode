@@ -55,8 +55,9 @@ defmodule Exnode.Chain.State do
   alias Exnode.Validation.Block, as: BlockRules
   alias Exnode.Validation.{Connect, ScriptExec, Scripts}
 
-  @batch_blocks 128
+  @batch_blocks 1024
   @batch_bytes 64 * 1024 * 1024
+  @snapshot_every_commits 16
   @batch_ms 5_000
   @batch_ms_behind 300_000
   @near_tip_blocks 128
@@ -90,6 +91,7 @@ defmodule Exnode.Chain.State do
     :availability,
     :last_failure,
     :mempool,
+    :mempool_activity,
     :reorg_work,
     :plan,
     :pf_wait_since,
@@ -110,9 +112,10 @@ defmodule Exnode.Chain.State do
     batch_ms_behind: @batch_ms_behind,
     near_tip_blocks: @near_tip_blocks,
     snapshots: true,
-    snapshot_every_commits: 1,
+    snapshot_every_commits: @snapshot_every_commits,
     commits_since_snapshot: 0,
     prefetch_depth: @prefetch_depth,
+    prefetch_read_handles: nil,
     pf_stats: %{used: 0, revalidated: 0, reval_dropped: 0, stale: 0, none: 0},
     pf_logged: %{used: 0, revalidated: 0, reval_dropped: 0, stale: 0, none: 0},
     pf_work: %{},
@@ -153,12 +156,37 @@ defmodule Exnode.Chain.State do
   def submit_block(server, %Block{} = b, opts \\ []) do
     o = %{
       checked: Keyword.get(opts, :checked),
+      contextual: Keyword.get(opts, :contextual),
       defer: Keyword.get(opts, :defer, false),
       requested: Keyword.get(opts, :requested, false),
       source: Keyword.get(opts, :source)
     }
 
     GenServer.call(server, {:submit, b, o}, Keyword.get(opts, :timeout, :infinity))
+  end
+
+  @doc """
+  Deferred IBD submission of an already-checked raw block: sends only
+  `header` and `raw` (not the multi-MB decoded `%Block{}` struct tree) so
+  `Chain.State` avoids copying and GC-scanning decoded blocks on receipt.
+  `opts` must include `:checked` and (when `:checked == :ok`) `:contextual`
+  as `{prev_hash, :ok | {:error, reason}}`.
+  """
+  def submit_raw_block(server, %Exnode.Codec.Header{} = header, raw, opts \\ [])
+      when is_binary(raw) do
+    o = %{
+      checked: Keyword.fetch!(opts, :checked),
+      contextual: Keyword.get(opts, :contextual),
+      defer: true,
+      requested: Keyword.get(opts, :requested, false),
+      source: Keyword.get(opts, :source)
+    }
+
+    GenServer.call(
+      server,
+      {:submit, %Block{header: header, txs: nil, raw: raw}, o},
+      Keyword.get(opts, :timeout, :infinity)
+    )
   end
 
   @doc """
@@ -172,8 +200,13 @@ defmodule Exnode.Chain.State do
   Core `CheckBlock` for `b`, run by the caller (a peer process, in parallel
   with other peers) instead of the chain state.
   """
-  def check_block(%Block{} = b, p),
-    do: BlockRules.check_block(b, p, signet_check: &Exnode.Validation.Signet.check(&1, p))
+  def check_block(%Block{} = b, p, opts \\ []),
+    do:
+      BlockRules.check_block(
+        b,
+        p,
+        Keyword.put(opts, :signet_check, &Exnode.Validation.Signet.check(&1, p))
+      )
 
   @doc """
   Prefetch counters since start (tests, diagnostics): blocks whose answers
@@ -194,8 +227,11 @@ defmodule Exnode.Chain.State do
   @doc "Default commit batch limits: `{blocks, bytes}`."
   def default_batch_limits, do: {@batch_blocks, @batch_bytes}
 
-  @doc "The node's chain-state minimum heap (words, 384 MiB)."
-  def default_min_heap_size, do: div(384 * 1024 * 1024, :erlang.system_info(:wordsize))
+  @doc "Default IBD canonical snapshot cadence in commits (always 1 near tip and on clean shutdown)."
+  def default_snapshot_every_commits, do: @snapshot_every_commits
+
+  @doc "The node's chain-state minimum heap (words, 128 MiB)."
+  def default_min_heap_size, do: div(128 * 1024 * 1024, :erlang.system_info(:wordsize))
 
   @doc "The node's chain-state minimum binary virtual heap (words)."
   def default_min_bin_vheap_size, do: 10_000_000_000
@@ -395,8 +431,10 @@ defmodule Exnode.Chain.State do
       batch_ms_behind: Keyword.get(opts, :batch_ms_behind, @batch_ms_behind),
       near_tip_blocks: Keyword.get(opts, :near_tip_blocks, @near_tip_blocks),
       snapshots: snapshots?,
-      snapshot_every_commits: max(1, Keyword.get(opts, :snapshot_every_commits, 1)),
+      snapshot_every_commits:
+        max(1, Keyword.get(opts, :snapshot_every_commits, @snapshot_every_commits)),
       prefetch_depth: Keyword.get(opts, :prefetch_depth, @prefetch_depth),
+      prefetch_read_handles: Keyword.get(opts, :prefetch_read_handles),
       catch_up_chunk: Keyword.get(opts, :catch_up_chunk, 128),
       commit_at_tip: Keyword.get(opts, :commit_at_tip, true),
       activation_step: Keyword.get(opts, :activation_step, @activation_step),
@@ -407,6 +445,7 @@ defmodule Exnode.Chain.State do
       listeners: Keyword.get(opts, :listeners, []),
       availability: :ets.new(:block_availability, [:set, :private]),
       mempool: Keyword.get(opts, :mempool),
+      mempool_activity: Keyword.get(opts, :mempool_activity),
       gc_probe: gc_probe,
       halted: Quarantine.load_halt(kv, view),
       poisoned: Quarantine.load_poisoned(kv, view)
@@ -473,6 +512,11 @@ defmodule Exnode.Chain.State do
     st
   end
 
+  defp publish_meta(st) do
+    View.publish_meta(st.view, st.a)
+    st
+  end
+
   defp hold(st, hash, %Block{raw: raw}) do
     :ok = KV.write(st.staging_kv, [{:put, :pending, hash, raw}], sync: false)
     View.hold(st.view, hash)
@@ -506,8 +550,12 @@ defmodule Exnode.Chain.State do
         {for(h <- hashes, do: {:delete, :pending, h}), st.canonical_headers_count}
       end
 
+    retain_last? =
+      st.plan != nil and Prefetch.has_epoch?(st.plan.pf, Archive.epoch(st.a))
+
     a =
       Archive.flush(st.a, extra_ops,
+        retain_last_commit: retain_last?,
         on_swap: fn swap ->
           View.with_active_mutation(st.view, fn ->
             a = swap.()
@@ -528,7 +576,7 @@ defmodule Exnode.Chain.State do
     %{
       st
       | canonical_headers_count: new_headers_count,
-        round_connected: st.uncommitted ++ st.round_connected,
+        round_connected: if(st.monitor, do: st.uncommitted ++ st.round_connected, else: []),
         uncommitted: []
     }
   end
@@ -775,10 +823,21 @@ defmodule Exnode.Chain.State do
 
   defp do_handle_call({:have?, hash}, _from, st), do: {:reply, have?(st, hash), st}
 
-  defp do_handle_call({:have_many, hashes}, _from, st),
-    do:
-      {:reply,
-       MapSet.new(Enum.filter(hashes, &(have?(st, &1) or MapSet.member?(st.poisoned, &1)))), st}
+  defp do_handle_call({:have_many, hashes}, _from, st) do
+    {known, rest} =
+      Enum.reduce(hashes, {MapSet.new(), []}, fn h, {k, r} ->
+        if MapSet.member?(st.blocks, h) or MapSet.member?(st.poisoned, h),
+          do: {MapSet.put(k, h), r},
+          else: {k, [h | r]}
+      end)
+
+    res =
+      if rest == [],
+        do: known,
+        else: MapSet.union(known, Archive.have_block_data_many(st.a, rest))
+
+    {:reply, res, st}
+  end
 
   defp do_handle_call({:with_archive, fun}, _from, st) do
     st = commit(st)
@@ -1040,6 +1099,17 @@ defmodule Exnode.Chain.State do
   defp mempool_event(%__MODULE__{mempool: nil} = st, _ev), do: st
   defp mempool_event(st, ev), do: %{st | mempool_events: [ev | st.mempool_events]}
 
+  defp ibd_mempool_idle?(%__MODULE__{mempool: nil}, _height), do: false
+  defp ibd_mempool_idle?(%__MODULE__{mempool_activity: nil}, _height), do: false
+
+  defp ibd_mempool_idle?(%__MODULE__{mempool_activity: ref} = st, height) do
+    :atomics.get(ref, 1) == 0 and
+      case HeaderIndex.best(Headers.index(st.headers)) do
+        nil -> false
+        best -> best.height - height >= st.near_tip_blocks
+      end
+  end
+
   defp flush_round(%__MODULE__{round_connected: [], round_rejected: []} = st), do: st
 
   defp flush_round(%__MODULE__{monitor: nil} = st),
@@ -1089,7 +1159,7 @@ defmodule Exnode.Chain.State do
 
     case submission_entry(st, b.header, opts.requested) do
       {:ok, entry, idx} ->
-        case run_submit_checks(b, entry, idx, checked, st.p) do
+        case run_submit_checks(b, entry, idx, checked, Map.get(opts, :contextual), st.p) do
           :ok ->
             st = hold(st, hash, b)
             st = %{st | checked: MapSet.put(st.checked, hash)}
@@ -1157,17 +1227,31 @@ defmodule Exnode.Chain.State do
         idx = Headers.index(st.headers)
         tip = HeaderIndex.lookup(idx, Archive.tip(st.a).hash)
 
-        with {:ok, _} <-
-               Headers.process_headers(st.headers, [header],
-                 min_pow_checked: min_pow_checked?(idx, header, tip, st.p)
-               ),
-             idx = Headers.index(st.headers),
-             entry = HeaderIndex.lookup(idx, hash),
-             :store <- accept_unrequested(entry, tip, requested, st.p) do
-          {:ok, entry, idx}
-        else
-          :skip -> {:ok, :skipped}
-          {:error, reason, _last} -> {:error, reason}
+        # Fast path: during IBD, headers are already in the lock-free ETS
+        # HeaderIndex, avoiding a synchronous GenServer.call to Headers.
+        case HeaderIndex.lookup(idx, hash) do
+          %HeaderIndex.Entry{status: :failed} when hash != st.p.genesis_hash ->
+            {:error, {:cached_invalid, "duplicate-invalid"}}
+
+          %HeaderIndex.Entry{} = entry ->
+            case accept_unrequested(entry, tip, requested, st.p) do
+              :store -> {:ok, entry, idx}
+              :skip -> {:ok, :skipped}
+            end
+
+          nil ->
+            with {:ok, _} <-
+                   Headers.process_headers(st.headers, [header],
+                     min_pow_checked: min_pow_checked?(idx, header, tip, st.p)
+                   ),
+                 idx = Headers.index(st.headers),
+                 entry = HeaderIndex.lookup(idx, hash),
+                 :store <- accept_unrequested(entry, tip, requested, st.p) do
+              {:ok, entry, idx}
+            else
+              :skip -> {:ok, :skipped}
+              {:error, reason, _last} -> {:error, reason}
+            end
         end
     end
   end
@@ -1198,10 +1282,22 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp run_submit_checks(b, entry, idx, checked, p) do
+  defp run_submit_checks(b, entry, idx, checked, contextual, p) do
     case checked || check_block(b, p) do
       :ok ->
-        case BlockRules.contextual_check_block(b, HeaderIndex.prev(idx, entry), p, idx) do
+        prev = HeaderIndex.prev(idx, entry)
+
+        ctx_res =
+          case {contextual, prev} do
+            {{prev_hash, res}, %{hash: prev_hash}} ->
+              res
+
+            _ ->
+              decoded = if b.txs == nil, do: elem(Block.decode_exact(b.raw), 1), else: b
+              BlockRules.contextual_check_block(decoded, prev, p, idx)
+          end
+
+        case ctx_res do
           :ok -> :ok
           {:error, reason} -> {:error, :contextual, reason}
         end
@@ -1341,7 +1437,7 @@ defmodule Exnode.Chain.State do
     st =
       st
       |> maybe_commit()
-      |> publish()
+      |> publish_meta()
       |> then(&if(state == :more, do: queue_drive(&1), else: &1))
       |> flush_round()
       |> flush_mempool()
@@ -1478,7 +1574,8 @@ defmodule Exnode.Chain.State do
           params: st.p,
           idx: idx,
           current: current_block(st),
-          hint: Archive.overlay_hint(st.a)
+          hint: Archive.overlay_hint(st.a),
+          read_handles: st.prefetch_read_handles
         }
 
         plan = %{
@@ -1794,7 +1891,17 @@ defmodule Exnode.Chain.State do
       for {_pid, mref} <- pending_apre, do: Process.demonitor(mref, [:flush])
     end
 
-    %{st | plan: nil}
+    %{st | plan: nil, a: Archive.clear_last_commit(st.a)}
+  end
+
+  defp maybe_clear_last_commit(%__MODULE__{a: %Archive{last_commit: nil}} = st), do: st
+
+  defp maybe_clear_last_commit(%__MODULE__{a: %Archive{last_commit: %{from: from}}} = st) do
+    if st.plan == nil or not Prefetch.has_epoch?(st.plan.pf, from) do
+      %{st | a: Archive.clear_last_commit(st.a)}
+    else
+      st
+    end
   end
 
   defp take_prefetched(st, entry) do
@@ -1813,29 +1920,35 @@ defmodule Exnode.Chain.State do
         }
 
         if epoch == Archive.epoch(st.a) do
-          {block, answers, history, update_in(st.pf_stats.used, &(&1 + 1))}
+          {block, answers, history,
+           maybe_clear_last_commit(update_in(st.pf_stats.used, &(&1 + 1)))}
         else
           case Archive.revalidate(st.a, epoch, answers, history) do
             {:ok, answers, history, dropped} ->
-              st = %{
-                st
-                | pf_stats: %{
-                    st.pf_stats
-                    | revalidated: st.pf_stats.revalidated + 1,
-                      reval_dropped: st.pf_stats.reval_dropped + dropped
-                  }
-              }
+              st =
+                %{
+                  st
+                  | pf_stats: %{
+                      st.pf_stats
+                      | revalidated: st.pf_stats.revalidated + 1,
+                        reval_dropped: st.pf_stats.reval_dropped + dropped
+                    }
+                }
+                |> maybe_clear_last_commit()
 
               {block, answers, history, st}
 
             :stale ->
-              {block, nil, nil, update_in(st.pf_stats.stale, &(&1 + 1))}
+              {block, nil, nil, maybe_clear_last_commit(update_in(st.pf_stats.stale, &(&1 + 1)))}
           end
         end
 
       :none ->
-        {load_block(st, entry), nil, nil,
-         if(pf.depth > 0, do: update_in(st.pf_stats.none, &(&1 + 1)), else: st)}
+        st =
+          if(pf.depth > 0, do: update_in(st.pf_stats.none, &(&1 + 1)), else: st)
+          |> maybe_clear_last_commit()
+
+        {load_block(st, entry), nil, nil, st}
     end
   end
 
@@ -1894,12 +2007,7 @@ defmodule Exnode.Chain.State do
                  :ok <-
                    tag_stage(
                      :contextual,
-                     BlockRules.contextual_check_block(
-                       block,
-                       HeaderIndex.prev(idx, entry),
-                       st.p,
-                       idx
-                     )
+                     unchecked_contextual_check_block(st, entry, block, idx)
                    ),
                  :ok <- tag_stage(:connect, override(st, block, entry)),
                  _ <-
@@ -1985,6 +2093,14 @@ defmodule Exnode.Chain.State do
     end
   end
 
+  defp unchecked_contextual_check_block(st, entry, block, idx) do
+    if MapSet.member?(st.checked, entry.hash) do
+      :ok
+    else
+      BlockRules.contextual_check_block(block, HeaderIndex.prev(idx, entry), st.p, idx)
+    end
+  end
+
   defp add_item(st, entry, rest, block, result, validate_us, archived, history) do
     plan = st.plan
     ref = make_ref()
@@ -2044,7 +2160,7 @@ defmodule Exnode.Chain.State do
     case result do
       {:ok, res} ->
         checks = res.checks || []
-        chunks = Enum.chunk_every(checks, Scripts.chunk_size())
+        chunks = Scripts.chunk_checks(checks)
         item = %{item | res: res, new_outputs: res.n_outputs, bytes: item_bytes(block, res)}
 
         if chunks == [] do
@@ -2500,18 +2616,22 @@ defmodule Exnode.Chain.State do
     notify(st, {:block_connected, entry.hash, entry.height})
 
     st =
-      mempool_event(
-        st,
-        {:connected,
-         for(
-           tx <- block.txs,
-           do: %{
-             txid: tx.txid,
-             wtxid: tx.wtxid,
-             prevouts: for(i <- tx.inputs, do: {i.prev_hash, i.prev_index})
-           }
-         )}
-      )
+      if ibd_mempool_idle?(st, entry.height) do
+        mempool_event(st, {:connected_tip_only})
+      else
+        mempool_event(
+          st,
+          {:connected,
+           for(
+             tx <- block.txs,
+             do: %{
+               txid: tx.txid,
+               wtxid: tx.wtxid,
+               prevouts: for(i <- tx.inputs, do: {i.prev_hash, i.prev_index})
+             }
+           )}
+        )
+      end
 
     st = %{
       st
@@ -2520,7 +2640,7 @@ defmodule Exnode.Chain.State do
         sources: Map.delete(st.sources, entry.hash),
         disconnected: MapSet.delete(st.disconnected, entry.hash),
         checked: MapSet.delete(st.checked, entry.hash),
-        uncommitted: [{entry.hash, block.raw} | st.uncommitted]
+        uncommitted: [{entry.hash, if(st.monitor, do: block.raw, else: nil)} | st.uncommitted]
     }
 
     {n, bytes} = Archive.batch_size(a)

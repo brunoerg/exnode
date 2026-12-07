@@ -289,4 +289,58 @@ defmodule Exnode.Validation.ScriptExecTest do
     assert_receive {:script_exec, {:api, 0}, {:local, {:kernel_api, :input_count_mismatch}}, _},
                    5_000
   end
+
+  test "default_workers_for/2 reserves dirty-CPU headroom for chain state NIFs" do
+    assert ScriptExec.default_workers_for(1, 1) == 1
+    assert ScriptExec.default_workers_for(4, 4) == 3
+    assert ScriptExec.default_workers_for(8, 8) == 6
+    assert ScriptExec.default_workers_for(16, 16) == 14
+    assert ScriptExec.default_workers_for(24, 24) == 20
+    assert ScriptExec.default_workers() >= 1
+  end
+
+  test "chunk_checks/2 balances by input count and splits giant consolidation txs across ranges" do
+    alias Exnode.Validation.Scripts
+    alias Exnode.Test.BlockBuilder, as: BB
+
+    # 1. Input-weighted packing respects target_inputs and max_txs.
+    small = for i <- 1..50, do: {<<i::32>>, [{<<0x51>>, 1_000}]}
+    chunks = Scripts.chunk_checks(small, target_inputs: 64, max_txs: 32)
+    assert Enum.map(chunks, &length/1) == [32, 18]
+
+    medium = for i <- 1..5, do: {<<i::32>>, List.duplicate({<<0x51>>, 1_000}, 25)}
+    m_chunks = Scripts.chunk_checks(medium, target_inputs: 64, max_txs: 32)
+    # 25 + 25 = 50 <= 64, next 25 overflows -> [2, 2, 1]
+    assert Enum.map(m_chunks, &length/1) == [2, 2, 1]
+
+    # 2. Giant 200-input tx is split into parallel input ranges and verified via verify_tx_range_nif.
+    ins = for i <- 1..200, do: {<<i::256>>, 0}
+    tx = BB.tx(ins, [{10_000, <<0x51>>}])
+    ok_spent = List.duplicate({<<0x51>>, 1_000}, 200)
+    bad_spent = List.replace_at(ok_spent, 150, {<<0x00>>, 1_000})
+
+    ok_chunks =
+      Scripts.chunk_checks([{tx.raw, ok_spent}], target_inputs: 64, split_threshold: 128)
+
+    assert length(ok_chunks) == 4
+    assert [{_, _, 0, 64}] = Enum.at(ok_chunks, 0)
+    assert [{_, _, 64, 64}] = Enum.at(ok_chunks, 1)
+    assert [{_, _, 128, 64}] = Enum.at(ok_chunks, 2)
+    assert [{_, _, 192, 8}] = Enum.at(ok_chunks, 3)
+
+    assert :ok = Scripts.verify_all([{tx.raw, ok_spent}], 0)
+
+    assert {:error, {:consensus, "block-script-verify-flag-failed"}} =
+             Scripts.verify_all([{tx.raw, bad_spent}], 0)
+
+    # Exact failing input index reported by verify_tx_range_all.
+    assert {:error, {150, :invalid}} =
+             Exnode.Kernel.verify_tx_range_all(tx.raw, bad_spent, 0, 128, 64)
+
+    assert :ok = Exnode.Kernel.verify_tx_range_all(tx.raw, bad_spent, 0, 0, 64)
+
+    # Out-of-bounds range safely rejected with :input_count_mismatch (no kernel abort).
+    assert {:error, :input_count_mismatch} =
+             Exnode.Kernel.verify_tx_range(tx.raw, ok_spent, 0, 195, 10)
+  end
 end

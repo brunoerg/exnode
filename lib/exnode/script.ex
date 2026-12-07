@@ -58,31 +58,64 @@ defmodule Exnode.Script do
 
   @doc "Core `CScript::GetSigOpCount(bool fAccurate)`."
   # Core: CScript::GetSigOpCount(bool) (script/script.cpp)
+  # Fast-paths for the >99% standard script templates (zero tuple/sub-binary allocation).
+  def sigop_count(<<>>, _accurate), do: 0
+  def sigop_count(<<0x00, 0x14, _::binary-size(20)>>, _accurate), do: 0
+  def sigop_count(<<0x51, 0x20, _::binary-size(32)>>, _accurate), do: 0
+  def sigop_count(<<0x00, 0x20, _::binary-size(32)>>, _accurate), do: 0
+  def sigop_count(<<0xA9, 0x14, _::binary-size(20), 0x87>>, _accurate), do: 0
+  def sigop_count(<<0x76, 0xA9, 0x14, _::binary-size(20), 0x88, 0xAC>>, _accurate), do: 1
   def sigop_count(script, accurate), do: count(script, accurate, @op_invalidopcode, 0)
 
-  defp count(script, accurate, last, n) do
-    case get_op(script) do
-      :error ->
-        n
+  defp count(<<>>, _accurate, _last, n), do: n
 
-      {:ok, op, _d, rest} ->
-        n =
-          cond do
-            op in [@op_checksig, @op_checksigverify] ->
-              n + 1
-
-            op in [@op_checkmultisig, @op_checkmultisigverify] ->
-              if accurate and last >= @op_1 and last <= @op_16,
-                do: n + decode_op_n(last),
-                else: n + @max_pubkeys_per_multisig
-
-            true ->
-              n
-          end
-
-        count(rest, accurate, op, n)
+  defp count(<<op, rest::binary>>, accurate, _last, n) when op < @op_pushdata1 do
+    case rest do
+      <<_::binary-size(op), r::binary>> -> count(r, accurate, op, n)
+      _ -> n
     end
   end
+
+  defp count(<<@op_pushdata1, len, rest::binary>>, accurate, _last, n) do
+    case rest do
+      <<_::binary-size(len), r::binary>> -> count(r, accurate, @op_pushdata1, n)
+      _ -> n
+    end
+  end
+
+  defp count(<<@op_pushdata2, len::little-16, rest::binary>>, accurate, _last, n) do
+    case rest do
+      <<_::binary-size(len), r::binary>> -> count(r, accurate, @op_pushdata2, n)
+      _ -> n
+    end
+  end
+
+  defp count(<<@op_pushdata4, len::little-32, rest::binary>>, accurate, _last, n) do
+    case rest do
+      <<_::binary-size(len), r::binary>> -> count(r, accurate, @op_pushdata4, n)
+      _ -> n
+    end
+  end
+
+  defp count(<<op, _::binary>>, _accurate, _last, n)
+       when op in [@op_pushdata1, @op_pushdata2, @op_pushdata4],
+       do: n
+
+  defp count(<<op, rest::binary>>, accurate, _last, n)
+       when op in [@op_checksig, @op_checksigverify],
+       do: count(rest, accurate, op, n + 1)
+
+  defp count(<<op, rest::binary>>, accurate, last, n)
+       when op in [@op_checkmultisig, @op_checkmultisigverify] do
+    inc =
+      if accurate and last >= @op_1 and last <= @op_16,
+        do: decode_op_n(last),
+        else: @max_pubkeys_per_multisig
+
+    count(rest, accurate, op, n + inc)
+  end
+
+  defp count(<<op, rest::binary>>, accurate, _last, n), do: count(rest, accurate, op, n)
 
   @doc "Core `CScript::GetSigOpCount(const CScript& scriptSig)` (P2SH-accurate count)."
   # Core: CScript::GetSigOpCount(const CScript&) (script/script.cpp)
@@ -104,13 +137,39 @@ defmodule Exnode.Script do
 
   defp last_push(<<>>, data), do: {:ok, data}
 
-  defp last_push(script, _data) do
-    case get_op(script) do
-      :error -> :error
-      {:ok, op, _d, _} when op > @op_16 -> :error
-      {:ok, _op, d, rest} -> last_push(rest, d)
+  defp last_push(<<op, rest::binary>>, _data) when op < @op_pushdata1 do
+    case rest do
+      <<d::binary-size(op), r::binary>> -> last_push(r, d)
+      _ -> :error
     end
   end
+
+  defp last_push(<<@op_pushdata1, len, rest::binary>>, _data) do
+    case rest do
+      <<d::binary-size(len), r::binary>> -> last_push(r, d)
+      _ -> :error
+    end
+  end
+
+  defp last_push(<<@op_pushdata2, len::little-16, rest::binary>>, _data) do
+    case rest do
+      <<d::binary-size(len), r::binary>> -> last_push(r, d)
+      _ -> :error
+    end
+  end
+
+  defp last_push(<<@op_pushdata4, len::little-32, rest::binary>>, _data) do
+    case rest do
+      <<d::binary-size(len), r::binary>> -> last_push(r, d)
+      _ -> :error
+    end
+  end
+
+  defp last_push(<<op, _::binary>>, _data)
+       when op in [@op_pushdata1, @op_pushdata2, @op_pushdata4] or op > @op_16,
+       do: :error
+
+  defp last_push(<<_op, rest::binary>>, _data), do: last_push(rest, <<>>)
 
   @doc "Core `CScript::IsPayToScriptHash`."
   def p2sh?(<<@op_hash160, 0x14, _::binary-size(20), @op_equal>>), do: true
@@ -128,13 +187,39 @@ defmodule Exnode.Script do
   @doc "Core `CScript::IsPushOnly()`."
   def push_only?(<<>>), do: true
 
-  def push_only?(script) do
-    case get_op(script) do
-      :error -> false
-      {:ok, op, _, _} when op > @op_16 -> false
-      {:ok, _, _, rest} -> push_only?(rest)
+  def push_only?(<<op, rest::binary>>) when op < @op_pushdata1 do
+    case rest do
+      <<_::binary-size(op), r::binary>> -> push_only?(r)
+      _ -> false
     end
   end
+
+  def push_only?(<<@op_pushdata1, len, rest::binary>>) do
+    case rest do
+      <<_::binary-size(len), r::binary>> -> push_only?(r)
+      _ -> false
+    end
+  end
+
+  def push_only?(<<@op_pushdata2, len::little-16, rest::binary>>) do
+    case rest do
+      <<_::binary-size(len), r::binary>> -> push_only?(r)
+      _ -> false
+    end
+  end
+
+  def push_only?(<<@op_pushdata4, len::little-32, rest::binary>>) do
+    case rest do
+      <<_::binary-size(len), r::binary>> -> push_only?(r)
+      _ -> false
+    end
+  end
+
+  def push_only?(<<op, _::binary>>)
+      when op in [@op_pushdata1, @op_pushdata2, @op_pushdata4] or op > @op_16,
+      do: false
+
+  def push_only?(<<_op, rest::binary>>), do: push_only?(rest)
 
   @doc "Core `CScript::IsUnspendable()`: starts with OP_RETURN or is longer than MAX_SCRIPT_SIZE."
   def unspendable?(<<@op_return, _::binary>>), do: true
@@ -143,6 +228,17 @@ defmodule Exnode.Script do
   @doc "Core `CountWitnessSigOps(scriptSig, scriptPubKey, witness, flags)`. `witness?` is the WITNESS flag."
   # Core: CountWitnessSigOps (script/interpreter.cpp)
   def witness_sigops(_script_sig, _spk, _witness, false), do: 0
+  # Fast-paths for standard output templates (P2WPKH, P2TR, P2PKH).
+  def witness_sigops(_script_sig, <<0x00, 0x14, _::binary-size(20)>>, _witness, true), do: 1
+  def witness_sigops(_script_sig, <<0x51, 0x20, _::binary-size(32)>>, _witness, true), do: 0
+
+  def witness_sigops(
+        _script_sig,
+        <<0x76, 0xA9, 0x14, _::binary-size(20), 0x88, 0xAC>>,
+        _witness,
+        true
+      ),
+      do: 0
 
   def witness_sigops(script_sig, spk, witness, true) do
     case witness_program(spk) do
@@ -150,7 +246,7 @@ defmodule Exnode.Script do
         witness_sigops_for(v, prog, witness)
 
       :error ->
-        with true <- p2sh?(spk) and push_only?(script_sig),
+        with true <- p2sh?(spk),
              {:ok, data} <- last_push_if_push_only(script_sig),
              {:ok, v, prog} <- witness_program(data) do
           witness_sigops_for(v, prog, witness)

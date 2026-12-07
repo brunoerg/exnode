@@ -63,7 +63,16 @@ defmodule Exnode.Validation.ScriptExec do
 
   def default_workers do
     dirty = :erlang.system_info(:dirty_cpu_schedulers_online)
-    max(1, min(dirty, max(1, System.schedulers_online() - 1)))
+    default_workers_for(dirty, System.schedulers_online())
+  end
+
+  @doc false
+  # Reserves dirty-CPU headroom (2-4 schedulers on 8-24 core hosts) so
+  # Chain.State's dirty NIFs (Overlay apply/evict, PackedSort) and RocksDB
+  # never queue behind saturated script workers.
+  def default_workers_for(dirty, schedulers) do
+    reserve = if dirty >= 6, do: max(2, div(dirty, 6)), else: 1
+    max(1, min(dirty - reserve, max(1, schedulers - 1)))
   end
 
   def child_spec(opts) do
@@ -201,6 +210,14 @@ defmodule Exnode.Validation.ScriptExec do
 
         stats = %{native_us: System.monotonic_time(:microsecond) - t0, txs: job_txs(job)}
         send(exec, {:done, self(), id, outcome, stats})
+
+        # Reclaim bloated worker heaps after large chunks/consolidation txs so
+        # idle script workers do not retain copied tx binaries on 16 GB hosts.
+        case Process.info(self(), :total_heap_size) do
+          {:total_heap_size, words} when words > 131_072 -> :erlang.garbage_collect()
+          _ -> :ok
+        end
+
         worker_loop(exec, run)
 
       :stop ->
