@@ -944,6 +944,191 @@ defmodule Exnode.Store.KV do
     end
   end
 
+  @doc """
+  Streams a strictly key-ordered `:txindex` binary file
+  (`<<txid::32, vlen::32, val::vlen>>` records) directly into a RocksDB SST
+  file at `sst_path` using `SstFileWriter`.
+
+  Returns `{:ok, count}` (when `count == 0`, no SST file is created).
+  """
+  @spec write_sst_from_txindex_file(Path.t(), Path.t()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def write_sst_from_txindex_file(in_path, sst_path) do
+    with {:ok, fd} <- :file.open(in_path, [:read, :raw, :binary, {:read_ahead, 4 * 1024 * 1024}]) do
+      try do
+        stream_txindex_to_sst(fd, sst_path, nil, <<>>, 0)
+      after
+        :file.close(fd)
+      end
+    end
+  end
+
+  @doc """
+  Streams a strictly key-ordered `:spends` binary file (20-byte
+  `<<output_id::64, block_id::32, in_id::64>>` records) directly into a
+  RocksDB SST file at `sst_path` using `SstFileWriter`.
+
+  Returns `{:ok, count}` (when `count == 0`, no SST file is created).
+  """
+  @spec write_sst_from_spends_file(Path.t(), Path.t()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def write_sst_from_spends_file(in_path, sst_path) do
+    with {:ok, fd} <- :file.open(in_path, [:read, :raw, :binary, {:read_ahead, 4 * 1024 * 1024}]) do
+      try do
+        stream_spends_to_sst(fd, sst_path, nil, 0)
+      after
+        :file.close(fd)
+      end
+    end
+  end
+
+  @doc """
+  Bulk-ingests pre-built non-overlapping SST files directly into column family
+  `cf` via RocksDB `IngestExternalFile` (zero WAL, zero memtable, zero L0
+  compaction). `sst_paths` must reside on the same filesystem when
+  `move_files: true` (the default).
+  """
+  @spec ingest_external_files!(t(), atom(), [Path.t()], keyword()) :: :ok
+  def ingest_external_files!(kv, cf, sst_paths, opts \\ [])
+  def ingest_external_files!(%__MODULE__{guard: guard}, _cf, [], _opts), do: Guard.check!(guard)
+
+  def ingest_external_files!(%__MODULE__{db: db, cfs: cfs, guard: guard}, cf, sst_paths, opts)
+      when is_list(sst_paths) do
+    Guard.check!(guard)
+    cf_handle = Map.fetch!(cfs, cf)
+    paths = Enum.map(sst_paths, &String.to_charlist/1)
+    ingest_opts = [move_files: Keyword.get(opts, :move_files, true)]
+
+    case :rocksdb.ingest_external_file(db, cf_handle, paths, ingest_opts) do
+      :ok -> :ok
+      {:error, reason} -> fail!(guard, :ingest_external_file, cf, reason)
+    end
+  end
+
+  defp sst_writer_options(cf) do
+    bloom =
+      if cf in [:blocks, :locs, :pending, :scripthash],
+        do: [],
+        else: [bloom_filter_policy: 10]
+
+    block_size_opts =
+      if cf in [:txindex, :spends],
+        do: [block_size: 16 * 1024],
+        else: []
+
+    [
+      compression: compression(),
+      block_based_table_options: bloom ++ block_size_opts ++ [format_version: 5]
+    ]
+  end
+
+  defp ensure_sst_writer(nil, cf, sst_path) do
+    :rocksdb.sst_file_writer_open(sst_writer_options(cf), String.to_charlist(sst_path))
+  end
+
+  defp ensure_sst_writer(writer, _cf, _sst_path), do: {:ok, writer}
+
+  defp finish_sst_writer(nil, count), do: {:ok, count}
+
+  defp finish_sst_writer(writer, count) do
+    try do
+      case :rocksdb.sst_file_writer_finish(writer) do
+        :ok -> {:ok, count}
+        {:error, _} = err -> err
+      end
+    after
+      :rocksdb.release_sst_file_writer(writer)
+    end
+  end
+
+  defp abort_sst_writer(nil), do: :ok
+  defp abort_sst_writer(writer), do: :rocksdb.release_sst_file_writer(writer)
+
+  defp stream_txindex_to_sst(fd, sst_path, writer, carry, count) do
+    case :file.read(fd, 4 * 1024 * 1024) do
+      :eof ->
+        if carry == <<>> do
+          finish_sst_writer(writer, count)
+        else
+          abort_sst_writer(writer)
+          {:error, :truncated_txindex_file}
+        end
+
+      {:ok, chunk} ->
+        buf = if carry == <<>>, do: chunk, else: carry <> chunk
+
+        case put_txindex_records(buf, sst_path, writer, count) do
+          {:ok, writer, rem_buf, count} ->
+            stream_txindex_to_sst(fd, sst_path, writer, rem_buf, count)
+
+          {:error, reason, writer} ->
+            abort_sst_writer(writer)
+            {:error, reason}
+        end
+
+      {:error, reason} ->
+        abort_sst_writer(writer)
+        {:error, reason}
+    end
+  end
+
+  defp put_txindex_records(
+         <<key::binary-size(32), vlen::32, val::binary-size(vlen), rest::binary>>,
+         sst_path,
+         writer,
+         count
+       ) do
+    with {:ok, writer} <- ensure_sst_writer(writer, :txindex, sst_path),
+         :ok <- :rocksdb.sst_file_writer_put(writer, key, val) do
+      put_txindex_records(rest, sst_path, writer, count + 1)
+    else
+      {:error, reason} -> {:error, reason, writer}
+    end
+  end
+
+  defp put_txindex_records(rest, _sst_path, writer, count), do: {:ok, writer, rest, count}
+
+  defp stream_spends_to_sst(fd, sst_path, writer, count) do
+    # 200,000 * 20 bytes = 4,000,000 bytes (exact multiple of 20-byte spend rows)
+    case :file.read(fd, 4_000_000) do
+      :eof ->
+        finish_sst_writer(writer, count)
+
+      {:ok, chunk} ->
+        case put_spends_records(chunk, sst_path, writer, count) do
+          {:ok, writer, count} ->
+            stream_spends_to_sst(fd, sst_path, writer, count)
+
+          {:error, reason, writer} ->
+            abort_sst_writer(writer)
+            {:error, reason}
+        end
+
+      {:error, reason} ->
+        abort_sst_writer(writer)
+        {:error, reason}
+    end
+  end
+
+  defp put_spends_records(<<>>, _sst_path, writer, count), do: {:ok, writer, count}
+
+  defp put_spends_records(
+         <<key::binary-size(8), val::binary-size(12), rest::binary>>,
+         sst_path,
+         writer,
+         count
+       ) do
+    with {:ok, writer} <- ensure_sst_writer(writer, :spends, sst_path),
+         :ok <- :rocksdb.sst_file_writer_put(writer, key, val) do
+      put_spends_records(rest, sst_path, writer, count + 1)
+    else
+      {:error, reason} -> {:error, reason, writer}
+    end
+  end
+
+  defp put_spends_records(_partial, _sst_path, writer, _count),
+    do: {:error, :truncated_spends_file, writer}
+
   defp do_fold(it, cf, {:ok, k, v}, prefix, acc, fun, guard) do
     if :binary.longest_common_prefix([k, prefix]) == byte_size(prefix),
       do: do_fold(it, cf, iter_move(it, cf, :next, guard), prefix, fun.({k, v}, acc), fun, guard),
