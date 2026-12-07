@@ -1901,6 +1901,50 @@ defmodule Exnode.Archive do
           Map.put(p, :history, %{epoch: r.epoch, rows: rows})
       end
 
+    p =
+      if history == :unique or
+           (is_map(p) and Map.get(p, :history) == :unique) do
+        own_tx_ops =
+          case for {txid, es} <- p.own,
+                   into: <<>>,
+                   do:
+                     (
+                       v = Codec.encode_txindex(Enum.reverse(es))
+                       <<txid::binary-size(32), byte_size(v)::32, v::binary>>
+                     ) do
+            <<>> -> []
+            bin -> [{:put_packed, :txindex, 32, :var, bin}]
+          end
+
+        has_dup_own = Enum.any?(p.own, fn {_t, es} -> match?([_, _ | _], es) end)
+        Map.merge(p, %{own_tx_ops: own_tx_ops, has_dup_own: has_dup_own})
+      else
+        p
+      end
+
+    p =
+      if witness_omitted and ids.block == height do
+        prev_id = if height == 0, do: nil, else: ids.block - 1
+
+        rec = %{
+          hash: block.header.hash,
+          header: Header.encode(block.header),
+          height: height,
+          prev_id: prev_id,
+          base_out: ids.out,
+          base_in: ids.inp,
+          txs: p.tx_meta,
+          n_tx: length(p.tx_meta),
+          undo: spent || [],
+          overwritten: [],
+          witness_omitted: true
+        }
+
+        Map.merge(p, %{rec: rec, rec_bin: :erlang.term_to_binary(rec)})
+      else
+        Map.put(p, :header_bin, Header.encode(block.header))
+      end
+
     # Records as one binary each: sent between processes by reference.
     segs =
       Map.new(p.segs, fn
@@ -2156,52 +2200,81 @@ defmodule Exnode.Archive do
     prev_id = if height == 0, do: nil, else: a.tip.id
     t2 = System.monotonic_time(:microsecond)
     history = if Map.has_key?(p, :history), do: p.history, else: opts[:history]
+    unique_fast? = opts[:unique_txids] == true and a.next.block == height
 
-    txindex =
-      if opts[:index_txs],
-        do:
-          txindex_lists(a, p.own, history, opts[:unique_txids] == true and a.next.block == height),
-        else: %{}
+    {txindex, pre_tx_ops} =
+      cond do
+        not opts[:index_txs] ->
+          {%{}, nil}
+
+        unique_fast? and Map.get(p, :own_tx_ops) != nil and not Map.get(p, :has_dup_own, true) and
+            not map_overlap?(a.batch.txindex, p.own) ->
+          count(:txindex_skipped, map_size(p.own))
+          {p.own, p.own_tx_ops}
+
+        true ->
+          {txindex_lists(a, p.own, history, unique_fast?), nil}
+      end
 
     repeated =
-      for {txid, [_, _ | _] = entries} <- txindex,
-          {_b, _pos, _base, n, _} = List.last(entries),
-          v <- 0..(n - 1)//1,
-          do: {txid, v}
+      if pre_tx_ops != nil do
+        []
+      else
+        for {txid, [_, _ | _] = entries} <- txindex,
+            {_b, _pos, _base, n, _} = List.last(entries),
+            v <- 0..(n - 1)//1,
+            do: {txid, v}
+      end
 
     t3 = System.monotonic_time(:microsecond)
     overwritten = overwritten_outputs(a, repeated)
     t4 = System.monotonic_time(:microsecond)
 
-    rec =
-      Map.merge(
-        %{
-          hash: block.header.hash,
-          header: Header.encode(block.header),
-          height: height,
-          prev_id: prev_id,
-          base_out: base_out,
-          base_in: base_in,
-          txs: tx_meta,
-          n_tx: length(tx_meta),
-          undo: spent || [],
-          overwritten: overwritten
-        },
-        wit_fields
-      )
+    {rec, rec_bin} =
+      case p do
+        %{rec: %{prev_id: ^prev_id} = pre_rec, rec_bin: pre_bin}
+        when overwritten == [] and p.witness_omitted ->
+          {pre_rec, pre_bin}
+
+        _ ->
+          header_bin = Map.get_lazy(p, :header_bin, fn -> Header.encode(block.header) end)
+
+          r =
+            Map.merge(
+              %{
+                hash: block.header.hash,
+                header: header_bin,
+                height: height,
+                prev_id: prev_id,
+                base_out: base_out,
+                base_in: base_in,
+                txs: tx_meta,
+                n_tx: length(tx_meta),
+                undo: spent || [],
+                overwritten: overwritten
+              },
+              wit_fields
+            )
+
+          {r, :erlang.term_to_binary(r)}
+      end
 
     # One packed put (KV.write/3) for the block's txindex rows: 32-byte
     # txid keys, length-prefixed values.
     tx_ops =
-      case for {txid, list} <- txindex,
-               into: <<>>,
-               do:
-                 (
-                   v = Codec.encode_txindex(list)
-                   <<txid::binary-size(32), byte_size(v)::32, v::binary>>
-                 ) do
-        <<>> -> []
-        bin -> [{:put_packed, :txindex, 32, :var, bin}]
+      if pre_tx_ops != nil do
+        pre_tx_ops
+      else
+        case for {txid, list} <- txindex,
+                 into: <<>>,
+                 do:
+                   (
+                     v = Codec.encode_txindex(list)
+                     <<txid::binary-size(32), byte_size(v)::32, v::binary>>
+                   ) do
+          <<>> -> []
+          bin -> [{:put_packed, :txindex, 32, :var, bin}]
+        end
       end
 
     t4a = System.monotonic_time(:microsecond)
@@ -2211,7 +2284,7 @@ defmodule Exnode.Archive do
 
     ops =
       [
-        {:put, :blocks, <<id::32>>, :erlang.term_to_binary(rec)},
+        {:put, :blocks, <<id::32>>, rec_bin},
         {:put, :blockhash, block.header.hash, <<id::32>>},
         {:put, :meta, "ntx" <> block.header.hash, <<length(tx_meta)::32>>}
       ] ++
@@ -2264,6 +2337,12 @@ defmodule Exnode.Archive do
       end)
 
     own
+  end
+
+  defp map_overlap?(batch, _own) when map_size(batch) == 0, do: false
+
+  defp map_overlap?(batch, own) do
+    Enum.any?(Map.keys(own), &is_map_key(batch, &1))
   end
 
   defp txindex_lists(a, own, _history, true) do

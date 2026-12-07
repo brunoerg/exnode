@@ -357,6 +357,7 @@ defmodule Exnode.Chain.State do
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
+    Process.flag(:message_queue_data, :off_heap)
     if n = opts[:min_heap_size], do: Process.flag(:min_heap_size, n)
     if n = opts[:min_bin_vheap_size], do: Process.flag(:min_bin_vheap_size, n)
     gc_probe = if opts[:gc_probe], do: GcProbe.start()
