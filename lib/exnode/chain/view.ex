@@ -250,7 +250,11 @@ defmodule Exnode.Chain.View do
       :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
     end
 
-    :ets.insert(view, {:id_only_batch, a.batch.has_id_only})
+    if a.flushing != nil and map_size(a.flushing.txindex) > 0 do
+      :ets.insert(batch_txs, for(txid <- Map.keys(a.flushing.txindex), do: {txid}))
+    end
+
+    :ets.insert(view, {:id_only_batch, Archive.has_uncommitted_id_only?(a)})
     publish_meta(view, a)
   end
 
@@ -282,15 +286,28 @@ defmodule Exnode.Chain.View do
   end
 
   @doc false
-  def put_committed(view, %Archive{} = a) do
+  def put_committed(view, %Archive{} = a, flushed_txindex \\ nil) do
     batch_txs = :ets.lookup_element(view, :batch_txs, 2)
-    :ets.delete_all_objects(batch_txs)
+
+    cond do
+      map_size(a.batch.txindex) == 0 ->
+        :ets.delete_all_objects(batch_txs)
+
+      is_map(flushed_txindex) ->
+        for txid <- Map.keys(flushed_txindex),
+            not is_map_key(a.batch.txindex, txid),
+            do: :ets.delete(batch_txs, txid)
+
+      true ->
+        :ets.delete_all_objects(batch_txs)
+        :ets.insert(batch_txs, for(txid <- Map.keys(a.batch.txindex), do: {txid}))
+    end
 
     :ets.insert(view, [
       {:committed, Archive.committed_tip(a).height},
       {:reader, Archive.reader(a)},
       {:overlay, Overlay.hint(a.overlay)},
-      {:id_only_batch, a.batch.has_id_only}
+      {:id_only_batch, Archive.has_uncommitted_id_only?(a)}
     ])
 
     :ok

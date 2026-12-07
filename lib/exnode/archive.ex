@@ -29,7 +29,7 @@ defmodule Exnode.Archive do
   alias Exnode.Archive.{Codec, Overlay, Query, Segments, SpentBitset}
   alias Exnode.Codec.{Block, Header}
   alias Exnode.{Script, StorageError}
-  alias Exnode.Store.{Guard, KV}
+  alias Exnode.Store.{Guard, KV, Snapshot}
 
   @sparse 64
   @format_version 2
@@ -63,6 +63,7 @@ defmodule Exnode.Archive do
     :overlay,
     spent_bitset: nil,
     batch: nil,
+    flushing: nil,
     prune_keep: nil,
     defer_prune: false,
     wpruned: -1,
@@ -316,7 +317,9 @@ defmodule Exnode.Archive do
   end
 
   def close(%__MODULE__{segs: segs, readers: rs} = a) do
-    if a.batch.n > 0, do: raise("archive closed with #{a.batch.n} uncommitted blocks")
+    if a.batch.n > 0 or a.flushing != nil,
+      do: raise("archive closed with #{a.batch.n} uncommitted blocks")
+
     Overlay.close(a.overlay)
     Enum.each(segs, fn {_, s} -> Segments.close(s) end)
     Enum.each(rs, fn {_, r} -> Segments.close_reader(r) end)
@@ -326,26 +329,32 @@ defmodule Exnode.Archive do
 
   def tip(%__MODULE__{tip: t}), do: t
 
-  def block_id(%__MODULE__{kv: kv, batch: batch}, hash) do
+  def block_id(%__MODULE__{kv: kv, batch: batch, flushing: flushing}, hash) do
     case batch.blockhash do
       %{^hash => id} ->
         id
 
       _ ->
-        case KV.get(kv, :blockhash, hash) do
-          {:ok, <<id::32>>} ->
+        case flushing && flushing.blockhash do
+          %{^hash => id} ->
             id
 
-          {:ok, bad} ->
-            StorageError.raise_and_latch!(
-              kv.guard,
-              :archive,
-              {:corrupt_blockhash, byte_size(bad)},
-              "corrupt blockhash row (#{byte_size(bad)} bytes)"
-            )
+          _ ->
+            case KV.get(kv, :blockhash, hash) do
+              {:ok, <<id::32>>} ->
+                id
 
-          :not_found ->
-            nil
+              {:ok, bad} ->
+                StorageError.raise_and_latch!(
+                  kv.guard,
+                  :archive,
+                  {:corrupt_blockhash, byte_size(bad)},
+                  "corrupt blockhash row (#{byte_size(bad)} bytes)"
+                )
+
+              :not_found ->
+                nil
+            end
         end
     end
   end
@@ -387,33 +396,39 @@ defmodule Exnode.Archive do
     end
   end
 
-  def block_record!(%__MODULE__{kv: kv, batch: batch}, id) do
+  def block_record!(%__MODULE__{kv: kv, batch: batch, flushing: flushing}, id) do
     case batch.blocks do
       %{^id => rec} ->
         rec
 
       _ ->
-        case KV.get(kv, :blocks, <<id::32>>) do
-          {:ok, bin} ->
-            try do
-              :erlang.binary_to_term(bin)
-            rescue
-              e in ArgumentError ->
+        case flushing && flushing.blocks do
+          %{^id => rec} ->
+            rec
+
+          _ ->
+            case KV.get(kv, :blocks, <<id::32>>) do
+              {:ok, bin} ->
+                try do
+                  :erlang.binary_to_term(bin)
+                rescue
+                  e in ArgumentError ->
+                    StorageError.raise_and_latch!(
+                      kv.guard,
+                      :archive,
+                      {:corrupt_block_record, id, e},
+                      "corrupt block record #{id}"
+                    )
+                end
+
+              :not_found ->
                 StorageError.raise_and_latch!(
                   kv.guard,
                   :archive,
-                  {:corrupt_block_record, id, e},
-                  "corrupt block record #{id}"
+                  {:missing_block_record, id},
+                  "missing block record #{id}"
                 )
             end
-
-          :not_found ->
-            StorageError.raise_and_latch!(
-              kv.guard,
-              :archive,
-              {:missing_block_record, id},
-              "missing block record #{id}"
-            )
         end
     end
   end
@@ -490,6 +505,24 @@ defmodule Exnode.Archive do
   def linear?(%__MODULE__{tip: %{height: h}, next: %{block: n}}), do: n == h + 1
   def linear?(%__MODULE__{}), do: false
 
+  @doc "True when either the active batch or an in-flight async flush holds compact ID-only blocks."
+  def has_uncommitted_id_only?(%__MODULE__{batch: b, flushing: nil}), do: b.has_id_only
+
+  def has_uncommitted_id_only?(%__MODULE__{batch: b, flushing: f}),
+    do: b.has_id_only or f.has_id_only
+
+  defp batch_has_txid?(%__MODULE__{batch: b, flushing: nil}, txid),
+    do: is_map_key(b.txindex, txid)
+
+  defp batch_has_txid?(%__MODULE__{batch: b, flushing: f}, txid),
+    do: is_map_key(b.txindex, txid) or is_map_key(f.txindex, txid)
+
+  defp batch_txindex_empty?(%__MODULE__{batch: b, flushing: nil}),
+    do: map_size(b.txindex) == 0
+
+  defp batch_txindex_empty?(%__MODULE__{batch: b, flushing: f}),
+    do: map_size(b.txindex) == 0 and map_size(f.txindex) == 0
+
   @doc "Uncommitted blocks in the batch: `{count, raw bytes}`."
   def batch_size(%__MODULE__{batch: b}), do: {b.n, b.bytes}
 
@@ -516,6 +549,9 @@ defmodule Exnode.Archive do
   """
   def resolve(%__MODULE__{batch: %{n: n}}, _txid, _vout) when n > 0,
     do: raise("resolve/3 with an uncommitted batch")
+
+  def resolve(%__MODULE__{flushing: f}, _txid, _vout) when f != nil,
+    do: raise("resolve/3 with an in-flight async flush")
 
   def resolve(%__MODULE__{} = a, txid, vout) do
     with {:ok, entry} <- newest_on_chain_entry(a, txid),
@@ -563,6 +599,9 @@ defmodule Exnode.Archive do
   def resolve_many(%__MODULE__{batch: %{has_id_only: true}}, _outpoints, _committed),
     do: raise(ArgumentError, "resolve_many/3 with an uncommitted id_only batch; flush first")
 
+  def resolve_many(%__MODULE__{flushing: %{has_id_only: true}}, _outpoints, _committed),
+    do: raise(ArgumentError, "resolve_many/3 with an uncommitted id_only batch; flush first")
+
   def resolve_many(%__MODULE__{} = a, outpoints, committed) do
     ops = Enum.uniq(outpoints)
     {coins, spent_ops, unknown} = Overlay.lookup_many(a.overlay, ops)
@@ -570,11 +609,11 @@ defmodule Exnode.Archive do
     known = Enum.reduce(spent_ops, coins, fn op, acc -> Map.put(acc, op, :missing) end)
 
     {known, rest} =
-      if map_size(a.batch.txindex) == 0 do
+      if batch_txindex_empty?(a) do
         {known, unknown}
       else
         Enum.reduce(unknown, {known, []}, fn {txid, _} = op, {k, r} ->
-          if is_map_key(a.batch.txindex, txid),
+          if batch_has_txid?(a, txid),
             do: {Map.put(k, op, :missing), r},
             else: {k, [op | r]}
         end)
@@ -621,11 +660,11 @@ defmodule Exnode.Archive do
       end
 
     {known, rest} =
-      if unknown == [] or map_size(a.batch.txindex) == 0 do
+      if unknown == [] or batch_txindex_empty?(a) do
         {known, unknown}
       else
         Enum.reduce(unknown, {known, []}, fn {txid, _} = op, {k, r} ->
-          if is_map_key(a.batch.txindex, txid),
+          if batch_has_txid?(a, txid),
             do: {Map.put(k, op, :missing), r},
             else: {k, [op | r]}
         end)
@@ -1397,12 +1436,30 @@ defmodule Exnode.Archive do
       disk fsyncs so lock-free `View.resolve_active/2` reads do not stall.
   """
   def flush(a, extra_ops \\ [], opts \\ [])
-  def flush(%__MODULE__{batch: %{n: 0}} = a, [], _opts), do: a
+  def flush(%__MODULE__{batch: %{n: 0}, flushing: nil} = a, [], _opts), do: a
+
+  def flush(%__MODULE__{flushing: f}, _extra_ops, _opts) when f != nil,
+    do: raise(ArgumentError, "flush/3 called while an async flush is already in flight")
 
   def flush(%__MODULE__{} = a, extra_ops, opts) do
+    {a, job, pending_swap} = begin_flush(a, extra_ops, opts)
+    {:ok, io_res} = run_flush_io(job, segs: a.segs)
+    finish_flush(a, pending_swap, io_res, opts)
+  end
+
+  @doc """
+  Stage 1 of a pipelined depth-1 commit: freezes the current uncommitted batch
+  into an immutable I/O `job` (for `run_flush_io/2`) and a `pending_swap`
+  metadata map (for `finish_flush/4`), resetting `a.batch` so `Chain.State` can
+  immediately start filling batch N+1 while `run_flush_io/2` executes off-writer.
+  """
+  def begin_flush(a, extra_ops \\ [], opts \\ [])
+
+  def begin_flush(%__MODULE__{flushing: f}, _extra_ops, _opts) when f != nil,
+    do: raise(ArgumentError, "begin_flush/3 called while an async flush is already in flight")
+
+  def begin_flush(%__MODULE__{} = a, extra_ops, opts) do
     t0 = System.monotonic_time(:microsecond)
-    Enum.each(a.segs, fn {_, s} -> :ok = Segments.sync(s) end)
-    t1 = System.monotonic_time(:microsecond)
 
     # When `defer_prune: true` (snapshot-managed mode), raise `wpruned` inside
     # the SAME synced commit batch so the snapshot records it atomically, and
@@ -1411,32 +1468,122 @@ defmodule Exnode.Archive do
     {a, deferred_segs} =
       if a.defer_prune, do: advance_wpruned(a), else: {a, []}
 
-    ops = a.batch.ops |> Enum.reverse() |> Enum.concat()
-    ops = with_meta(a, ops ++ extra_ops)
+    frozen_batch = a.batch
+    ends = Map.new(a.segs, fn {k, s} -> {k, Segments.position(s)} end)
+    seg_targets = for {k, s} <- a.segs, do: {s.dir, k, s.seg, s.guard}
+
+    meta_fields = %{
+      format_version: @format_version,
+      next: a.next,
+      ends: ends,
+      tip: a.tip.id,
+      wpruned: a.wpruned,
+      wseg_max: a.wseg_max,
+      overwritten: MapSet.to_list(a.overwritten)
+    }
+
+    job = %{
+      kv: a.kv,
+      seg_targets: seg_targets,
+      batch_ops: frozen_batch.ops,
+      extra_ops: extra_ops,
+      meta_fields: meta_fields,
+      snapshot_dir: Keyword.get(opts, :snapshot_dir),
+      t0: t0
+    }
+
+    pending_swap = %{
+      tip: a.tip,
+      next: a.next,
+      wpruned: a.wpruned,
+      deferred_segs: deferred_segs,
+      batch: frozen_batch,
+      retain_last?: Keyword.get(opts, :retain_last_commit, true),
+      t0: t0
+    }
+
+    {%{a | batch: empty_batch(), flushing: frozen_batch}, job, pending_swap}
+  end
+
+  @doc """
+  Stage 2 of a pipelined depth-1 commit: executes segment fsyncs, KV write-batch
+  materialization, synced RocksDB `KV.write/3`, and optional canonical snapshot.
+  Safe to run in a dedicated monitored worker process while `Chain.State` fills
+  batch N+1.
+  """
+  def run_flush_io(job, opts \\ []) do
+    t0 = System.monotonic_time(:microsecond)
+
+    case Keyword.get(opts, :segs) do
+      nil ->
+        Enum.each(job.seg_targets, fn {dir, kind, seg, guard} ->
+          :ok = Segments.sync_at(dir, kind, seg, guard)
+        end)
+
+      segs ->
+        Enum.each(segs, fn {_, s} -> :ok = Segments.sync(s) end)
+    end
+
+    t1 = System.monotonic_time(:microsecond)
+    ops = job.batch_ops |> Enum.reverse() |> Enum.concat()
+
+    ops =
+      ops ++ job.extra_ops ++ [{:put, :meta, "archive", :erlang.term_to_binary(job.meta_fields)}]
+
     tm = System.monotonic_time(:microsecond)
     # Key-ordered `spends` and `txindex` runs: an IBD commit's millions of
     # rows insert into the memtable several times faster (Store.PackedSort).
-    :ok = KV.write(a.kv, ops, sync: true, stats: true, sort_packed: true)
+    :ok = KV.write(job.kv, ops, sync: true, stats: true, sort_packed: true)
     t2 = System.monotonic_time(:microsecond)
-    count(:commit_blocks, a.batch.n)
-    count(:commit_materialize_us, tm - t1)
-    count(commit_bucket(t2 - t0), 1)
+
+    {safe_wpruned, snap_us} =
+      case job.snapshot_dir do
+        nil ->
+          {nil, 0}
+
+        dir ->
+          ts = System.monotonic_time(:microsecond)
+          {:ok, safe} = Snapshot.take_canonical_from_kv!(job.kv, dir)
+          {safe, System.monotonic_time(:microsecond) - ts}
+      end
+
+    {:ok,
+     %{
+       sync_us: t1 - t0,
+       materialize_us: tm - t1,
+       kv_us: t2 - t1,
+       io_us: t2 - t0,
+       snap_us: snap_us,
+       safe_wpruned: safe_wpruned
+     }}
+  end
+
+  @doc """
+  Stage 3 of a pipelined depth-1 commit: runs on the owning writer process after
+  `run_flush_io/2` completes, atomically advancing `committed_live`, `wpruned_live`,
+  `Overlay`, `spent_bitset`, `epoch`, and `last_commit`.
+  """
+  def finish_flush(%__MODULE__{} = a, pending_swap, io_res, opts \\ []) do
+    t2 = System.monotonic_time(:microsecond)
+    frozen = pending_swap.batch
+
+    count(:commit_blocks, frozen.n)
+    count(:commit_materialize_us, io_res.materialize_us)
+    count(commit_bucket(io_res.io_us), 1)
 
     t_lc = System.monotonic_time(:microsecond)
-
-    retain_last? = Keyword.get(opts, :retain_last_commit, true)
-    need_last? = not a.batch.reconnected and retain_last?
+    need_last? = not frozen.reconnected and pending_swap.retain_last?
 
     batch_spent =
       if a.spent_bitset != nil or need_last?,
-        do: for({_, rec} <- a.batch.blocks, id <- rec.undo, do: id),
+        do: for({_, rec} <- frozen.blocks, id <- rec.undo, do: id),
         else: []
 
     last_commit =
       if need_last?,
         do: %{
           from: a.epoch,
-          txids: a.batch.txindex,
+          txids: frozen.txindex,
           spent: MapSet.new(batch_spent)
         },
         else: nil
@@ -1460,29 +1607,45 @@ defmodule Exnode.Archive do
                 else: nil
           end
 
-        :atomics.put(a.committed_live, 1, a.tip.height)
-        if deferred_segs != [], do: :atomics.put(a.wpruned_live, 1, a.wpruned)
+        :atomics.put(a.committed_live, 1, pending_swap.tip.height)
+
+        if pending_swap.deferred_segs != [],
+          do: :atomics.put(a.wpruned_live, 1, pending_swap.wpruned)
+
+        ov =
+          if a.batch.n == 0 do
+            Overlay.committed(a.overlay, pending_swap.next.block - 1)
+          else
+            Overlay.committed_upto(a.overlay, pending_swap.next.block - 1)
+          end
 
         %{
           a
-          | batch: empty_batch(),
-            overlay: Overlay.committed(a.overlay, a.next.block - 1),
+          | flushing: nil,
+            overlay: ov,
             spent_bitset: spent_bitset,
-            committed: a.tip,
-            committed_next: a.next,
+            committed: pending_swap.tip,
+            committed_next: pending_swap.next,
             epoch: a.epoch + 1,
             last_commit: last_commit
         }
       end)
 
     t3 = System.monotonic_time(:microsecond)
-    a = if a.defer_prune, do: a, else: prune_witness(a)
+
+    a =
+      cond do
+        io_res.safe_wpruned != nil -> finalize_pruned_witness(a, io_res.safe_wpruned)
+        a.defer_prune -> a
+        true -> prune_witness(a)
+      end
+
     count(:commit_overlay_us, t3 - t2)
     count(:commit_prune_us, System.monotonic_time(:microsecond) - t3)
     count(:commits, 1)
-    count(:commit_sync_us, t1 - t0)
-    count(:commit_kv_us, t2 - t1)
-    count(:commit_us, System.monotonic_time(:microsecond) - t0)
+    count(:commit_sync_us, io_res.sync_us)
+    count(:commit_kv_us, io_res.kv_us)
+    count(:commit_us, io_res.io_us + (System.monotonic_time(:microsecond) - t2))
     a
   end
 
@@ -1517,6 +1680,9 @@ defmodule Exnode.Archive do
   @doc "Disconnects the tip block (commits the batch first). Returns `{archive, block_id}`."
   def disconnect_tip(a, extra_ops \\ [])
 
+  def disconnect_tip(%__MODULE__{flushing: f}, _extra_ops) when f != nil,
+    do: raise(ArgumentError, "disconnect_tip/2 while an async flush is in flight")
+
   def disconnect_tip(%__MODULE__{tip: %{height: h}} = a, extra_ops) when h > 0 do
     a = flush(a)
     %{id: id} = a.tip
@@ -1548,23 +1714,23 @@ defmodule Exnode.Archive do
   # earlier occurrence is already spent must not poison future input undo.
   defp overwritten_outputs(_a, []), do: []
 
-  defp overwritten_outputs(%__MODULE__{batch: %{has_id_only: true}} = a, ops) do
-    {ids, spent_ops, unknown} = Overlay.lookup_ids_many(a.overlay, ops)
-    spent_set = MapSet.new(spent_ops)
+  defp overwritten_outputs(%__MODULE__{} = a, ops) do
+    if has_uncommitted_id_only?(a) do
+      {ids, spent_ops, unknown} = Overlay.lookup_ids_many(a.overlay, ops)
+      spent_set = MapSet.new(spent_ops)
 
-    rest =
-      Enum.reject(unknown, fn {txid, _} = op ->
-        MapSet.member?(spent_set, op) or is_map_key(a.batch.txindex, txid)
-      end)
+      rest =
+        Enum.reject(unknown, fn {txid, _} = op ->
+          MapSet.member?(spent_set, op) or batch_has_txid?(a, txid)
+        end)
 
-    committed_ids =
-      for {_op, {:ok, coin}} <- resolve_committed(a, rest), do: coin.output_id
+      committed_ids =
+        for {_op, {:ok, coin}} <- resolve_committed(a, rest), do: coin.output_id
 
-    Map.values(ids) ++ committed_ids
-  end
-
-  defp overwritten_outputs(a, ops) do
-    for {_op, {:ok, coin}} <- resolve_many(a, ops), do: coin.output_id
+      Map.values(ids) ++ committed_ids
+    else
+      for {_op, {:ok, coin}} <- resolve_many(a, ops), do: coin.output_id
+    end
   end
 
   # Archives made before recording per-block overwrites still contain the
@@ -2208,7 +2374,7 @@ defmodule Exnode.Archive do
           {%{}, nil}
 
         unique_fast? and Map.get(p, :own_tx_ops) != nil and not Map.get(p, :has_dup_own, true) and
-            not map_overlap?(a.batch.txindex, p.own) ->
+            not batch_overlap?(a, p.own) ->
           count(:txindex_skipped, map_size(p.own))
           {p.own, p.own_tx_ops}
 
@@ -2339,25 +2505,44 @@ defmodule Exnode.Archive do
     own
   end
 
+  defp batch_overlap?(%__MODULE__{batch: b, flushing: nil}, own),
+    do: map_overlap?(b.txindex, own)
+
+  defp batch_overlap?(%__MODULE__{batch: b, flushing: f}, own),
+    do: map_overlap?(b.txindex, own) or map_overlap?(f.txindex, own)
+
   defp map_overlap?(batch, _own) when map_size(batch) == 0, do: false
 
   defp map_overlap?(batch, own) do
     Enum.any?(Map.keys(own), &is_map_key(batch, &1))
   end
 
+  defp batch_prior_txindex(%__MODULE__{batch: b, flushing: nil}, t),
+    do: Map.fetch(b.txindex, t)
+
+  defp batch_prior_txindex(%__MODULE__{batch: b, flushing: f}, t) do
+    case Map.fetch(b.txindex, t) do
+      {:ok, _} = hit -> hit
+      :error -> Map.fetch(f.txindex, t)
+    end
+  end
+
   defp txindex_lists(a, own, _history, true) do
-    batch = a.batch.txindex
     count(:txindex_skipped, map_size(own))
 
     Map.new(own, fn {t, es} ->
-      prior = Map.get(batch, t, [])
+      prior =
+        case batch_prior_txindex(a, t) do
+          {:ok, list} -> list
+          :error -> []
+        end
+
       {t, prior ++ Enum.reverse(es)}
     end)
   end
 
   defp txindex_lists(a, own, history, false) do
-    batch = a.batch.txindex
-    missing = for {t, _} <- own, not is_map_key(batch, t), do: t
+    missing = for {t, _} <- own, not batch_has_txid?(a, t), do: t
 
     {known, read} =
       case history do
@@ -2382,11 +2567,11 @@ defmodule Exnode.Archive do
 
     Map.new(own, fn {t, es} ->
       prior =
-        case batch do
-          %{^t => list} ->
+        case batch_prior_txindex(a, t) do
+          {:ok, list} ->
             list
 
-          _ ->
+          :error ->
             case Map.fetch!(rows, t) do
               {:ok, bin} -> decode_txindex!(a.kv.guard, bin)
               :not_found -> []
@@ -2541,12 +2726,20 @@ defmodule Exnode.Archive do
   @doc "Subset of `hashes` whose block data is present in the archive (batched `:blockhash` lookup)."
   def have_block_data_many(%__MODULE__{}, []), do: MapSet.new()
 
-  def have_block_data_many(%__MODULE__{kv: kv, batch: batch} = a, hashes) do
+  def have_block_data_many(%__MODULE__{kv: kv, batch: batch, flushing: flushing} = a, hashes) do
+    flushing_bh = if flushing != nil, do: flushing.blockhash, else: %{}
+
     {in_batch, lookup} =
       Enum.reduce(hashes, {[], []}, fn h, {ib, lk} ->
         case batch.blockhash do
-          %{^h => id} -> {[{h, id} | ib], lk}
-          _ -> {ib, [h | lk]}
+          %{^h => id} ->
+            {[{h, id} | ib], lk}
+
+          _ ->
+            case flushing_bh do
+              %{^h => id} -> {[{h, id} | ib], lk}
+              _ -> {ib, [h | lk]}
+            end
         end
       end)
 
