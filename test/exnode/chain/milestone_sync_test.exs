@@ -577,4 +577,129 @@ defmodule Exnode.Chain.MilestoneSyncTest do
 
     :ok = stop_supervised!(name2)
   end
+
+  test "compact ID-only overlay safely transitions M -> M+1 within one large uncommitted batch and serves uncommitted mempool_view",
+       %{tmp_dir: dir} do
+    p = ChainParams.get(:regtest)
+    # Build 115 blocks (blocks 1..115), then construct block 116 spending a
+    # fresh output created IN block 115 (M) + intra-block spend in block 115!
+    {base_blocks, cbs} = SpendChain.build(p.genesis.header, 114)
+    prev114 = List.last(base_blocks)
+
+    # Block 115 (M): spends coinbase from block 15 (first unspent cb after 114 blocks) ->
+    # creates tx_m_a -> intra-block spend tx_m_b -> creates output spent by block 116 (M+1)!
+    {cb14_txid, 0, cb14_val, spk} = Enum.at(cbs, 14)
+    tx_m_a = SpendChain.spend([{cb14_txid, 0, cb14_val, spk}], [{cb14_val - 1_000, spk}])
+
+    tx_m_b =
+      SpendChain.spend(
+        [{tx_m_a.txid, 0, cb14_val - 1_000, spk}],
+        [{cb14_val - 2_000, spk}, {500, <<0x6A, 0x04, "test">>}]
+      )
+
+    cb115_fn = fn extra, wit ->
+      BB.coinbase_with(115, 0, outputs: [{50 * 100_000_000 + 1_500, spk} | extra], witness: wit)
+    end
+
+    blk115 = BB.build_segwit(prev114.header, cb115_fn, [tx_m_a, tx_m_b])
+
+    # Block 116 (M+1, :full): spends tx_m_b:0 created in uncommitted milestone block 115!
+    tx_116 =
+      SpendChain.spend([{tx_m_b.txid, 0, cb14_val - 2_000, spk}], [{cb14_val - 3_000, spk}])
+
+    cb116_fn = fn extra, wit ->
+      BB.coinbase_with(116, 0, outputs: [{50 * 100_000_000 + 1_000, spk} | extra], witness: wit)
+    end
+
+    blk116 = BB.build_segwit(blk115.header, cb116_fn, [tx_116])
+    all_blocks = base_blocks ++ [blk115, blk116]
+
+    # Reference full sync with huge cache & batch.
+    full =
+      sync_chain(Path.join(dir, "ref_full"), p, all_blocks,
+        sync_mode: :full,
+        cache_bytes: 64 * 1024 * 1024,
+        batch_blocks: 500
+      )
+
+    # Milestone sync with huge batch_blocks: 500 and huge cache_bytes: 64 MiB so
+    # blocks 1..115 stay in ONE uncommitted id_only batch right up to M+1!
+    ms =
+      sync_chain(Path.join(dir, "ms_batch"), p, all_blocks,
+        sync_mode: :milestone,
+        milestone: %{height: 115, hash: blk115.header.hash},
+        cache_bytes: 64 * 1024 * 1024,
+        batch_blocks: 500,
+        prefetch_depth: 4
+      )
+
+    assert ms.tip == full.tip
+    assert ms.utxo == full.utxo
+    assert ms.effects == full.effects
+    assert ms.spends_rows == full.spends_rows
+    assert ms.txindex_rows == full.txindex_rows
+    assert ms.work_stats.chain_state.milestone_blocks == 115
+    assert ms.work_stats.chain_state.full_blocks == 1
+
+    # Also test lock-free Chain.View + Chain.State.mempool_view on an UNCOMMITTED
+    # milestone id_only batch (commit_at_tip: false so blocks 1..115 stay uncommitted).
+    %{name: node_name, n: n} =
+      TestNode.start(Path.join(dir, "ms_uncommitted_view"),
+        assume_valid: "0",
+        sync_mode: :milestone,
+        milestone: %{height: 115, hash: blk115.header.hash},
+        cache_bytes: 64 * 1024 * 1024,
+        batch_blocks: 500,
+        commit_at_tip: false
+      )
+
+    {:ok, _} =
+      Headers.process_headers(n.headers, Enum.map(all_blocks, & &1.header), min_pow_checked: true)
+
+    for b <- base_blocks ++ [blk115] do
+      {:ok, _} = State.submit_block(n.chain_state, b, defer: true, requested: true)
+    end
+
+    wait_until(fn -> State.tip(n.chain_state).hash == blk115.header.hash end, 15_000)
+
+    # Confirm the batch is genuinely uncommitted with has_id_only: true!
+    {batch_n, has_id_only} =
+      State.peek_archive(n.chain_state, fn a -> {a.batch.n, a.batch.has_id_only} end)
+
+    assert batch_n == 115
+    assert has_id_only == true
+
+    # Direct Archive.resolve_many on an uncommitted id_only batch must fail loudly.
+    assert {:raised, msg} =
+             State.peek_archive(n.chain_state, fn a ->
+               try do
+                 Archive.resolve_many(a, [{tx_m_b.txid, 0}])
+                 :unexpected_ok
+               rescue
+                 e in ArgumentError -> {:raised, Exception.message(e)}
+               end
+             end)
+
+    assert msg =~ "id_only batch"
+
+    # State.mempool_view MUST safely flush and return the exact full coin (value + script)!
+    {tip, resolved} =
+      State.mempool_view(n.chain_state, [
+        {tx_m_b.txid, 0},
+        {tx_m_a.txid, 0},
+        {tx_m_b.txid, 1}
+      ])
+
+    assert tip.hash == blk115.header.hash
+    assert {:ok, coin} = Map.fetch!(resolved, {tx_m_b.txid, 0})
+    assert coin.value == cb14_val - 2_000
+    assert coin.script_pubkey == spk
+    assert coin.height == 115
+    assert coin.coinbase == false
+    # Intra-block spent output and OP_RETURN output must both be :missing!
+    assert Map.fetch!(resolved, {tx_m_a.txid, 0}) == :missing
+    assert Map.fetch!(resolved, {tx_m_b.txid, 1}) == :missing
+
+    :ok = stop_supervised!(node_name)
+  end
 end
