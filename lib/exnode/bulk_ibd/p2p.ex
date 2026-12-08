@@ -39,11 +39,13 @@ defmodule Exnode.BulkIBD.P2P do
 
   @default_prune_keep 288
   @default_status_interval_ms 10_000
-  @default_bulk_peers 40
-  @default_bulk_window 4_096
-  @default_bulk_max_per_peer 32
-  @default_bulk_max_bytes 1024 * 1024 * 1024
+  @default_bulk_peers 24
+  @default_bulk_window 2_048
+  @default_bulk_max_per_peer 16
+  @default_bulk_max_bytes 512 * 1024 * 1024
   @default_bulk_decode_budget_bytes 256 * 1024 * 1024
+  @default_bulk_hedge_after_ms 1_500
+  @default_bulk_max_stall_ms 4_000
 
   @doc """
   Returns `true` when `chain_dir` is a fresh datadir eligible for initial bulk
@@ -162,7 +164,9 @@ defmodule Exnode.BulkIBD.P2P do
       milestone: milestone,
       window: Keyword.get(opts, :window, @default_bulk_window),
       max_per_peer: Keyword.get(opts, :max_per_peer, @default_bulk_max_per_peer),
-      max_bytes: Keyword.get(opts, :max_bytes, @default_bulk_max_bytes)
+      max_bytes: Keyword.get(opts, :max_bytes, @default_bulk_max_bytes),
+      hedge_after_ms: Keyword.get(opts, :hedge_after_ms, @default_bulk_hedge_after_ms),
+      max_stall_ms: Keyword.get(opts, :max_stall_ms, @default_bulk_max_stall_ms)
     ]
 
     children = [
