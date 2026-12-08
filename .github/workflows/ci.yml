@@ -128,7 +128,7 @@ jobs:
           elixir scripts/check_architecture.exs
           elixir scripts/check_model_sync.exs
 
-      - name: C native sanitizer check (ASan/UBSan: compile NIFs + smoke-run shadow_validator)
+      - name: "C native sanitizer check (ASan/UBSan: compile NIFs + smoke-run shadow_validator)"
         run: |
           mkdir -p /tmp/exnode-asan
           ERTS_INC="$(erl -noshell -eval 'io:format("~ts/erts-~ts/include", [code:root_dir(), erlang:system_info(version)]), halt().')"
