@@ -42,14 +42,14 @@ ROCKSDB_DIR ?= $(CURDIR)/deps/rocksdb
 ROCKSDB_INC := $(ROCKSDB_DIR)/deps/rocksdb/include
 ROCKSDB_BUILD := $(ROCKSDB_DIR)/_build/cmake/rocksdb-prefix/src/rocksdb-build
 ROCKSDB_LIB := $(ROCKSDB_BUILD)/librocksdb.a
-ROCKSDB_CACHE := $(ROCKSDB_BUILD)/CMakeCache.txt
 ROCKSDB_LINK_TXT := $(ROCKSDB_BUILD)/CMakeFiles/rocksdb-shared.dir/link.txt
+# Extract the exact third-party/system libs (e.g. lz4, uring if found) that
+# RocksDB's CMake resolved for its shared target. Do not check WITH_LIBURING
+# in CMakeCache.txt: that option defaults to ON even when liburing is absent
+# (uring_LIBRARIES=*-NOTFOUND) and RocksDB compiled without io_uring.
 ROCKSDB_EXTRA_LIBS := $(shell \
 	if [ -f "$(ROCKSDB_LINK_TXT)" ]; then \
 		sed -E 's/.*build_version\.cc\.o"?//g' "$(ROCKSDB_LINK_TXT)"; \
-	fi; \
-	if [ -f "$(ROCKSDB_CACHE)" ] && grep -q '^WITH_LIBURING:BOOL=ON' "$(ROCKSDB_CACHE)"; then \
-		echo "-Wl,--no-as-needed -luring"; \
 	fi)
 CXX ?= c++
 
