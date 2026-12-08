@@ -17,7 +17,7 @@ defmodule Mix.Tasks.Exnode.Node do
   and RocksDB `SstFileWriter` / `IngestExternalFile` on a fresh datadir, then
   automatic handover to `Exnode.Node` for `M + 1 .. tip`; requires
   `--sync-mode milestone` and `--milestone`, incompatible with `--shadow`;
-  optional `--bulk-buckets <pow2>`), `--shadow` (cross-check
+  optional `--bulk-buckets <pow2>`, `--bulk-peers <n>` default 40), `--shadow` (cross-check
   every verdict with Core's engine),
   `--no-halt-on-divergence`.
 
