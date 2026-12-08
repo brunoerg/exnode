@@ -278,4 +278,29 @@ defmodule Exnode.P2P.BlockDownloadTest do
     lose.(1)
     assert_receive {:slow_disconnected, :block_stalling}, 1_000
   end
+
+  test "set_held_bytes counts downstream-held bytes against max_bytes" do
+    {idx, entries} = chain(200)
+    {:ok, headers} = StubHeaders.start_link(idx)
+    {:ok, chain} = StubChain.start_link({self(), hd(entries), MapSet.new()})
+
+    {:ok, bd} =
+      BlockDownload.start_link(
+        headers: headers,
+        chain: chain,
+        params: %{pow_target_spacing: 600},
+        max_bytes: 10_000,
+        initial_estimate: 1_000
+      )
+
+    best = List.last(entries)
+    BlockDownload.set_held_bytes(bd, 7_000)
+
+    # 3,000 left: 3 blocks.
+    assert heights(entries, BlockDownload.request(bd, sleeper(), best.hash)) == [1, 2, 3]
+    assert BlockDownload.request(bd, sleeper(), best.hash) == []
+
+    BlockDownload.set_held_bytes(bd, 0)
+    assert length(BlockDownload.request(bd, sleeper(), best.hash)) == 7
+  end
 end

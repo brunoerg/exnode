@@ -9,6 +9,10 @@ defmodule Exnode.BulkIBD.Receiver do
 
   Out-of-order blocks within the active download window are held in memory in
   `reorder` and drained contiguously into `Exnode.BulkIBD.append_session_block/6`.
+  Their pre-encoded size is reported to `:block_download` with
+  `Exnode.P2P.BlockDownload.set_held_bytes/2`, so the buffer counts against the
+  download byte budget instead of growing while the window's first block is
+  missing.
   Once `milestone.height` is spooled, the receiver closes Phase 1 on its own
   process (`BulkIBD.close_phase1_session/1`) and sends the process-independent
   `phase1_bundle` to its owner so the P2P supervisor can stop and Phase 2 can
@@ -22,6 +26,7 @@ defmodule Exnode.BulkIBD.Receiver do
   alias Exnode.Chain.{HeaderIndex, Headers, View}
   alias Exnode.Codec.{Block, Header}
   alias Exnode.Node.Runtime
+  alias Exnode.P2P.BlockDownload
   alias Exnode.Validation.Block, as: BlockRules
   alias Exnode.Validation.{Milestone, Policy}
 
@@ -75,6 +80,7 @@ defmodule Exnode.BulkIBD.Receiver do
            ref: Keyword.fetch!(opts, :ref),
            headers: Keyword.fetch!(opts, :headers),
            listeners: Keyword.get(opts, :listeners, []),
+           block_download: Keyword.get(opts, :block_download),
            params: params,
            milestone: milestone,
            policy: policy,
@@ -82,6 +88,9 @@ defmodule Exnode.BulkIBD.Receiver do
            session: session,
            reorder: %{},
            reorder_hashes: %{},
+           # Pre-encoded bytes held in `reorder`, last value reported.
+           reorder_bytes: 0,
+           reported_bytes: 0,
            tip: %{id: 0, height: 0, hash: params.genesis.header.hash},
            txs_spooled: 0,
            completed: false,
@@ -108,6 +117,7 @@ defmodule Exnode.BulkIBD.Receiver do
        height: st.tip.height,
        target: st.milestone.height,
        buffered: map_size(st.reorder),
+       buffered_bytes: st.reorder_bytes,
        txs: st.txs_spooled,
        completed: st.completed
      }, st}
@@ -192,11 +202,12 @@ defmodule Exnode.BulkIBD.Receiver do
                   st
                   | reorder:
                       Map.put(st.reorder, entry.height, {b.header, header_bin, pre, wit_omitted?}),
-                    reorder_hashes: Map.put(st.reorder_hashes, hash, entry.height)
+                    reorder_hashes: Map.put(st.reorder_hashes, hash, entry.height),
+                    reorder_bytes: st.reorder_bytes + held_size(header_bin, pre)
                 }
 
                 prev_h = st.tip.height
-                st = drain_reorder(st)
+                st = st |> drain_reorder() |> report_held_bytes()
                 outcome = if st.tip.height > prev_h, do: {:ok, :connected}, else: {:ok, :stored}
                 {:reply, outcome, st}
 
@@ -247,6 +258,7 @@ defmodule Exnode.BulkIBD.Receiver do
 
       {{header, header_bin, pre, wit_omitted?}, reorder} ->
         reorder_hashes = Map.delete(st.reorder_hashes, header.hash)
+        reorder_bytes = st.reorder_bytes - held_size(header_bin, pre)
 
         case BulkIBD.append_session_block(
                st.session,
@@ -271,6 +283,7 @@ defmodule Exnode.BulkIBD.Receiver do
               | session: session,
                 reorder: reorder,
                 reorder_hashes: reorder_hashes,
+                reorder_bytes: reorder_bytes,
                 tip: tip,
                 txs_spooled: session.txs_spooled
             }
@@ -284,9 +297,27 @@ defmodule Exnode.BulkIBD.Receiver do
           {:error, reason} ->
             BulkIBD.abort_session(st.session)
             send(st.owner, {:bulk_phase1_failed, st.ref, reason})
-            %{st | session: nil, reorder: reorder, reorder_hashes: reorder_hashes, failed: reason}
+
+            %{
+              st
+              | session: nil,
+                reorder: reorder,
+                reorder_hashes: reorder_hashes,
+                reorder_bytes: reorder_bytes,
+                failed: reason
+            }
         end
     end
+  end
+
+  defp held_size(header_bin, pre), do: byte_size(header_bin) + Archive.pre_encode_bytes(pre)
+
+  defp report_held_bytes(%{block_download: nil} = st), do: st
+  defp report_held_bytes(%{reorder_bytes: b, reported_bytes: b} = st), do: st
+
+  defp report_held_bytes(st) do
+    BlockDownload.set_held_bytes(st.block_download, st.reorder_bytes)
+    %{st | reported_bytes: st.reorder_bytes}
   end
 
   defp finish_phase1_on_owner(st) do

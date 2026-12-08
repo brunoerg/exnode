@@ -178,6 +178,7 @@ defmodule Exnode.BulkIBD.P2P do
          ref: ref,
          headers: n.headers,
          listeners: [n.block_download, n.connman],
+         block_download: n.block_download,
          chain_dir: chain_dir,
          params: params,
          milestone: milestone,
@@ -374,7 +375,8 @@ defmodule Exnode.BulkIBD.P2P do
       IO.puts(
         "[bulk-ibd #{elapsed}s] phase=1 height=#{prog.height}/#{milestone.height} (#{pct}%) " <>
           "best_header=#{best.height} #{Hash.to_hex(best.hash)} " <>
-          "peers=#{ready}/#{map_size(peers)} buf=#{prog.buffered} " <>
+          "peers=#{ready}/#{map_size(peers)} buf=#{prog.buffered}" <>
+          "(#{div(prog.buffered_bytes, 1_048_576)}MiB) " <>
           "rate=#{bps}blk/s #{tps}tx/s"
       )
 
@@ -392,6 +394,7 @@ defmodule Exnode.BulkIBD.P2P do
             peers_ready: ready,
             peers_total: map_size(peers),
             buffered_blocks: prog.buffered,
+            buffered_bytes: prog.buffered_bytes,
             txs_spooled: prog.txs,
             time: System.os_time(:second)
           })

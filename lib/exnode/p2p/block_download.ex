@@ -176,6 +176,16 @@ defmodule Exnode.P2P.BlockDownload do
   """
   def checked(server, peer, hash, ok?), do: GenServer.cast(server, {:checked, peer, hash, ok?})
 
+  @doc """
+  Bytes of blocks a downstream consumer holds after `checked/4` released
+  them (e.g. an out-of-order reorder buffer). They count against
+  `max_bytes` like in-flight and checking bytes, so blocks waiting behind a
+  missing one cannot grow without bound. Each call replaces the previous
+  value; a decrease wakes waiting peers.
+  """
+  def set_held_bytes(server, bytes) when is_integer(bytes) and bytes >= 0,
+    do: GenServer.cast(server, {:held_bytes, bytes})
+
   @doc "Blocks in transit: `hash => {peer, since_ms, height}` (checking reservations excluded)."
   def in_flight(server), do: GenServer.call(server, :in_flight, 5_000)
 
@@ -251,6 +261,8 @@ defmodule Exnode.P2P.BlockDownload do
        max_per_peer: Keyword.get(opts, :max_per_peer, @max_per_peer),
        milestone: Keyword.get(opts, :milestone),
        bytes: 0,
+       # Bytes a downstream consumer still holds after release (set_held_bytes/2).
+       held_bytes: 0,
        estimate: Keyword.get(opts, :initial_estimate, @initial_estimate),
        stats: %{}
      }}
@@ -290,6 +302,7 @@ defmodule Exnode.P2P.BlockDownload do
        in_flight: Enum.count(st.in_flight, fn {_, r} -> r.state == :requested end),
        checking: Enum.count(st.in_flight, fn {_, r} -> r.state == :checking end),
        bytes: st.bytes,
+       held_bytes: st.held_bytes,
        hedging: Enum.reduce(st.hedging, 0, fn {_, s}, a -> a + MapSet.size(s) end),
        estimate: st.estimate,
        waiting: map_size(st.waiting),
@@ -456,6 +469,12 @@ defmodule Exnode.P2P.BlockDownload do
   end
 
   @impl true
+  def handle_cast({:held_bytes, bytes}, st) do
+    freed? = bytes < st.held_bytes
+    st = %{st | held_bytes: bytes}
+    {:noreply, if(freed?, do: maybe_wake(st), else: st)}
+  end
+
   def handle_cast({:cancel, peer, hash}, st) do
     case st.in_flight do
       %{^hash => %{state: :requested, peer: ^peer}} ->
@@ -622,7 +641,7 @@ defmodule Exnode.P2P.BlockDownload do
       done_prefix: true,
       saw_in_flight: false,
       waiting_for: nil,
-      bytes: st.bytes,
+      bytes: st.bytes + st.held_bytes,
       probes: 0,
       gated: 0,
       first_missing: nil
