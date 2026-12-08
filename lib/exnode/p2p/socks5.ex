@@ -60,12 +60,22 @@ defmodule Exnode.P2P.Socks5 do
   defp normalize_spec(nil, _randomize), do: nil
 
   defp normalize_spec({host, port}, randomize) when is_integer(port) and port in 1..65_535 do
-    %{host: format_host(host), port: port, randomize: randomize}
+    host = format_host(host)
+    reject_onion_proxy!(host)
+    %{host: host, port: port, randomize: randomize}
   end
 
   defp normalize_spec(%{host: host, port: port} = spec, randomize)
        when is_integer(port) and port in 1..65_535 do
-    %{host: format_host(host), port: port, randomize: Map.get(spec, :randomize, randomize)}
+    host = format_host(host)
+    reject_onion_proxy!(host)
+    %{host: host, port: port, randomize: Map.get(spec, :randomize, randomize)}
+  end
+
+  defp reject_onion_proxy!(host) do
+    if NetAddr.onion_host?(host) do
+      raise ArgumentError, "SOCKS5 proxy host cannot be a .onion address: #{inspect(host)}"
+    end
   end
 
   defp format_host(host) when is_tuple(host), do: host |> :inet.ntoa() |> to_string()
@@ -99,6 +109,17 @@ defmodule Exnode.P2P.Socks5 do
     end
   end
 
+  @doc """
+  Returns true if dialing a DNS hostname is allowed under `proxy_cfg` and
+  `reachable_nets` — either a default proxy is configured (remote resolution
+  via `ATYP = DOMAINNAME`) or at least one clearnet network (`:ipv4`/`:ipv6`)
+  is reachable.
+  """
+  @spec dns_allowed?(proxy_config() | nil, [atom()]) :: boolean()
+  def dns_allowed?(proxy_cfg, reachable_nets) do
+    proxy_for(proxy_cfg, :dns) != nil or Enum.any?(reachable_nets, &(&1 in [:ipv4, :ipv6]))
+  end
+
   @doc "Formats a proxy spec as `host:port` (or `[ipv6]:port`) for RPC output, or `\"\"`."
   @spec format_proxy(proxy_spec() | nil) :: String.t()
   def format_proxy(nil), do: ""
@@ -128,7 +149,7 @@ defmodule Exnode.P2P.Socks5 do
   @spec encode_connect(String.t(), integer()) :: {:ok, binary()} | {:error, :invalid_destination}
   def encode_connect(dest, port)
       when is_binary(dest) and byte_size(dest) > 0 and byte_size(dest) <= 255 and
-             is_integer(port) and port in 0..65_535 do
+             is_integer(port) and port in 1..65_535 do
     {:ok,
      <<@socks_version, @cmd_connect, 0, @atyp_domain, byte_size(dest), dest::binary,
        port::big-16>>}
@@ -184,7 +205,7 @@ defmodule Exnode.P2P.Socks5 do
           String.t() | charlist() | :inet.ip_address(),
           1..65_535,
           String.t() | charlist() | :inet.ip_address(),
-          0..65_535,
+          1..65_535,
           keyword()
         ) :: {:ok, :gen_tcp.socket()} | {:error, term()}
   def connect(proxy_host, proxy_port, dest_host, dest_port, opts \\ []) do
@@ -220,14 +241,18 @@ defmodule Exnode.P2P.Socks5 do
   end
 
   defp dial_proxy(host, port, timeout_ms) do
-    {addr, family} = NetAddr.tcp_host(host)
+    if NetAddr.onion_host?(host) do
+      {:error, :invalid_proxy_host}
+    else
+      {addr, family} = NetAddr.tcp_host(host)
 
-    :gen_tcp.connect(
-      addr,
-      port,
-      family ++ [:binary, active: false, packet: :raw, nodelay: true],
-      timeout_ms
-    )
+      :gen_tcp.connect(
+        addr,
+        port,
+        family ++ [:binary, active: false, packet: :raw, nodelay: true],
+        timeout_ms
+      )
+    end
   catch
     :exit, :badarg -> {:error, :einval}
   end

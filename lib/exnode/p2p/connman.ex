@@ -221,7 +221,7 @@ defmodule Exnode.P2P.Connman do
       reachable_nets: reachable,
       node: Map.merge(node, %{proxies: proxies, reachable_nets: reachable}),
       sup: Keyword.fetch!(opts, :peer_sup),
-      manual: Keyword.get(opts, :connect),
+      manual: filter_manual_targets(Keyword.get(opts, :connect), proxies, reachable),
       max_full: Keyword.get(opts, :max_outbound_full_relay, @max_full_relay),
       max_block: Keyword.get(opts, :max_block_relay, @max_block_relay),
       max_conn:
@@ -851,6 +851,15 @@ defmodule Exnode.P2P.Connman do
         do: p.group
   end
 
+  # Core ThreadOpenConnections (net.cpp): outbound peers on privacy networks
+  # (currently Tor v3) count individually toward fCountFailure.
+  defp outbound_privacy_peers(st) do
+    Enum.count(st.peers, fn {_, p} ->
+      p.type in [:outbound_full_relay, :block_relay, :manual] and
+        p.target != nil and NetAddr.from_target(p.target).net == :torv3
+    end)
+  end
+
   # Core AlreadyConnectedToAddress: the address (IP and port) or its IP
   # alone. Inbound peers carry an ephemeral port, so (IP, port) alone let us
   # open an outbound connection to a node already connected to us.
@@ -993,8 +1002,12 @@ defmodule Exnode.P2P.Connman do
     book(fn -> AddrMan.select(st.node.addrman, opts) end, nil)
   end
 
-  # Core fCountFailure: only while at least 2 outbound groups are connected.
-  defp count_failures?(st), do: MapSet.size(outbound_groups(st)) >= min(st.max_conn - 1, 2)
+  # Core fCountFailure (net.cpp): ipv4/ipv6 netgroups + outbound privacy-network
+  # peers >= min(max - 1, 2), so going offline does not wear down the book while
+  # onion-only nodes still count failures once connected to privacy peers.
+  defp count_failures?(st) do
+    MapSet.size(outbound_groups(st)) + outbound_privacy_peers(st) >= min(st.max_conn - 1, 2)
+  end
 
   defp v2_bit?(services), do: ((services || 0) &&& Exnode.P2P.Message.service(:p2p_v2)) != 0
 
@@ -1129,24 +1142,48 @@ defmodule Exnode.P2P.Connman do
     :ok
   end
 
+  defp filter_manual_targets(nil, _proxies, _reachable), do: nil
+
+  defp filter_manual_targets(targets, proxies, reachable) when is_list(targets) do
+    if Socks5.dns_allowed?(proxies, reachable) do
+      targets
+    else
+      Enum.reject(targets, fn target ->
+        if NetAddr.from_target(target).net == :dns do
+          Logger.warning(
+            "refusing manual --connect #{inspect(target)}: unproxied DNS lookup disallowed under --onlynet #{inspect(reachable)}"
+          )
+
+          true
+        else
+          false
+        end
+      end)
+    end
+  end
+
   defp start_outbound(st, target, type, v2) do
     connman_ref = st.connman_name || st.node[:connman] || self()
     target_net = NetAddr.from_target(target).net
     proxy = Socks5.proxy_for(st.proxies, target_net)
 
-    spec =
-      {Peer,
-       %{
-         node: Map.put(st.node, :connman, connman_ref),
-         conn_type: type,
-         connect: target,
-         v2: v2,
-         proxy: proxy
-       }}
+    if target_net == :dns and not Socks5.dns_allowed?(st.proxies, st.reachable_nets) do
+      st
+    else
+      spec =
+        {Peer,
+         %{
+           node: Map.put(st.node, :connman, connman_ref),
+           conn_type: type,
+           connect: target,
+           v2: v2,
+           proxy: proxy
+         }}
 
-    case DynamicSupervisor.start_child(st.sup, spec) do
-      {:ok, pid} -> track(st, pid, type, target, v2)
-      _ -> st
+      case DynamicSupervisor.start_child(st.sup, spec) do
+        {:ok, pid} -> track(st, pid, type, target, v2)
+        _ -> st
+      end
     end
   end
 

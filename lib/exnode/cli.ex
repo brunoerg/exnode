@@ -79,15 +79,28 @@ defmodule Exnode.CLI do
     onion = parse_proxy_opt(opts[:onion], "--onion")
     onlynet = parse_onlynet_opts(Keyword.get_values(opts, :onlynet))
 
-    if onlynet != [] and
-         Exnode.P2P.Socks5.reachable_nets(
-           Exnode.P2P.Socks5.config(proxy: proxy, onion: onion),
-           onlynet
-         ) == [] do
+    proxy_cfg = Exnode.P2P.Socks5.config(proxy: proxy, onion: onion)
+    reachable_nets = Exnode.P2P.Socks5.reachable_nets(proxy_cfg, onlynet)
+
+    if onlynet != [] and reachable_nets == [] do
       fail(
         "--onlynet #{inspect(Keyword.get_values(opts, :onlynet))} leaves no reachable networks " <>
           "(pass --onion or --proxy to enable onion)"
       )
+    end
+
+    if not Exnode.P2P.Socks5.dns_allowed?(proxy_cfg, reachable_nets) do
+      for {host, port} = target <- connect,
+          Exnode.P2P.NetAddr.from_target(target).net == :dns do
+        if Exnode.P2P.NetAddr.onion_host?(host) do
+          fail("invalid Tor v3 .onion --connect address #{inspect(host)}")
+        else
+          fail(
+            "--connect #{host}:#{port} requires --proxy when --onlynet disables IPv4/IPv6 " <>
+              "(refusing unproxied clearnet DNS lookup)"
+          )
+        end
+      end
     end
 
     node_opts =
@@ -299,8 +312,12 @@ defmodule Exnode.CLI do
 
   defp parse_proxy_opt(s, flag) do
     case parse_connect(s, 9050) do
-      {:ok, target} ->
-        target
+      {:ok, {host, _port} = target} ->
+        if Exnode.P2P.NetAddr.onion_host?(host) do
+          fail("invalid #{flag} address #{inspect(s)}; proxy host cannot be a .onion address")
+        else
+          target
+        end
 
       :error ->
         fail("invalid #{flag} address #{inspect(s)}; expected host[:port] or [ipv6]:port")

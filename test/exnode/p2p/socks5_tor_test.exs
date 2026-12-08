@@ -106,13 +106,38 @@ defmodule Exnode.P2P.Socks5TorTest do
       assert Socks5.proxy_for(both, :torv3) == %{host: "::1", port: 9150, randomize: false}
       assert Socks5.format_proxy(Socks5.proxy_for(both, :torv3)) == "[::1]:9150"
       assert Socks5.format_proxy(nil) == ""
+
+      assert Socks5.dns_allowed?(none, [:ipv4, :ipv6])
+      assert Socks5.dns_allowed?(onion_only, [:ipv4, :ipv6, :torv3])
+      refute Socks5.dns_allowed?(onion_only, [:torv3])
+      assert Socks5.dns_allowed?(both, [:torv3])
     end
 
-    test "encode_connect enforces length limits and error_reason maps RFC 1928 + Tor codes" do
+    test "rejects .onion hosts as SOCKS5 proxy endpoints (no local DNS leak)" do
+      assert_raise ArgumentError, ~r/cannot be a \.onion/, fn ->
+        Socks5.config(proxy: {@core_onion, 9050})
+      end
+
+      assert_raise ArgumentError, ~r/cannot be a \.onion/, fn ->
+        Socks5.config(onion: {String.upcase(@core_onion), 9050})
+      end
+
+      assert_raise ArgumentError, ~r/cannot be a \.onion/, fn ->
+        Socks5.config(onion: %{host: "bad.onion", port: 9050})
+      end
+
+      assert {:error, :invalid_proxy_host} =
+               Socks5.connect(@core_onion, 9050, "203.0.113.1", 8333)
+    end
+
+    test "encode_connect enforces length and port limits and error_reason maps RFC 1928 + Tor codes" do
       assert {:error, :invalid_destination} = Socks5.encode_connect("", 8333)
 
       assert {:error, :invalid_destination} =
                Socks5.encode_connect(String.duplicate("a", 256), 8333)
+
+      assert {:error, :invalid_destination} = Socks5.encode_connect(@core_onion, 0)
+      assert {:error, :invalid_destination} = Socks5.encode_connect(@core_onion, 65_536)
 
       assert {:ok, <<5, 1, 0, 3, 62, @core_onion::binary, 8333::big-16>>} =
                Socks5.encode_connect(@core_onion, 8333)
@@ -419,5 +444,116 @@ defmodule Exnode.P2P.Socks5TorTest do
 
     assert MapSet.new([target1, target2]) == MapSet.new([{@core_onion, 8333}, {onion2, 8333}])
     refute_received :dns_seed_leaked
+  end
+
+  test "Connman counts outbound Tor v3 peers toward fCountFailure and guards manual DNS under --onlynet onion",
+       %{tmp_dir: dir} do
+    test = self()
+    {:ok, pk1} = NetAddr.parse_onion(@core_onion)
+    pk2 = :crypto.strong_rand_bytes(32)
+    pk3 = :crypto.strong_rand_bytes(32)
+
+    {:ok, book} =
+      AddrMan.start_link(
+        path: Path.join(dir, "peers.dat"),
+        magic: @p.magic
+      )
+
+    now = System.os_time(:second)
+
+    AddrMan.add(
+      book,
+      [
+        %{net: :torv3, addr: pk1, port: 8333, services: 9, time: now},
+        %{net: :torv3, addr: pk2, port: 8333, services: 9, time: now},
+        %{net: :torv3, addr: pk3, port: 8333, services: 9, time: now}
+      ],
+      {:internal, "seed"},
+      0
+    )
+
+    defmodule CapturePeerSup2 do
+      use GenServer
+      def init(t), do: {:ok, t}
+
+      def handle_call({:start_child, {{Exnode.P2P.Peer, :start_link, [opts]}, _, _, _, _}}, _, t) do
+        pid = spawn(fn -> receive do: (:stop -> :ok) end)
+        send(t, {:dialed, opts.connect, opts.proxy})
+        {:reply, {:ok, pid}, t}
+      end
+    end
+
+    {:ok, sup} = GenServer.start_link(CapturePeerSup2, test)
+
+    node = %{
+      params: %{@p | dns_seeds: []},
+      addrman: book,
+      services: 9,
+      nonce: 1,
+      user_agent: "/t/",
+      headers: nil,
+      sync: nil
+    }
+
+    {:ok, cm} =
+      Connman.start_link(
+        node: node,
+        peer_sup: sup,
+        onion: {"127.0.0.1", 9050},
+        onlynet: [:torv3],
+        max_outbound_full_relay: 3,
+        max_block_relay: 0
+      )
+
+    # First two dials have < 2 outbound privacy peers -> count_failures? == false.
+    Exnode.Clock.tick(cm)
+    assert_receive {:dialed, {h1, 8333}, _}, 2_000
+    Exnode.Clock.tick(cm)
+    assert_receive {:dialed, {h2, 8333}, _}, 2_000
+
+    # Third dial has 2 outbound Tor v3 peers -> count_failures? == true.
+    Exnode.Clock.tick(cm)
+    assert_receive {:dialed, {h3, 8333}, _}, 2_000
+
+    {:ok, p1} = NetAddr.parse_onion(h1)
+    {:ok, p2} = NetAddr.parse_onion(h2)
+    {:ok, p3} = NetAddr.parse_onion(h3)
+
+    %{t: table} = :sys.get_state(book)
+    attempts = fn pk -> table.info[table.ids[{:torv3, pk, 8333}]].attempts end
+
+    assert attempts.(p1) == 0
+    assert attempts.(p2) == 0
+    assert attempts.(p3) == 1
+
+    # Manual --connect with a clearnet DNS hostname under --onlynet onion + --onion
+    # (no default --proxy) must be refused instead of leaking a local DNS lookup.
+    {:ok, cm_onion_only} =
+      Connman.start_link(
+        node: node,
+        peer_sup: sup,
+        onion: {"127.0.0.1", 9050},
+        onlynet: [:torv3],
+        connect: [{"clearnet.example.test", 8333}, {@core_onion, 8333}]
+      )
+
+    Exnode.Clock.tick(cm_onion_only)
+    assert_receive {:dialed, {@core_onion, 8333}, %{host: "127.0.0.1", port: 9050}}, 2_000
+    refute_receive {:dialed, {"clearnet.example.test", 8333}, _}, 100
+
+    # With a default --proxy, a manual DNS target IS dialed through the default proxy.
+    {:ok, cm_default_proxy} =
+      Connman.start_link(
+        node: node,
+        peer_sup: sup,
+        proxy: {"127.0.0.1", 9050},
+        onlynet: [:torv3],
+        connect: [{"clearnet.example.test", 8333}]
+      )
+
+    Exnode.Clock.tick(cm_default_proxy)
+
+    assert_receive {:dialed, {"clearnet.example.test", 8333}, %{host: "127.0.0.1", port: 9050}},
+                   2_000
   end
 end

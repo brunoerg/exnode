@@ -113,6 +113,41 @@ defmodule Exnode.CLITest do
 
     assert code4 == 1
     assert out4 =~ "not enough file descriptors"
+
+    # Rejects .onion proxy host on --proxy and --onion (no local DNS leak).
+    {out5, code5} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--onion">>, <<"foo.onion:9050">>])|
+      )
+
+    assert code5 == 1
+    assert out5 =~ "proxy host cannot be a .onion address"
+
+    {out6, code6} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--proxy">>, <<"foo.onion:9050">>])|
+      )
+
+    assert code6 == 1
+    assert out6 =~ "proxy host cannot be a .onion address"
+
+    # Rejects unproxied clearnet DNS --connect under --onlynet onion when only --onion is set.
+    {out7, code7} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--onion">>, <<"127.0.0.1:9050">>, <<"--onlynet">>, <<"onion">>, <<"--connect">>, <<"example.com:8333">>])|
+      )
+
+    assert code7 == 1
+    assert out7 =~ "requires --proxy"
+
+    # Allows DNS --connect under --onlynet onion when a default --proxy is configured.
+    {out8, code8} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--proxy">>, <<"127.0.0.1:9050">>, <<"--onlynet">>, <<"onion">>, <<"--connect">>, <<"example.com:8333">>, <<"--max-connections">>, <<"999999">>])|
+      )
+
+    assert code8 == 1
+    assert out8 =~ "not enough file descriptors"
   end
 
   test "restore reports already-clean stores and rejects unknown chains or missing datadirs", %{
