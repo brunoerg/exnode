@@ -33,6 +33,7 @@ defmodule Exnode.Archive do
 
   @sparse 64
   @format_version 2
+  @no_prev_id 0xFFFFFFFF
 
   def format_version, do: @format_version
 
@@ -281,11 +282,95 @@ defmodule Exnode.Archive do
 
   defp rebuild_chain(a, tip_id) do
     rec = block_record!(a, tip_id)
-    walk(a, tip_id, rec)
+
+    case KV.get(a.kv, :meta, "ci" <> <<tip_id::32>>) do
+      {:ok, <<_h::32, _p::32, _n::32>>} ->
+        walk_fast(a, tip_id, rec)
+
+      _ ->
+        walk(a, tip_id, rec)
+    end
+
     sum_chain_tx(a, rec.height)
     tip = %{id: tip_id, height: rec.height, hash: rec.hash}
     :atomics.put(a.committed_live, 1, tip.height)
     %{a | tip: tip, committed: tip, committed_next: a.next}
+  end
+
+  # Fast O(N) sequential scan of compact 12-byte `:meta` `"ci" <> <<id::32>>`
+  # rows (`<<height::32, prev_id::32, n_tx::32>>`), avoiding decoding tens of GB
+  # of full `:blocks` ETF records on startup.
+  #
+  # On a linear chain (`id == height`, `prev_id == id - 1`), streams directly
+  # into ETS with zero intermediate map allocation. If any fork/reorg or legacy
+  # gap is detected, falls back cleanly to a `prev_id` walk over the `"ci"` map
+  # (and `block_record!/2` for any pre-upgrade block missing a `"ci"` row).
+  defp walk_fast(a, tip_id, tip_rec) do
+    linear_ok? =
+      if tip_id == tip_rec.height do
+        status =
+          KV.fold_prefix(a.kv, :meta, "ci", {:linear, 0}, fn
+            {"ci" <> <<id::32>>, <<h::32, prev::32, n_tx::32>>}, {:linear, exp}
+            when id == exp and h == exp and exp <= tip_id ->
+              exp_prev = if exp == 0, do: @no_prev_id, else: exp - 1
+
+              if prev == exp_prev do
+                :ets.insert(a.chain, {h, id, n_tx})
+                :ets.insert(a.onchain, {id, h})
+                {:linear, exp + 1}
+              else
+                :non_linear
+              end
+
+            {"ci" <> <<id::32>>, <<_h::32, _prev::32, _n_tx::32>>}, {:linear, exp}
+            when id > tip_id and exp == tip_id + 1 ->
+              {:linear, exp}
+
+            _, _acc ->
+              :non_linear
+          end)
+
+        status == {:linear, tip_id + 1}
+      else
+        false
+      end
+
+    unless linear_ok? do
+      :ets.delete_all_objects(a.chain)
+      :ets.delete_all_objects(a.onchain)
+
+      ci_map =
+        KV.fold_prefix(a.kv, :meta, "ci", %{}, fn
+          {"ci" <> <<id::32>>, <<h::32, prev::32, n_tx::32>>}, acc ->
+            Map.put(acc, id, {h, if(prev == @no_prev_id, do: nil, else: prev), n_tx})
+
+          {k, bad}, _acc ->
+            StorageError.raise_and_latch!(
+              a.kv.guard,
+              :archive,
+              {:corrupt_chain_index, k, byte_size(bad)},
+              "corrupt archive chain index row (#{byte_size(bad)} bytes)"
+            )
+        end)
+
+      walk_with_ci(a, tip_id, ci_map)
+    end
+  end
+
+  defp walk_with_ci(a, id, ci_map) do
+    case Map.get(ci_map, id) do
+      {h, prev_id, n_tx} ->
+        :ets.insert(a.chain, {h, id, n_tx})
+        :ets.insert(a.onchain, {id, h})
+        if prev_id != nil, do: walk_with_ci(a, prev_id, ci_map)
+
+      nil ->
+        rec = block_record!(a, id)
+        n_tx = Map.get_lazy(rec, :n_tx, fn -> length(rec.txs) end)
+        :ets.insert(a.chain, {rec.height, id, n_tx})
+        :ets.insert(a.onchain, {id, rec.height})
+        if rec.prev_id != nil, do: walk_with_ci(a, rec.prev_id, ci_map)
+    end
   end
 
   # From the tip down; each `chain` row first holds its block's tx count.
@@ -2448,11 +2533,14 @@ defmodule Exnode.Archive do
     t4b = System.monotonic_time(:microsecond)
     a = %{a | segs: segs, next: %{block: id + 1, out: base_out + p.nouts, inp: base_in + p.nins}}
 
+    n_tx = length(tx_meta)
+
     ops =
       [
         {:put, :blocks, <<id::32>>, rec_bin},
         {:put, :blockhash, block.header.hash, <<id::32>>},
-        {:put, :meta, "ntx" <> block.header.hash, <<length(tx_meta)::32>>}
+        {:put, :meta, "ntx" <> block.header.hash, <<n_tx::32>>},
+        {:put, :meta, "ci" <> <<id::32>>, <<height::32, prev_id || @no_prev_id::32, n_tx::32>>}
       ] ++
         locs ++ tx_ops ++ spend
 
