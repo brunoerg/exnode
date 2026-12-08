@@ -33,12 +33,21 @@ defmodule Exnode.P2P.Discouraged do
   @doc """
   The discouragement key of a peer address: `{host, port}` (host a string
   or an ip tuple), an AddrMan entry or key (`%{net, addr}` / `{net, addr,
-  port}`). `nil` for DNS names and unknown networks (never discouraged).
+  port}`). Supports IPv4, IPv6, and Tor v3 (`.onion`). `nil` for DNS names
+  and unknown networks (never discouraged).
   """
   def key({host, _port}) when is_binary(host) or is_list(host) do
-    case :inet.parse_strict_address(to_charlist(host)) do
-      {:ok, ip} -> key({ip, 0})
-      _ -> nil
+    host_str = to_string(host)
+
+    case :inet.parse_strict_address(to_charlist(host_str)) do
+      {:ok, ip} ->
+        key({ip, 0})
+
+      _ ->
+        case Exnode.P2P.NetAddr.parse_onion(host_str) do
+          {:ok, pubkey} -> {:torv3, pubkey}
+          :error -> nil
+        end
     end
   end
 
@@ -51,6 +60,7 @@ defmodule Exnode.P2P.Discouraged do
   def key({:ipv4, <<_::32>> = a, _port}), do: {:ipv4, a}
   def key({:ipv6, <<0::80, 0xFFFF::16, v4::binary-size(4)>>, _port}), do: {:ipv4, v4}
   def key({:ipv6, <<_::128>> = a, _port}), do: {:ipv6, a}
+  def key({:torv3, <<_::256>> = a, _port}), do: {:torv3, a}
   def key(%{net: net, addr: addr}), do: key({net, addr, 0})
   def key(_), do: nil
 
@@ -126,5 +136,6 @@ defmodule Exnode.P2P.Discouraged do
 
   defp valid_key?({:ipv4, <<_::32>>}), do: true
   defp valid_key?({:ipv6, <<_::128>>}), do: true
+  defp valid_key?({:torv3, <<_::256>>}), do: true
   defp valid_key?(_), do: false
 end

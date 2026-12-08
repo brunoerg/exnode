@@ -96,6 +96,24 @@ defmodule Exnode.P2P.PeerAddrTest do
     assert AddrMan.size(n.addrman, :torv3) == 0
   end
 
+  # Regression: the filter used the static no-proxy nets, so with --onion or
+  # --proxy gossiped TorV3 addresses were still dropped and never dialled.
+  test "addrv2 TorV3 addresses are stored when onion is reachable (--onion/--proxy)",
+       %{n: n} do
+    now = System.os_time(:second)
+
+    {pid, sock} =
+      FakePeer.connect_from(n,
+        node: %{addrman: n.addrman, reachable_nets: [:ipv4, :ipv6, :torv3]}
+      )
+
+    handshaked(pid)
+    :ok = FakePeer.send_msgs(sock, {:addrv2, torv3s(2, now) ++ ipv4s(1, now)})
+    barrier(sock)
+    wait_until(fn -> AddrMan.size(n.addrman, :ipv4) == 1 end)
+    assert AddrMan.size(n.addrman, :torv3) == 2
+  end
+
   # Regression: an addrv2 IPv6 address carrying an IPv4 one (::ffff:a.b.c.d)
   # was stored as IPv6. It escaped the local/private checks (so ::ffff:127.0.0.1
   # or ::ffff:10.0.0.1 could be dialled), sat in a single IPv6 netgroup apart

@@ -43,7 +43,11 @@ defmodule Exnode.CLI do
     peerblockfilters: :boolean,
     indexscripthash: :boolean,
     restport: :integer,
-    v2transport: :boolean
+    v2transport: :boolean,
+    proxy: :string,
+    onion: :string,
+    proxyrandomize: :boolean,
+    onlynet: :keep
   ]
 
   @doc "`mix exnode.node` and `bin/exnoded`: runs a node until it stops."
@@ -70,6 +74,34 @@ defmodule Exnode.CLI do
             fail("invalid --connect address #{inspect(c)}; expected host[:port] or [ipv6]:port")
         end
       end
+
+    proxy = parse_proxy_opt(opts[:proxy], "--proxy")
+    onion = parse_proxy_opt(opts[:onion], "--onion")
+    onlynet = parse_onlynet_opts(Keyword.get_values(opts, :onlynet))
+
+    proxy_cfg = Exnode.P2P.Socks5.config(proxy: proxy, onion: onion)
+    reachable_nets = Exnode.P2P.Socks5.reachable_nets(proxy_cfg, onlynet)
+
+    if onlynet != [] and reachable_nets == [] do
+      fail(
+        "--onlynet #{inspect(Keyword.get_values(opts, :onlynet))} leaves no reachable networks " <>
+          "(pass --onion or --proxy to enable onion)"
+      )
+    end
+
+    if not Exnode.P2P.Socks5.dns_allowed?(proxy_cfg, reachable_nets) do
+      for {host, port} = target <- connect,
+          Exnode.P2P.NetAddr.from_target(target).net == :dns do
+        if Exnode.P2P.NetAddr.onion_host?(host) do
+          fail("invalid Tor v3 .onion --connect address #{inspect(host)}")
+        else
+          fail(
+            "--connect #{host}:#{port} requires --proxy when --onlynet disables IPv4/IPv6 " <>
+              "(refusing unproxied clearnet DNS lookup)"
+          )
+        end
+      end
+    end
 
     node_opts =
       [
@@ -128,9 +160,13 @@ defmodule Exnode.CLI do
         peer_block_filters: Keyword.get(opts, :peerblockfilters, false),
         index_scripthash: Keyword.get(opts, :indexscripthash, false),
         rest_port: opts[:restport],
-        v2_transport: Keyword.get(opts, :v2transport, true)
+        v2_transport: Keyword.get(opts, :v2transport, true),
+        proxy_randomize: Keyword.get(opts, :proxyrandomize, true)
       ] ++
         if(connect == [], do: [], else: [connect: connect]) ++
+        if(proxy, do: [proxy: proxy], else: []) ++
+        if(onion, do: [onion: onion], else: []) ++
+        if(onlynet == [], do: [], else: [onlynet: onlynet]) ++
         if(opts[:listen], do: [listen: opts[:listen]], else: []) ++
         if(opts[:max_connections], do: [max_connections: opts[:max_connections]], else: []) ++
         case opts[:script_workers] do
@@ -270,6 +306,32 @@ defmodule Exnode.CLI do
 
       File.rename!(tmp, status_file)
     end
+  end
+
+  defp parse_proxy_opt(nil, _flag), do: nil
+
+  defp parse_proxy_opt(s, flag) do
+    case parse_connect(s, 9050) do
+      {:ok, {host, _port} = target} ->
+        if Exnode.P2P.NetAddr.onion_host?(host) do
+          fail("invalid #{flag} address #{inspect(s)}; proxy host cannot be a .onion address")
+        else
+          target
+        end
+
+      :error ->
+        fail("invalid #{flag} address #{inspect(s)}; expected host[:port] or [ipv6]:port")
+    end
+  end
+
+  defp parse_onlynet_opts(values) do
+    Enum.map(values, fn
+      "ipv4" -> :ipv4
+      "ipv6" -> :ipv6
+      "onion" -> :torv3
+      other -> fail("unknown --onlynet #{inspect(other)}; expected ipv4, ipv6, or onion")
+    end)
+    |> Enum.uniq()
   end
 
   defp parse_connect("[" <> rest, default_port) do
