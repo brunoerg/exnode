@@ -63,7 +63,7 @@ defmodule Exnode.BulkIBD do
 
   @sparse 64
   @kv_batch_ops 25_000
-  @block_write_batch 2_000
+  @block_sst_batch 256
   @default_prune_keep 288
 
   @type stats :: %{
@@ -166,8 +166,16 @@ defmodule Exnode.BulkIBD do
           end
 
           :ok = Native.spool_close(session.spool)
-          :ok = :file.close(session.meta_fd)
-          session = %{session | spool: nil, meta_fd: nil, kv_ops: [], kv_ops_n: 0}
+          if session.meta_fd, do: :ok = :file.close(session.meta_fd)
+
+          session = %{
+            session
+            | spool: nil,
+              meta_fd: nil,
+              meta_bucket: -1,
+              kv_ops: [],
+              kv_ops_n: 0
+          }
 
           Enum.each(session.segs, fn {_, s} -> :ok = Segments.sync(s) end)
           ends = Map.new(session.segs, fn {k, s} -> {k, Segments.position(s)} end)
@@ -372,13 +380,13 @@ defmodule Exnode.BulkIBD do
       spends_raw: Path.join(tmp_dir, "spends_raw"),
       undo_raw: Path.join(tmp_dir, "undo_raw"),
       undo_sorted: Path.join(tmp_dir, "undo_sorted"),
-      ssts: Path.join(tmp_dir, "ssts"),
-      block_meta: Path.join(tmp_dir, "block_meta.bin")
+      block_meta: Path.join(tmp_dir, "block_meta"),
+      ssts: Path.join(tmp_dir, "ssts")
     }
 
     File.rm_rf!(tmp_dir)
 
-    for k <- [:spools, :spends_raw, :undo_raw, :undo_sorted, :ssts],
+    for k <- [:spools, :spends_raw, :undo_raw, :undo_sorted, :block_meta, :ssts],
         do: File.mkdir_p!(Map.fetch!(dirs, k))
 
     guard = Guard.acquire!(chain_dir, name: "canonical")
@@ -412,36 +420,37 @@ defmodule Exnode.BulkIBD do
       archive: archive,
       segs: archive.segs,
       spool: nil,
-      meta_fd: nil
+      meta_fd: nil,
+      meta_bucket: -1
     }
 
     if archive.tip.height != 0 do
       abort_session(base)
       {:error, :store_not_at_genesis}
     else
-      with {:ok, spool} <- Native.spool_open(dirs.spools, cfg.buckets),
-           {:ok, meta_fd} <-
-             :file.open(dirs.block_meta, [:write, :raw, :binary, {:delayed_write, 1_048_576, 500}]) do
-        gen_entry = HeaderIndex.make_entry(params.genesis.header, nil)
+      case Native.spool_open(dirs.spools, cfg.buckets) do
+        {:ok, spool} ->
+          gen_entry = HeaderIndex.make_entry(params.genesis.header, nil)
 
-        {:ok,
-         Map.merge(base, %{
-           spool: spool,
-           meta_fd: meta_fd,
-           next: archive.next,
-           wseg_max: archive.wseg_max,
-           prev_entry: gen_entry,
-           headers_ops: [],
-           kv_ops: [],
-           kv_ops_n: 0,
-           unflushed_hashes: [],
-           provenance: Provenance.empty(),
-           height: 0,
-           txs_spooled: 0,
-           t_total0: t_total0,
-           t_p1_0: System.monotonic_time(:millisecond)
-         })}
-      else
+          {:ok,
+           Map.merge(base, %{
+             spool: spool,
+             meta_fd: nil,
+             meta_bucket: -1,
+             next: archive.next,
+             wseg_max: archive.wseg_max,
+             prev_entry: gen_entry,
+             headers_ops: [],
+             kv_ops: [],
+             kv_ops_n: 0,
+             unflushed_hashes: [],
+             provenance: Provenance.empty(),
+             height: 0,
+             txs_spooled: 0,
+             t_total0: t_total0,
+             t_p1_0: System.monotonic_time(:millisecond)
+           })}
+
         {:error, reason} ->
           abort_session(base)
           {:error, reason}
@@ -486,13 +495,16 @@ defmodule Exnode.BulkIBD do
 
     case Native.spool_append_block(session.spool, id, base_out, base_in, pre.compact_txs) do
       :ok ->
+        u = undo_bucket_for(id, session.milestone.height + 1, session.cfg.undo_buckets)
+        {meta_fd, meta_bucket} = ensure_meta_bucket_fd!(session, u)
+
         meta_term =
           :erlang.term_to_binary(
             {id, header.hash, header_bin, pre.tx_meta_bin, pre.n_tx, base_out, base_in,
              wit_fields}
           )
 
-        :ok = :file.write(session.meta_fd, <<byte_size(meta_term)::32, meta_term::binary>>)
+        :ok = :file.write(meta_fd, <<byte_size(meta_term)::32, meta_term::binary>>)
 
         entry = HeaderIndex.make_entry(header, session.prev_entry)
         [hdr_op] = Headers.canonical_ops([entry])
@@ -500,7 +512,8 @@ defmodule Exnode.BulkIBD do
         block_ops =
           [
             {:put, :blockhash, header.hash, <<id::32>>},
-            {:put, :meta, "ntx" <> header.hash, <<pre.n_tx::32>>}
+            {:put, :meta, "ntx" <> header.hash, <<pre.n_tx::32>>},
+            {:put, :meta, "ci" <> <<id::32>>, <<height::32, id - 1::32, pre.n_tx::32>>}
           ] ++
             sparse_ops(:outputs, out_sparse) ++
             sparse_ops(:inputs, in_sparse) ++
@@ -526,6 +539,8 @@ defmodule Exnode.BulkIBD do
         session = %{
           session
           | segs: segs,
+            meta_fd: meta_fd,
+            meta_bucket: meta_bucket,
             next: %{block: id + 1, out: base_out + pre.nouts, inp: base_in + pre.nins},
             wseg_max: wseg_max,
             prev_entry: entry,
@@ -887,8 +902,9 @@ defmodule Exnode.BulkIBD do
 
   # --- Phase 2c: Bulk SST ingest, BIP30 overwritten, :blocks & final meta -----
 
-  defp run_phase2c(hot_dir, guard, kv, p1, p2a, p2b, _milestone, _cfg, dirs) do
+  defp run_phase2c(hot_dir, guard, kv, p1, p2a, p2b, _milestone, cfg, dirs) do
     t0 = System.monotonic_time(:millisecond)
+    use_lz4 = if KV.compression() == :lz4, do: 1, else: 0
 
     :ok = KV.ingest_external_files!(kv, :txindex, p2a.tx_ssts, move_files: true)
     :ok = KV.ingest_external_files!(kv, :spends, p2b.sp_ssts, move_files: true)
@@ -906,38 +922,42 @@ defmodule Exnode.BulkIBD do
         end
       end
 
-    :ok =
-      write_blocks_from_streams(
-        kv,
-        dirs.block_meta,
-        p2b.undo_files,
-        overwritten_by_block
-      )
+    with {:ok, blocks_ssts} <-
+           build_blocks_ssts_parallel(
+             dirs,
+             p2b.undo_files,
+             overwritten_by_block,
+             cfg,
+             use_lz4
+           ),
+         {:ok, headers_ssts} <-
+           build_headers_sst(dirs, p1.headers_ops, use_lz4) do
+      :ok = KV.ingest_external_files!(kv, :blocks, blocks_ssts, move_files: true)
+      :ok = KV.ingest_external_files!(kv, :headers, headers_ssts, move_files: true)
 
-    # `meta.overwritten` tracks coins permanently lost ONLY after a reorg
-    # disconnects a BIP30-overwriting block; on a linear forward chain every
-    # overwrite lives solely on its block's `rec.overwritten`.
-    meta_fields = %{
-      format_version: Archive.format_version(),
-      next: p1.next,
-      ends: p1.ends,
-      tip: p1.blocks,
-      wpruned: -1,
-      wseg_max: p1.wseg_max,
-      overwritten: []
-    }
+      # `meta.overwritten` tracks coins permanently lost ONLY after a reorg
+      # disconnects a BIP30-overwriting block; on a linear forward chain every
+      # overwrite lives solely on its block's `rec.overwritten`.
+      meta_fields = %{
+        format_version: Archive.format_version(),
+        next: p1.next,
+        ends: p1.ends,
+        tip: p1.blocks,
+        wpruned: -1,
+        wseg_max: p1.wseg_max,
+        overwritten: []
+      }
 
-    final_ops =
-      p1.headers_ops ++
-        [
-          {:put, :meta, Headers.headers_count_key(), <<p1.blocks::32>>},
-          Provenance.encode_op(p1.provenance),
-          {:put, :meta, "archive", :erlang.term_to_binary(meta_fields)}
-        ]
+      final_ops = [
+        {:put, :meta, Headers.headers_count_key(), <<p1.blocks::32>>},
+        Provenance.encode_op(p1.provenance),
+        {:put, :meta, "archive", :erlang.term_to_binary(meta_fields)}
+      ]
 
-    :ok = KV.write(kv, final_ops, sync: true)
+      :ok = KV.write(kv, final_ops, sync: true)
 
-    {:ok, System.monotonic_time(:millisecond) - t0}
+      {:ok, System.monotonic_time(:millisecond) - t0}
+    end
   end
 
   defp resolve_bip30_overwritten(_kv, _out_reader, []), do: %{}
@@ -978,27 +998,133 @@ defmodule Exnode.BulkIBD do
     Script.unspendable?(spk)
   end
 
-  # --- Streaming merge of block_meta.bin + sorted undo files -> :blocks CF ----
+  # --- Parallel :blocks & :headers SST emission (zero WAL / zero compaction) --
 
-  defp write_blocks_from_streams(kv, block_meta_path, undo_files, overwritten_by_block) do
-    {:ok, mfd} =
-      :file.open(block_meta_path, [:read, :raw, :binary, {:read_ahead, 2 * 1024 * 1024}])
+  # Matches the exact IEEE 754 quadratic block bucketing in bulk_ibd_nif.c so
+  # `bm_XXX.bin` and `un_XXX.bin` cover identical contiguous block_id ranges.
+  defp undo_bucket_for(block_id, total_blocks, num_undo_buckets) do
+    tb = max(total_blocks, 1) * 1.0
+    b = block_id * 1.0
+    u = trunc(b * b / (tb * tb) * num_undo_buckets)
+    min(u, num_undo_buckets - 1)
+  end
 
-    undo_cursor = undo_cursor_init(undo_files)
+  defp ensure_meta_bucket_fd!(%{meta_bucket: u, meta_fd: fd}, u) when fd != nil, do: {fd, u}
+
+  defp ensure_meta_bucket_fd!(session, u) do
+    if session.meta_fd != nil, do: :ok = :file.close(session.meta_fd)
+    path = Path.join(session.dirs.block_meta, "bm_#{pad3(u)}.bin")
+    {:ok, fd} = :file.open(path, [:write, :raw, :binary, {:delayed_write, 1_048_576, 500}])
+    {fd, u}
+  end
+
+  defp build_blocks_ssts_parallel(dirs, undo_files, ov_map, cfg, use_lz4) do
+    undo_by_u = undo_files |> Enum.with_index() |> Map.new(fn {path, u} -> {u, path} end)
+    aborted = :atomics.new(1, [])
+
+    jobs =
+      for u <- (cfg.undo_buckets - 1)..0//-1,
+          bm_path = Path.join(dirs.block_meta, "bm_#{pad3(u)}.bin"),
+          File.exists?(bm_path) do
+        {u, bm_path, Map.get(undo_by_u, u)}
+      end
+
+    worker_fun = fn {u, bm_path, un_path} ->
+      if :atomics.get(aborted, 1) == 1 do
+        {:error, :aborted}
+      else
+        sst_path = Path.join(dirs.ssts, "blocks_#{pad3(u)}.sst")
+
+        res =
+          write_block_bucket_sst(bm_path, un_path, sst_path, ov_map, use_lz4)
+
+        case res do
+          {:ok, count} ->
+            File.rm(bm_path)
+            if un_path, do: File.rm(un_path)
+            {:ok, {u, if(count > 0, do: sst_path)}}
+
+          {:error, _} = err ->
+            :atomics.put(aborted, 1, 1)
+            err
+        end
+      end
+    end
+
+    results =
+      jobs
+      |> Task.async_stream(worker_fun,
+        max_concurrency: cfg.workers,
+        ordered: false,
+        timeout: :infinity
+      )
+      |> Enum.reduce({:ok, %{}}, fn
+        {:ok, {:ok, {u, sst}}}, {:ok, acc} ->
+          {:ok, if(sst, do: Map.put(acc, u, sst), else: acc)}
+
+        {:ok, {:error, :aborted}}, {:error, _} = err ->
+          err
+
+        {:ok, {:error, reason}}, {:ok, _} ->
+          :atomics.put(aborted, 1, 1)
+          {:error, reason}
+
+        {:exit, reason}, {:ok, _} ->
+          :atomics.put(aborted, 1, 1)
+          {:error, {:phase2c_blocks_worker_exit, reason}}
+
+        _, {:error, _} = err ->
+          err
+      end)
+
+    case results do
+      {:ok, map} ->
+        ssts = map |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+        {:ok, ssts}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp write_block_bucket_sst(bm_path, un_path, sst_path, ov_map, use_lz4) do
+    {:ok, mfd} = :file.open(bm_path, [:read, :raw, :binary, {:read_ahead, 2 * 1024 * 1024}])
+    undo_cursor = undo_cursor_init(if(un_path && File.exists?(un_path), do: [un_path], else: []))
 
     try do
-      stream_write_blocks(kv, mfd, undo_cursor, overwritten_by_block, [], 0)
+      # `:blocks` CF omits bloom filters (matching KV.cf_options(:blocks)).
+      with {:ok, sst_w} <- Native.sst_writer_open(sst_path, 0, use_lz4) do
+        case stream_blocks_to_sst(mfd, undo_cursor, ov_map, sst_w, [], 0, 0) do
+          {:ok, 0} ->
+            File.rm(sst_path)
+            {:ok, 0}
+
+          {:ok, count} ->
+            with :ok <- Native.sst_writer_finish(sst_w), do: {:ok, count}
+
+          {:error, _} = err ->
+            err
+        end
+      end
     after
       :file.close(mfd)
       undo_cursor_close(undo_cursor)
     end
   end
 
-  defp stream_write_blocks(kv, mfd, undo_cursor, ov_map, batch, batch_n) do
+  defp stream_blocks_to_sst(mfd, undo_cursor, ov_map, sst_w, batch, batch_n, total) do
     case :file.read(mfd, 4) do
       :eof ->
-        if batch != [], do: :ok = KV.write(kv, Enum.reverse(batch), sync: true)
-        :ok
+        if batch != [] do
+          packed = batch |> Enum.reverse() |> IO.iodata_to_binary()
+
+          case Native.sst_writer_put_batch(sst_w, packed) do
+            :ok -> {:ok, total}
+            {:error, _} = err -> err
+          end
+        else
+          {:ok, total}
+        end
 
       {:ok, <<len::32>>} ->
         {:ok, bin} = :file.read(mfd, len)
@@ -1026,16 +1152,51 @@ defmodule Exnode.BulkIBD do
             wit_fields
           )
 
-        op = {:put, :blocks, <<id::32>>, :erlang.term_to_binary(rec)}
-        batch = [op | batch]
+        rec_bin = :erlang.term_to_binary(rec)
+        entry = <<4::32, id::32, byte_size(rec_bin)::32, rec_bin::binary>>
+        batch = [entry | batch]
         batch_n = batch_n + 1
+        total = total + 1
 
-        if batch_n >= @block_write_batch do
-          :ok = KV.write(kv, Enum.reverse(batch), sync: true)
-          stream_write_blocks(kv, mfd, undo_cursor, ov_map, [], 0)
+        if batch_n >= @block_sst_batch do
+          packed = batch |> Enum.reverse() |> IO.iodata_to_binary()
+
+          case Native.sst_writer_put_batch(sst_w, packed) do
+            :ok -> stream_blocks_to_sst(mfd, undo_cursor, ov_map, sst_w, [], 0, total)
+            {:error, _} = err -> err
+          end
         else
-          stream_write_blocks(kv, mfd, undo_cursor, ov_map, batch, batch_n)
+          stream_blocks_to_sst(mfd, undo_cursor, ov_map, sst_w, batch, batch_n, total)
         end
+    end
+  end
+
+  defp build_headers_sst(_dirs, [], _use_lz4), do: {:ok, []}
+
+  defp build_headers_sst(dirs, headers_ops, use_lz4) do
+    sst_path = Path.join(dirs.ssts, "headers.sst")
+    sorted = Enum.sort_by(headers_ops, fn {:put, :headers, k, _v} -> k end)
+
+    # `:headers` CF uses 10-bit bloom filter (matching KV.cf_options(:headers)).
+    with {:ok, sst_w} <- Native.sst_writer_open(sst_path, 1, use_lz4),
+         :ok <- put_headers_chunks(sst_w, sorted),
+         :ok <- Native.sst_writer_finish(sst_w) do
+      {:ok, [sst_path]}
+    end
+  end
+
+  defp put_headers_chunks(_sst_w, []), do: :ok
+
+  defp put_headers_chunks(sst_w, ops) do
+    {chunk, rest} = Enum.split(ops, 4_096)
+
+    packed =
+      for {:put, :headers, k, v} <- chunk,
+          into: <<>>,
+          do: <<byte_size(k)::32, k::binary, byte_size(v)::32, v::binary>>
+
+    with :ok <- Native.sst_writer_put_batch(sst_w, packed) do
+      put_headers_chunks(sst_w, rest)
     end
   end
 
