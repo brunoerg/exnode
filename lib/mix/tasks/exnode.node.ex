@@ -16,9 +16,8 @@ defmodule Mix.Tasks.Exnode.Node do
   (two-phase parallel P2P bulk milestone ingestion with partitioned C hash-join
   and RocksDB `SstFileWriter` / `IngestExternalFile` on a fresh datadir, then
   automatic handover to `Exnode.Node` for `M + 1 .. tip`; requires
-  `--sync-mode milestone` and `--milestone`, incompatible with `--shadow`;
-  optional `--bulk-buckets <pow2>`, `--bulk-peers <n>` default 24), `--shadow` (cross-check
-  every verdict with Core's engine),
+  `--sync-mode milestone` and `--milestone`, incompatible with `--shadow`),
+  `--shadow` (cross-check every verdict with Core's engine),
   `--no-halt-on-divergence`.
 
   Service options: `--rpcport <port>` (default: Core's port for the chain),

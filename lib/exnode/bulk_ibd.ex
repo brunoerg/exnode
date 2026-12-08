@@ -24,7 +24,7 @@ defmodule Exnode.BulkIBD do
       power-of-2 partitioned binary spools via `Exnode.BulkIBD.Native`.
   * **Phase 2a — Parallel Bucketed Hash-Join & `:txindex` SST Emission**
     * Across all CPU cores, each bucket `b` is sorted in C by `(txid, block_id,
-      tx_pos)`, streamed directly into a RocksDB SST file (`KV.write_sst_from_txindex_file/2`),
+      tx_pos)`, streamed directly into a RocksDB SST file in C++ (`rocksdb::SstFileWriter`),
       and joined against its corresponding input spool in O(1)-bracketed binary
       search, rejecting missing inputs / out-of-range vouts / invalid intra-block
       ordering and scattering resolved spends into contiguous `output_id` range
@@ -32,7 +32,7 @@ defmodule Exnode.BulkIBD do
   * **Phase 2b — Parallel Global Spend Sort (Double-Spend Detection) & Undo Sort**
     * Each contiguous `output_id` range is sorted in C (`sort_spends_range/2`),
       rejecting any global double-spend (`{:error, {:double_spend, output_id}}`),
-      and streamed directly into a RocksDB SST file (`KV.write_sst_from_spends_file/2`).
+      and streamed directly into a RocksDB SST file in C++ (`rocksdb::SstFileWriter`).
     * Each block-range undo bucket is sorted by `(block_id, in_id)` into framed
       per-block undo lists.
   * **Phase 2c — Atomic Bulk SST Ingest & Canonical Store Finalization**
