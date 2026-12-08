@@ -24,8 +24,6 @@ defmodule Exnode.CLI do
     milestone: :string,
     milestone_skip_witness: :boolean,
     bulk_milestone_ibd: :boolean,
-    bulk_buckets: :integer,
-    bulk_peers: :integer,
     shadow: :boolean,
     halt_on_divergence: :boolean,
     datadir_cold: :string,
@@ -420,8 +418,6 @@ defmodule Exnode.CLI do
             else: []
           ) ++
           if(cold_dir, do: [cold_dir: cold_dir], else: []) ++
-          if(opts[:bulk_buckets], do: [buckets: opts[:bulk_buckets]], else: []) ++
-          if(opts[:bulk_peers], do: [bulk_peers: opts[:bulk_peers]], else: []) ++
           Keyword.take(node_opts, [:connect, :max_connections])
 
       case Exnode.BulkIBD.P2P.sync(chain_dir, params, milestone, p2p_opts) do
