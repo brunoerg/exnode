@@ -39,6 +39,11 @@ defmodule Exnode.BulkIBD.P2P do
 
   @default_prune_keep 288
   @default_status_interval_ms 10_000
+  @default_bulk_peers 40
+  @default_bulk_window 4_096
+  @default_bulk_max_per_peer 32
+  @default_bulk_max_bytes 1024 * 1024 * 1024
+  @default_bulk_decode_budget_bytes 256 * 1024 * 1024
 
   @doc """
   Returns `true` when `chain_dir` is a fresh datadir eligible for initial bulk
@@ -127,6 +132,10 @@ defmodule Exnode.BulkIBD.P2P do
       serve_headers: Keyword.get(opts, :serve_headers, true)
     }
 
+    bulk_peers = max(Keyword.get(opts, :bulk_peers, @default_bulk_peers), 1)
+    default_full = max(1, div(bulk_peers * 3, 5))
+    default_block_relay = max(0, bulk_peers - default_full)
+
     connman_opts =
       [
         name: n.connman,
@@ -134,28 +143,27 @@ defmodule Exnode.BulkIBD.P2P do
         node_name: run_name,
         peer_sup: n.peer_sup,
         magic: params.magic,
+        max_outbound_full_relay: Keyword.get(opts, :max_outbound_full_relay, default_full),
+        max_block_relay: Keyword.get(opts, :max_block_relay, default_block_relay),
         anchors_path: Path.join(chain_dir, "anchors.dat"),
         discouraged_path: Path.join(chain_dir, "discouraged.dat")
       ] ++
-        Keyword.take(opts, [
-          :connect,
-          :max_outbound_full_relay,
-          :max_block_relay,
-          :max_connections
-        ])
+        Keyword.take(opts, [:connect, :max_connections])
 
     decode_budget_bytes =
-      Keyword.get(opts, :decode_budget_bytes, DecodeBudget.default_bytes())
+      Keyword.get(opts, :decode_budget_bytes, @default_bulk_decode_budget_bytes)
 
-    bd_opts =
-      [
-        name: n.block_download,
-        headers: n.headers,
-        chain: n.chain_state,
-        params: params,
-        clock: clock,
-        milestone: milestone
-      ] ++ Keyword.take(opts, [:max_bytes, :window])
+    bd_opts = [
+      name: n.block_download,
+      headers: n.headers,
+      chain: n.chain_state,
+      params: params,
+      clock: clock,
+      milestone: milestone,
+      window: Keyword.get(opts, :window, @default_bulk_window),
+      max_per_peer: Keyword.get(opts, :max_per_peer, @default_bulk_max_per_peer),
+      max_bytes: Keyword.get(opts, :max_bytes, @default_bulk_max_bytes)
+    ]
 
     children = [
       {Headers, name: n.headers, params: params, kv: nil, now: fn -> Clock.now(clock) end},

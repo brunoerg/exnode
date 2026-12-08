@@ -225,6 +225,7 @@ defmodule Exnode.P2P.BlockDownload do
        wake_queued: false,
        max_bytes: Keyword.get(opts, :max_bytes, @max_bytes),
        window: Keyword.get(opts, :window, @window),
+       max_per_peer: Keyword.get(opts, :max_per_peer, @max_per_peer),
        milestone: Keyword.get(opts, :milestone),
        bytes: 0,
        estimate: Keyword.get(opts, :initial_estimate, @initial_estimate),
@@ -293,7 +294,7 @@ defmodule Exnode.P2P.BlockDownload do
       _ ->
         # Core CMPCTBLOCK calls BlockRequested only while the peer has fewer
         # than MAX_BLOCKS_IN_TRANSIT_PER_PEER in flight.
-        full? = MapSet.size(Map.get(st.per_peer, peer, MapSet.new())) >= @max_per_peer
+        full? = MapSet.size(Map.get(st.per_peer, peer, MapSet.new())) >= st.max_per_peer
         e = if not full?, do: HeaderIndex.lookup(Headers.index(st.headers), hash)
 
         case e do
@@ -533,7 +534,7 @@ defmodule Exnode.P2P.BlockDownload do
 
   defp select(st, peer, best_hash) do
     mine = Map.get(st.per_peer, peer, MapSet.new())
-    free = @max_per_peer - MapSet.size(mine)
+    free = st.max_per_peer - MapSet.size(mine)
     idx = Headers.index(st.headers)
     best = cap_to_milestone(st.milestone, idx, best_hash && HeaderIndex.lookup(idx, best_hash))
 
