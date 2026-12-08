@@ -38,6 +38,21 @@ NIF_LDFLAGS := $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS) -L$(KERNEL_LIB) -lbitcoin
 SECP_INC := $(CORE_DIR)/src/secp256k1/include
 SECP_LIB := $(CORE_DIR)/build-kernel/src/secp256k1/lib/libsecp256k1.a
 
+ROCKSDB_DIR ?= $(CURDIR)/deps/rocksdb
+ROCKSDB_INC := $(ROCKSDB_DIR)/deps/rocksdb/include
+ROCKSDB_BUILD := $(ROCKSDB_DIR)/_build/cmake/rocksdb-prefix/src/rocksdb-build
+ROCKSDB_LIB := $(ROCKSDB_BUILD)/librocksdb.a
+ROCKSDB_CACHE := $(ROCKSDB_BUILD)/CMakeCache.txt
+ROCKSDB_LINK_TXT := $(ROCKSDB_BUILD)/CMakeFiles/rocksdb-shared.dir/link.txt
+ROCKSDB_EXTRA_LIBS := $(shell \
+	if [ -f "$(ROCKSDB_LINK_TXT)" ]; then \
+		sed -E 's/.*build_version\.cc\.o"?//g' "$(ROCKSDB_LINK_TXT)"; \
+	fi; \
+	if [ -f "$(ROCKSDB_CACHE)" ] && grep -q '^WITH_LIBURING:BOOL=ON' "$(ROCKSDB_CACHE)"; then \
+		echo "-Wl,--no-as-needed -luring"; \
+	fi)
+CXX ?= c++
+
 all: $(PRIV)/kernel_nif.so $(PRIV)/shadow_validator $(PRIV)/secp_nif.so $(PRIV)/sort_nif.so $(PRIV)/overlay_nif.so $(PRIV)/bitset_nif.so $(PRIV)/fadvise_nif.so $(PRIV)/bulk_ibd_nif.so $(KERNEL_BUNDLED)
 
 # A regular file (cp -L): no symlinks in the release.
@@ -73,10 +88,14 @@ $(PRIV)/fadvise_nif.so: native/fadvise_nif/fadvise_nif.c
 	@mkdir -p $(PRIV)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -D_POSIX_C_SOURCE=200809L -I$(ERTS_INCLUDE_DIR) $< -o $@ $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS)
 
-# Two-phase parallel bulk milestone IBD engine (Exnode.BulkIBD.Native): no libraries.
-$(PRIV)/bulk_ibd_nif.so: native/bulk_ibd_nif/bulk_ibd_nif.c
+# Two-phase parallel bulk milestone IBD engine (Exnode.BulkIBD.Native): links
+# RocksDB's static library for zero-overhead multi-core native SstFileWriter.
+$(PRIV)/bulk_ibd_nif.so: native/bulk_ibd_nif/bulk_ibd_nif.c native/bulk_ibd_nif/sst_writer.cc native/bulk_ibd_nif/sst_writer.h $(ROCKSDB_LIB)
 	@mkdir -p $(PRIV)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -D_POSIX_C_SOURCE=200809L -I$(ERTS_INCLUDE_DIR) $< -o $@ $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c11 -D_POSIX_C_SOURCE=200809L -I$(ERTS_INCLUDE_DIR) -c native/bulk_ibd_nif/bulk_ibd_nif.c -o $(PRIV)/bulk_ibd_nif.o
+	$(CXX) $(CFLAGS) $(HARDEN_CFLAGS) -fPIC -std=c++20 -I$(ROCKSDB_INC) -c native/bulk_ibd_nif/sst_writer.cc -o $(PRIV)/sst_writer.o
+	$(CXX) $(PRIV)/bulk_ibd_nif.o $(PRIV)/sst_writer.o $(ROCKSDB_LIB) $(ROCKSDB_EXTRA_LIBS) -lpthread -o $@ $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS)
+	rm -f $(PRIV)/bulk_ibd_nif.o $(PRIV)/sst_writer.o
 
 $(PRIV)/kernel_nif.so: native/kernel_nif/kernel_nif.c $(KERNEL_INC)/bitcoinkernel.h
 	@mkdir -p $(PRIV)

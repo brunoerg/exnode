@@ -53,6 +53,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "sst_writer.h"
+
 #define MAX_BUCKETS     256u
 #define SPOOL_BUF_BYTES (64u * 1024u)
 
@@ -427,6 +429,195 @@ static int cmp_spend_by_block(const void *a, const void *b) {
     return 0;
 }
 
+/* Fast MSB 256-way partition + L2-resident qsort for tx_spool_rec_t. */
+static void sort_txs_fast(tx_spool_rec_t *txs, size_t n) {
+    if (n <= 1) return;
+    if (n <= 4096) {
+        qsort(txs, n, sizeof(tx_spool_rec_t), cmp_tx_rec);
+        return;
+    }
+
+    int all_same_b0 = 1;
+    uint8_t b0 = txs[0].txid[0];
+    for (size_t i = 1; i < n; i++) {
+        if (txs[i].txid[0] != b0) {
+            all_same_b0 = 0;
+            break;
+        }
+    }
+    int byte_idx = all_same_b0 ? 1 : 0;
+
+    tx_spool_rec_t *tmp = malloc(n * sizeof(tx_spool_rec_t));
+    if (!tmp) {
+        qsort(txs, n, sizeof(tx_spool_rec_t), cmp_tx_rec);
+        return;
+    }
+
+    size_t counts[256] = {0};
+    for (size_t i = 0; i < n; i++) {
+        counts[txs[i].txid[byte_idx]]++;
+    }
+    size_t offsets[256];
+    size_t cur = 0;
+    for (int b = 0; b < 256; b++) {
+        offsets[b] = cur;
+        cur += counts[b];
+    }
+    size_t write_pos[256];
+    memcpy(write_pos, offsets, sizeof(offsets));
+    for (size_t i = 0; i < n; i++) {
+        uint8_t k = txs[i].txid[byte_idx];
+        tmp[write_pos[k]++] = txs[i];
+    }
+    memcpy(txs, tmp, n * sizeof(tx_spool_rec_t));
+    free(tmp);
+
+    for (int b = 0; b < 256; b++) {
+        if (counts[b] > 1) {
+            qsort(txs + offsets[b], counts[b], sizeof(tx_spool_rec_t), cmp_tx_rec);
+        }
+    }
+}
+
+/* O(N) 8-bit LSD radix sort on spend_rec_t.output_id (skips zero upper bytes). */
+static void radix_sort_spends_by_out(spend_rec_t *recs, size_t n) {
+    if (n <= 1) return;
+    if (n <= 2048) {
+        qsort(recs, n, sizeof(spend_rec_t), cmp_spend_by_out);
+        return;
+    }
+
+    uint64_t max_id = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (recs[i].output_id > max_id) max_id = recs[i].output_id;
+    }
+
+    spend_rec_t *tmp = malloc(n * sizeof(spend_rec_t));
+    if (!tmp) {
+        qsort(recs, n, sizeof(spend_rec_t), cmp_spend_by_out);
+        return;
+    }
+
+    spend_rec_t *src = recs;
+    spend_rec_t *dst = tmp;
+    int passes = 0;
+
+    for (int shift = 0; shift < 64; shift += 8) {
+        if (shift > 0 && (max_id >> shift) == 0) break;
+        size_t counts[256] = {0};
+        for (size_t i = 0; i < n; i++) {
+            counts[(src[i].output_id >> shift) & 0xFFu]++;
+        }
+        /* Skip pass if all records share the same byte value. */
+        int single = 0;
+        for (int b = 0; b < 256; b++) {
+            if (counts[b] == n) { single = 1; break; }
+        }
+        if (single) continue;
+
+        size_t pos[256];
+        size_t sum = 0;
+        for (int b = 0; b < 256; b++) {
+            pos[b] = sum;
+            sum += counts[b];
+        }
+        for (size_t i = 0; i < n; i++) {
+            uint8_t k = (uint8_t)((src[i].output_id >> shift) & 0xFFu);
+            dst[pos[k]++] = src[i];
+        }
+        spend_rec_t *sw = src; src = dst; dst = sw;
+        passes++;
+    }
+
+    if (src != recs) {
+        memcpy(recs, src, n * sizeof(spend_rec_t));
+    }
+    free(tmp);
+    (void)passes;
+}
+
+/* O(N) 8-bit LSD radix sort on (block_id, in_id) ascending. */
+static void radix_sort_spends_by_block(spend_rec_t *recs, size_t n) {
+    if (n <= 1) return;
+    if (n <= 2048) {
+        qsort(recs, n, sizeof(spend_rec_t), cmp_spend_by_block);
+        return;
+    }
+
+    uint32_t max_blk = 0;
+    uint64_t max_in = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (recs[i].block_id > max_blk) max_blk = recs[i].block_id;
+        if (recs[i].in_id > max_in) max_in = recs[i].in_id;
+    }
+
+    spend_rec_t *tmp = malloc(n * sizeof(spend_rec_t));
+    if (!tmp) {
+        qsort(recs, n, sizeof(spend_rec_t), cmp_spend_by_block);
+        return;
+    }
+
+    spend_rec_t *src = recs;
+    spend_rec_t *dst = tmp;
+
+    /* Pass group 1: in_id (least-significant). */
+    for (int shift = 0; shift < 64; shift += 8) {
+        if (shift > 0 && (max_in >> shift) == 0) break;
+        size_t counts[256] = {0};
+        for (size_t i = 0; i < n; i++) {
+            counts[(src[i].in_id >> shift) & 0xFFu]++;
+        }
+        int single = 0;
+        for (int b = 0; b < 256; b++) {
+            if (counts[b] == n) { single = 1; break; }
+        }
+        if (single) continue;
+
+        size_t pos[256];
+        size_t sum = 0;
+        for (int b = 0; b < 256; b++) {
+            pos[b] = sum;
+            sum += counts[b];
+        }
+        for (size_t i = 0; i < n; i++) {
+            uint8_t k = (uint8_t)((src[i].in_id >> shift) & 0xFFu);
+            dst[pos[k]++] = src[i];
+        }
+        spend_rec_t *sw = src; src = dst; dst = sw;
+    }
+
+    /* Pass group 2: block_id (most-significant, stable radix preserves in_id order). */
+    for (int shift = 0; shift < 32; shift += 8) {
+        if (shift > 0 && (max_blk >> shift) == 0) break;
+        size_t counts[256] = {0};
+        for (size_t i = 0; i < n; i++) {
+            counts[(src[i].block_id >> shift) & 0xFFu]++;
+        }
+        int single = 0;
+        for (int b = 0; b < 256; b++) {
+            if (counts[b] == n) { single = 1; break; }
+        }
+        if (single) continue;
+
+        size_t pos[256];
+        size_t sum = 0;
+        for (int b = 0; b < 256; b++) {
+            pos[b] = sum;
+            sum += counts[b];
+        }
+        for (size_t i = 0; i < n; i++) {
+            uint8_t k = (uint8_t)((src[i].block_id >> shift) & 0xFFu);
+            dst[pos[k]++] = src[i];
+        }
+        spend_rec_t *sw = src; src = dst; dst = sw;
+    }
+
+    if (src != recs) {
+        memcpy(recs, src, n * sizeof(spend_rec_t));
+    }
+    free(tmp);
+}
+
 typedef struct {
     uint32_t block_id;
     uint64_t prev_base_out;
@@ -470,22 +661,26 @@ static int slurp_file(const char *path, size_t rec_size, void **out_buf, size_t 
     return 1;
 }
 
-/* join_bucket_nif(bucket_id, tx_path, in_path, out_txindex_path,
+/* join_bucket_nif(bucket_id, tx_path, in_path, out_sst_path,
  *                 spends_dir, undo_dir,
  *                 total_outputs, num_spend_ranges,
- *                 total_blocks, num_undo_buckets)
- * -> {:ok, n_txs, n_inputs, dup_hints} | {:error, reason} */
+ *                 total_blocks, num_undo_buckets, use_lz4)
+ * -> {:ok, n_txs, n_inputs, dup_hints} | {:error, reason}
+ *
+ * Streams sorted :txindex directly into a RocksDB SST file at `out_sst_path`
+ * (when n_txs > 0) in native C++, eliminating intermediate files and per-row
+ * BEAM NIF calls. */
 static ERL_NIF_TERM nif_join_bucket(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     unsigned int bucket_id;
-    char tx_path[1024], in_path[1024], out_tx_path[1024], spends_dir[1024], undo_dir[1024];
+    char tx_path[1024], in_path[1024], out_sst_path[1024], spends_dir[1024], undo_dir[1024];
     uint64_t total_outputs;
-    unsigned int num_spend_ranges, total_blocks, num_undo_buckets;
+    unsigned int num_spend_ranges, total_blocks, num_undo_buckets, use_lz4;
 
     if (!enif_get_uint(env, argv[0], &bucket_id) ||
         !get_path_cstr(env, argv[1], tx_path, sizeof(tx_path)) ||
         !get_path_cstr(env, argv[2], in_path, sizeof(in_path)) ||
-        !get_path_cstr(env, argv[3], out_tx_path, sizeof(out_tx_path)) ||
+        !get_path_cstr(env, argv[3], out_sst_path, sizeof(out_sst_path)) ||
         !get_path_cstr(env, argv[4], spends_dir, sizeof(spends_dir)) ||
         !get_path_cstr(env, argv[5], undo_dir, sizeof(undo_dir)) ||
         !enif_get_uint64(env, argv[6], &total_outputs) ||
@@ -493,7 +688,8 @@ static ERL_NIF_TERM nif_join_bucket(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         num_spend_ranges == 0 || num_spend_ranges > MAX_BUCKETS ||
         !enif_get_uint(env, argv[8], &total_blocks) ||
         !enif_get_uint(env, argv[9], &num_undo_buckets) ||
-        num_undo_buckets == 0 || num_undo_buckets > MAX_BUCKETS)
+        num_undo_buckets == 0 || num_undo_buckets > MAX_BUCKETS ||
+        !enif_get_uint(env, argv[10], &use_lz4))
         return enif_make_badarg(env);
 
     void *tx_raw = NULL;
@@ -504,57 +700,52 @@ static ERL_NIF_TERM nif_join_bucket(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     if (rc < 0) return make_err(env, atom_io_error);
 
     tx_spool_rec_t *txs = (tx_spool_rec_t *)tx_raw;
-    if (n_txs > 1) {
-        qsort(txs, n_txs, sizeof(tx_spool_rec_t), cmp_tx_rec);
-    }
+    sort_txs_fast(txs, n_txs);
 
-    /* Emit sorted :txindex stream (<<txid::32, vlen::32, val::vlen>>) and collect BIP30 dups. */
-    buf_file_t tx_out = {.fd = -1, .len = 0, .buf = NULL};
-    if (!bf_open(&tx_out, out_tx_path, SPOOL_BUF_BYTES)) {
-        free(txs);
-        return make_err(env, atom_io_error);
+    /* Stream sorted :txindex directly into RocksDB SST and collect BIP30 dups. */
+    bulk_sst_writer_t *sst = NULL;
+    if (n_txs > 0) {
+        sst = bulk_sst_open(out_sst_path, 1, use_lz4 ? 1 : 0);
+        if (!sst) {
+            free(txs);
+            return make_err(env, atom_io_error);
+        }
     }
 
     dup_hint_t *dups = NULL;
     size_t dups_len = 0, dups_cap = 0;
 
+    uint8_t stack_val[4 * 22];
     size_t i = 0;
     while (i < n_txs) {
         size_t j = i + 1;
         while (j < n_txs && memcmp(txs[i].txid, txs[j].txid, 32) == 0) j++;
         size_t count = j - i;
-        uint32_t vlen = (uint32_t)(count * 22u);
-
-        uint8_t hdr[36];
-        memcpy(hdr, txs[i].txid, 32);
-        put_be32(hdr + 32, vlen);
-        if (!bf_write(&tx_out, hdr, 36, SPOOL_BUF_BYTES)) {
-            bf_close(&tx_out);
+        size_t vlen = count * 22u;
+        uint8_t *vbuf = (count <= 4u) ? stack_val : (uint8_t *)malloc(vlen);
+        if (!vbuf) {
+            bulk_sst_abort(sst);
             free(dups);
             free(txs);
-            return make_err(env, atom_io_error);
+            return make_err(env, atom_oom);
         }
 
         for (size_t k = i; k < j; k++) {
-            uint8_t entry[22];
+            uint8_t *entry = vbuf + (k - i) * 22u;
             put_be32(entry, txs[k].block_id);
             put_be24(entry + 4, txs[k].tx_pos);
             put_be24(entry + 7, txs[k].n_out);
             put_be48(entry + 10, txs[k].base_out);
             put_be48(entry + 16, txs[k].base_in);
-            if (!bf_write(&tx_out, entry, 22, SPOOL_BUF_BYTES)) {
-                bf_close(&tx_out);
-                free(dups);
-                free(txs);
-                return make_err(env, atom_io_error);
-            }
+
             if (k > i) {
                 /* BIP30 duplicate: occurrence k overwrites k-1. */
                 if (dups_len == dups_cap) {
                     size_t ncap = dups_cap ? dups_cap * 2 : 8;
                     dup_hint_t *nd = realloc(dups, ncap * sizeof(dup_hint_t));
                     if (!nd) {
-                        bf_close(&tx_out);
+                        if (vbuf != stack_val) free(vbuf);
+                        bulk_sst_abort(sst);
                         free(dups);
                         free(txs);
                         return make_err(env, atom_oom);
@@ -569,10 +760,19 @@ static ERL_NIF_TERM nif_join_bucket(ErlNifEnv *env, int argc, const ERL_NIF_TERM
                 dups_len++;
             }
         }
+
+        int put_ok = bulk_sst_put(sst, txs[i].txid, 32, vbuf, vlen);
+        if (vbuf != stack_val) free(vbuf);
+        if (!put_ok) {
+            bulk_sst_abort(sst);
+            free(dups);
+            free(txs);
+            return make_err(env, atom_io_error);
+        }
         i = j;
     }
 
-    if (!bf_close(&tx_out)) {
+    if (sst && !bulk_sst_finish(sst)) {
         free(dups);
         free(txs);
         return make_err(env, atom_io_error);
@@ -630,8 +830,7 @@ static ERL_NIF_TERM nif_join_bucket(ErlNifEnv *env, int argc, const ERL_NIF_TERM
 
     uint64_t spend_stride = (total_outputs + (uint64_t)num_spend_ranges - 1u) / (uint64_t)num_spend_ranges;
     if (spend_stride == 0) spend_stride = 1;
-    uint32_t undo_stride = (total_blocks + num_undo_buckets - 1u) / num_undo_buckets;
-    if (undo_stride == 0) undo_stride = 1;
+    double tb_sq = (total_blocks > 0) ? ((double)total_blocks * (double)total_blocks) : 1.0;
 
     const size_t chunk_recs = 16384u;
     in_spool_rec_t *in_chunk = malloc(chunk_recs * sizeof(in_spool_rec_t));
@@ -718,7 +917,11 @@ static ERL_NIF_TERM nif_join_bucket(ErlNifEnv *env, int argc, const ERL_NIF_TERM
                 break;
             }
 
-            uint32_t un_r = sr.block_id / undo_stride;
+            /* Quadratic block bucketing: strictly monotonic in block_id (preserving
+             * ascending non-overlapping ranges for Phase 2c streaming) while
+             * balancing modern heavy blocks against tiny early blocks. */
+            double blk_d = (double)sr.block_id;
+            uint32_t un_r = (uint32_t)(((blk_d * blk_d) / tb_sq) * (double)num_undo_buckets);
             if (un_r >= num_undo_buckets) un_r = num_undo_buckets - 1u;
             if (un_files[un_r].fd < 0) {
                 snprintf(pbuf, sizeof(pbuf), "%s/un_r%03u_b%03u.bin", undo_dir, un_r, bucket_id);
@@ -827,13 +1030,16 @@ static int load_spend_files(ErlNifEnv *env, ERL_NIF_TERM path_list,
     return 1;
 }
 
-/* sort_spends_range_nif([in_paths], out_sorted_path) -> {:ok, count} | {:error, reason}
- * Sorts by output_id ascending, rejects ANY double-spend, and writes exact
- * 20-byte big-endian <<output_id::64, block_id::32, in_id::64>> records. */
+/* sort_spends_range_nif([in_paths], out_sst_path, use_lz4) -> {:ok, count} | {:error, reason}
+ * O(N) LSD radix-sorts by output_id ascending, rejects ANY double-spend, and
+ * streams <<output_id::64>> => <<block_id::32, in_id::64>> directly into a
+ * RocksDB SST file at `out_sst_path` (when count > 0) in native C++. */
 static ERL_NIF_TERM nif_sort_spends_range(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
-    char out_path[1024];
-    if (!get_path_cstr(env, argv[1], out_path, sizeof(out_path)))
+    char out_sst_path[1024];
+    unsigned int use_lz4;
+    if (!get_path_cstr(env, argv[1], out_sst_path, sizeof(out_sst_path)) ||
+        !enif_get_uint(env, argv[2], &use_lz4))
         return enif_make_badarg(env);
 
     spend_rec_t *recs = NULL;
@@ -845,7 +1051,7 @@ static ERL_NIF_TERM nif_sort_spends_range(ErlNifEnv *env, int argc, const ERL_NI
     if (rc < 0) return make_err(env, atom_io_error);
 
     if (count > 1) {
-        qsort(recs, count, sizeof(spend_rec_t), cmp_spend_by_out);
+        radix_sort_spends_by_out(recs, count);
         for (size_t i = 1; i < count; i++) {
             if (recs[i].output_id == recs[i - 1].output_id) {
                 uint64_t dup_id = recs[i].output_id;
@@ -856,26 +1062,32 @@ static ERL_NIF_TERM nif_sort_spends_range(ErlNifEnv *env, int argc, const ERL_NI
         }
     }
 
-    buf_file_t out = {.fd = -1, .len = 0, .buf = NULL};
-    if (!bf_open(&out, out_path, SPOOL_BUF_BYTES)) {
-        free(recs);
-        return make_err(env, atom_io_error);
-    }
-
-    for (size_t i = 0; i < count; i++) {
-        uint8_t row[20];
-        put_be64(row, recs[i].output_id);
-        put_be32(row + 8, recs[i].block_id);
-        put_be64(row + 12, recs[i].in_id);
-        if (!bf_write(&out, row, 20, SPOOL_BUF_BYTES)) {
-            bf_close(&out);
+    if (count > 0) {
+        bulk_sst_writer_t *sst = bulk_sst_open(out_sst_path, 1, use_lz4 ? 1 : 0);
+        if (!sst) {
             free(recs);
             return make_err(env, atom_io_error);
         }
+
+        for (size_t i = 0; i < count; i++) {
+            uint8_t key[8];
+            uint8_t val[12];
+            put_be64(key, recs[i].output_id);
+            put_be32(val, recs[i].block_id);
+            put_be64(val + 4, recs[i].in_id);
+            if (!bulk_sst_put(sst, key, 8, val, 12)) {
+                bulk_sst_abort(sst);
+                free(recs);
+                return make_err(env, atom_io_error);
+            }
+        }
+
+        free(recs);
+        if (!bulk_sst_finish(sst)) return make_err(env, atom_io_error);
+    } else {
+        free(recs);
     }
 
-    free(recs);
-    if (!bf_close(&out)) return make_err(env, atom_io_error);
     return enif_make_tuple2(env, atom_ok, enif_make_uint64(env, count));
 }
 
@@ -897,7 +1109,7 @@ static ERL_NIF_TERM nif_sort_undo_bucket(ErlNifEnv *env, int argc, const ERL_NIF
     if (rc < 0) return make_err(env, atom_io_error);
 
     if (count > 1) {
-        qsort(recs, count, sizeof(spend_rec_t), cmp_spend_by_block);
+        radix_sort_spends_by_block(recs, count);
     }
 
     buf_file_t out = {.fd = -1, .len = 0, .buf = NULL};
@@ -957,8 +1169,8 @@ static ErlNifFunc funcs[] = {
     {"spool_open_nif", 2, nif_spool_open, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"spool_append_block_nif", 5, nif_spool_append_block, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"spool_close_nif", 1, nif_spool_close, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"join_bucket_nif", 10, nif_join_bucket, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"sort_spends_range_nif", 2, nif_sort_spends_range, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"join_bucket_nif", 11, nif_join_bucket, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"sort_spends_range_nif", 3, nif_sort_spends_range, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"sort_undo_bucket_nif", 2, nif_sort_undo_bucket, ERL_NIF_DIRTY_JOB_CPU_BOUND},
 };
 
