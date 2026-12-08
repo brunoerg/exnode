@@ -377,9 +377,7 @@ defmodule Exnode.BulkIBD do
     dirs = %{
       tmp: tmp_dir,
       spools: Path.join(tmp_dir, "spools"),
-      tx_sorted: Path.join(tmp_dir, "tx_sorted"),
       spends_raw: Path.join(tmp_dir, "spends_raw"),
-      spends_sorted: Path.join(tmp_dir, "spends_sorted"),
       undo_raw: Path.join(tmp_dir, "undo_raw"),
       undo_sorted: Path.join(tmp_dir, "undo_sorted"),
       ssts: Path.join(tmp_dir, "ssts"),
@@ -388,19 +386,26 @@ defmodule Exnode.BulkIBD do
 
     File.rm_rf!(tmp_dir)
 
-    for k <- [:spools, :tx_sorted, :spends_raw, :spends_sorted, :undo_raw, :undo_sorted, :ssts],
+    for k <- [:spools, :spends_raw, :undo_raw, :undo_sorted, :ssts],
         do: File.mkdir_p!(Map.fetch!(dirs, k))
 
     guard = Guard.acquire!(chain_dir, name: "canonical")
     File.write!(incomplete_marker(chain_dir), "")
 
+    # BulkIBD performs zero RocksDB reads during Phase 1 & Phase 2a/2b, so keep
+    # block_cache_bytes slim (64 MiB); Exnode.Node opens with the full cache on handover.
     kv_opts =
-      [mode: :canonical, guard: guard, ibd_profile: true] ++ Keyword.get(opts, :kv_opts, [])
+      [
+        mode: :canonical,
+        guard: guard,
+        ibd_profile: true,
+        block_cache_bytes: 64 * 1024 * 1024
+      ] ++ Keyword.get(opts, :kv_opts, [])
 
     {:ok, kv} = KV.open(index_dir, kv_opts)
 
     seg_opts =
-      [segwit_height: params.segwit_height] ++ Keyword.get(opts, :seg_opts, [])
+      [segwit_height: params.segwit_height, cache_bytes: 0] ++ Keyword.get(opts, :seg_opts, [])
 
     archive = Archive.open(kv, hot_dir, cold_dir, params.genesis, seg_opts)
 
@@ -694,69 +699,91 @@ defmodule Exnode.BulkIBD do
     total_outputs = p1.next.out
     total_blocks = p1.next.block
     conc = phase2a_concurrency(cfg.workers, cfg.spend_ranges, cfg.undo_buckets)
+    use_lz4 = if KV.compression() == :lz4, do: 1, else: 0
+    aborted = :atomics.new(1, [])
 
     worker_fun = fn b ->
-      tag = pad3(b)
-      tx_in = Path.join(dirs.spools, "tx_#{tag}.bin")
-      in_in = Path.join(dirs.spools, "in_#{tag}.bin")
-      tx_sorted = Path.join(dirs.tx_sorted, "tx_#{tag}.bin")
-      tx_sst = Path.join(dirs.ssts, "tx_#{tag}.sst")
+      if :atomics.get(aborted, 1) == 1 do
+        {:error, :aborted}
+      else
+        tag = pad3(b)
+        tx_in = Path.join(dirs.spools, "tx_#{tag}.bin")
+        in_in = Path.join(dirs.spools, "in_#{tag}.bin")
+        tx_sst = Path.join(dirs.ssts, "tx_#{tag}.sst")
 
-      with {:ok, n_txs, n_ins, dups} <-
-             Native.join_bucket(
+        case Native.join_bucket(
                b,
                tx_in,
                in_in,
-               tx_sorted,
+               tx_sst,
                dirs.spends_raw,
                dirs.undo_raw,
                total_outputs,
                cfg.spend_ranges,
                total_blocks,
-               cfg.undo_buckets
-             ),
-           {:ok, sst_count} <- KV.write_sst_from_txindex_file(tx_sorted, tx_sst) do
-        File.rm(tx_in)
-        File.rm(in_in)
-        File.rm(tx_sorted)
+               cfg.undo_buckets,
+               use_lz4
+             ) do
+          {:ok, n_txs, n_ins, dups} ->
+            File.rm(tx_in)
+            File.rm(in_in)
 
-        {:ok,
-         %{bucket: b, txs: n_txs, inputs: n_ins, dups: dups, sst: if(sst_count > 0, do: tx_sst)}}
+            {:ok,
+             %{bucket: b, txs: n_txs, inputs: n_ins, dups: dups, sst: if(n_txs > 0, do: tx_sst)}}
+
+          {:error, _} = err ->
+            :atomics.put(aborted, 1, 1)
+            err
+        end
       end
     end
 
     results =
       0..(cfg.buckets - 1)
-      |> Task.async_stream(worker_fun, max_concurrency: conc, ordered: true, timeout: :infinity)
-      |> Enum.reduce_while({:ok, %{txs: 0, inputs: 0, dups: [], tx_ssts: []}}, fn
+      |> Task.async_stream(worker_fun, max_concurrency: conc, ordered: false, timeout: :infinity)
+      |> Enum.reduce({:ok, %{txs: 0, inputs: 0, dups: [], tx_ssts: %{}}}, fn
         {:ok, {:ok, r}}, {:ok, acc} ->
-          ssts = if r.sst, do: [r.sst | acc.tx_ssts], else: acc.tx_ssts
+          ssts = if r.sst, do: Map.put(acc.tx_ssts, r.bucket, r.sst), else: acc.tx_ssts
 
-          {:cont,
-           {:ok,
-            %{
-              acc
-              | txs: acc.txs + r.txs,
-                inputs: acc.inputs + r.inputs,
-                dups: r.dups ++ acc.dups,
-                tx_ssts: ssts
-            }}}
+          {:ok,
+           %{
+             acc
+             | txs: acc.txs + r.txs,
+               inputs: acc.inputs + r.inputs,
+               dups: r.dups ++ acc.dups,
+               tx_ssts: ssts
+           }}
 
-        {:ok, {:error, reason}}, _acc ->
-          {:halt, {:error, reason}}
+        # A worker that saw the abort flag: the worker that set it reports the
+        # real cause, possibly later (results arrive in completion order).
+        {:ok, {:error, :aborted}}, acc ->
+          acc
 
-        {:exit, reason}, _acc ->
-          {:halt, {:error, {:phase2a_worker_exit, reason}}}
+        {:ok, {:error, reason}}, {:ok, _} ->
+          :atomics.put(aborted, 1, 1)
+          {:error, reason}
+
+        {:exit, reason}, {:ok, _} ->
+          :atomics.put(aborted, 1, 1)
+          {:error, {:phase2a_worker_exit, reason}}
+
+        _, {:error, _} = err ->
+          err
       end)
 
     case results do
       {:ok, acc} ->
+        ordered_ssts =
+          acc.tx_ssts
+          |> Enum.sort_by(&elem(&1, 0))
+          |> Enum.map(&elem(&1, 1))
+
         {:ok,
          %{
            txs: acc.txs,
            inputs: acc.inputs,
            dups: acc.dups,
-           tx_ssts: Enum.reverse(acc.tx_ssts),
+           tx_ssts: ordered_ssts,
            elapsed_ms: System.monotonic_time(:millisecond) - t0
          }}
 
@@ -769,72 +796,103 @@ defmodule Exnode.BulkIBD do
 
   defp run_phase2b(_p1, _p2a, cfg, dirs) do
     t0 = System.monotonic_time(:millisecond)
+    use_lz4 = if KV.compression() == :lz4, do: 1, else: 0
+    aborted = :atomics.new(1, [])
 
     spend_jobs =
-      for r <- 0..(cfg.spend_ranges - 1) do
+      for r <- (cfg.spend_ranges - 1)..0//-1 do
         {:spend, r}
       end
 
+    # Schedule late (heaviest) undo buckets first with `ordered: false` so no
+    # heavy bucket becomes a single-core tail straggler.
     undo_jobs =
-      for u <- 0..(cfg.undo_buckets - 1) do
+      for u <- (cfg.undo_buckets - 1)..0//-1 do
         {:undo, u}
       end
 
-    worker_fun = fn
-      {:spend, r} ->
-        tag = pad3(r)
-        pattern = Path.join(dirs.spends_raw, "sp_r#{tag}_b*.bin")
-        in_files = Path.wildcard(pattern) |> Enum.sort()
-        sp_sorted = Path.join(dirs.spends_sorted, "sp_#{tag}.bin")
-        sp_sst = Path.join(dirs.ssts, "sp_#{tag}.sst")
+    worker_fun = fn job ->
+      if :atomics.get(aborted, 1) == 1 do
+        {:error, :aborted}
+      else
+        res =
+          case job do
+            {:spend, r} ->
+              tag = pad3(r)
+              pattern = Path.join(dirs.spends_raw, "sp_r#{tag}_b*.bin")
+              in_files = Path.wildcard(pattern) |> Enum.sort()
+              sp_sst = Path.join(dirs.ssts, "sp_#{tag}.sst")
 
-        with {:ok, count} <- Native.sort_spends_range(in_files, sp_sorted),
-             {:ok, sst_count} <- KV.write_sst_from_spends_file(sp_sorted, sp_sst) do
-          Enum.each(in_files, &File.rm/1)
-          File.rm(sp_sorted)
-          {:ok, {:spend, r, count, if(sst_count > 0, do: sp_sst)}}
-        end
+              with {:ok, count} <- Native.sort_spends_range(in_files, sp_sst, use_lz4) do
+                Enum.each(in_files, &File.rm/1)
+                {:ok, {:spend, r, count, if(count > 0, do: sp_sst)}}
+              end
 
-      {:undo, u} ->
-        tag = pad3(u)
-        pattern = Path.join(dirs.undo_raw, "un_r#{tag}_b*.bin")
-        in_files = Path.wildcard(pattern) |> Enum.sort()
-        un_sorted = Path.join(dirs.undo_sorted, "un_#{tag}.bin")
+            {:undo, u} ->
+              tag = pad3(u)
+              pattern = Path.join(dirs.undo_raw, "un_r#{tag}_b*.bin")
+              in_files = Path.wildcard(pattern) |> Enum.sort()
+              un_sorted = Path.join(dirs.undo_sorted, "un_#{tag}.bin")
 
-        with {:ok, n_blocks} <- Native.sort_undo_bucket(in_files, un_sorted) do
-          Enum.each(in_files, &File.rm/1)
-          {:ok, {:undo, u, n_blocks, un_sorted}}
-        end
+              with {:ok, n_blocks} <- Native.sort_undo_bucket(in_files, un_sorted) do
+                Enum.each(in_files, &File.rm/1)
+                {:ok, {:undo, u, n_blocks, un_sorted}}
+              end
+          end
+
+        if match?({:error, _}, res), do: :atomics.put(aborted, 1, 1)
+        res
+      end
     end
 
     results =
-      (spend_jobs ++ undo_jobs)
+      (undo_jobs ++ spend_jobs)
       |> Task.async_stream(worker_fun,
         max_concurrency: cfg.workers,
-        ordered: true,
+        ordered: false,
         timeout: :infinity
       )
-      |> Enum.reduce_while({:ok, %{sp_ssts: [], undo_files: []}}, fn
-        {:ok, {:ok, {:spend, _r, _count, sst}}}, {:ok, acc} ->
-          ssts = if sst, do: [sst | acc.sp_ssts], else: acc.sp_ssts
-          {:cont, {:ok, %{acc | sp_ssts: ssts}}}
+      |> Enum.reduce({:ok, %{sp_ssts: %{}, undo_files: %{}}}, fn
+        {:ok, {:ok, {:spend, r, _count, sst}}}, {:ok, acc} ->
+          ssts = if sst, do: Map.put(acc.sp_ssts, r, sst), else: acc.sp_ssts
+          {:ok, %{acc | sp_ssts: ssts}}
 
-        {:ok, {:ok, {:undo, _u, _n, path}}}, {:ok, acc} ->
-          {:cont, {:ok, %{acc | undo_files: [path | acc.undo_files]}}}
+        {:ok, {:ok, {:undo, u, _n, path}}}, {:ok, acc} ->
+          {:ok, %{acc | undo_files: Map.put(acc.undo_files, u, path)}}
 
-        {:ok, {:error, reason}}, _acc ->
-          {:halt, {:error, reason}}
+        # A worker that saw the abort flag: the worker that set it reports the
+        # real cause, possibly later (results arrive in completion order).
+        {:ok, {:error, :aborted}}, acc ->
+          acc
 
-        {:exit, reason}, _acc ->
-          {:halt, {:error, {:phase2b_worker_exit, reason}}}
+        {:ok, {:error, reason}}, {:ok, _} ->
+          :atomics.put(aborted, 1, 1)
+          {:error, reason}
+
+        {:exit, reason}, {:ok, _} ->
+          :atomics.put(aborted, 1, 1)
+          {:error, {:phase2b_worker_exit, reason}}
+
+        _, {:error, _} = err ->
+          err
       end)
 
     case results do
       {:ok, acc} ->
+        ordered_sp_ssts =
+          acc.sp_ssts
+          |> Enum.sort_by(&elem(&1, 0))
+          |> Enum.map(&elem(&1, 1))
+
+        ordered_undo =
+          acc.undo_files
+          |> Enum.sort_by(&elem(&1, 0))
+          |> Enum.map(&elem(&1, 1))
+
         {:ok,
          %{
-           sp_ssts: Enum.reverse(acc.sp_ssts),
-           undo_files: Enum.reverse(acc.undo_files),
+           sp_ssts: ordered_sp_ssts,
+           undo_files: ordered_undo,
            elapsed_ms: System.monotonic_time(:millisecond) - t0
          }}
 
