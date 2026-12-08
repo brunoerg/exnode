@@ -64,6 +64,15 @@ defmodule Exnode.BulkIBD.Native do
   def sort_undo_bucket(in_paths, out_undo_path),
     do: sort_undo_bucket_nif(in_paths, out_undo_path)
 
+  def sst_writer_open(path, with_bloom, use_lz4),
+    do: sst_writer_open_nif(path, with_bloom, use_lz4)
+
+  def sst_writer_put_batch(writer, packed_kv_bin),
+    do: sst_writer_put_batch_nif(writer, packed_kv_bin)
+
+  def sst_writer_finish(writer),
+    do: sst_writer_finish_nif(writer)
+
   # --- NIF stubs --------------------------------------------------------------
 
   defp spool_open_nif(_dir, _num_buckets), do: :erlang.nif_error(:nif_not_loaded)
@@ -92,5 +101,14 @@ defmodule Exnode.BulkIBD.Native do
     do: :erlang.nif_error(:nif_not_loaded)
 
   defp sort_undo_bucket_nif(_in_paths, _out_undo_path),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  defp sst_writer_open_nif(_path, _with_bloom, _use_lz4),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  defp sst_writer_put_batch_nif(_writer, _packed_kv_bin),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  defp sst_writer_finish_nif(_writer),
     do: :erlang.nif_error(:nif_not_loaded)
 end

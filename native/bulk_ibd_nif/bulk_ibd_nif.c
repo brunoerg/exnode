@@ -99,6 +99,7 @@ typedef struct {
 } spool_writer_t;
 
 static ErlNifResourceType *spool_writer_type;
+static ErlNifResourceType *sst_writer_type;
 
 static ERL_NIF_TERM atom_ok;
 static ERL_NIF_TERM atom_error;
@@ -1150,11 +1151,104 @@ static ERL_NIF_TERM nif_sort_undo_bucket(ErlNifEnv *env, int argc, const ERL_NIF
     return enif_make_tuple2(env, atom_ok, enif_make_uint64(env, n_blocks));
 }
 
+/* --- Streaming C++ SstFileWriter NIF resource (for :blocks & :headers) ------ */
+
+typedef struct {
+    bulk_sst_writer_t *w;
+    int closed;
+} sst_writer_res_t;
+
+static void sst_writer_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    sst_writer_res_t *r = (sst_writer_res_t *)obj;
+    if (!r->closed && r->w) {
+        r->closed = 1;
+        bulk_sst_abort(r->w);
+        r->w = NULL;
+    }
+}
+
+/* sst_writer_open_nif(path, with_bloom, use_lz4) -> {:ok, ref} | {:error, :io_error} */
+static ERL_NIF_TERM nif_sst_writer_open(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    char path[1024];
+    unsigned int with_bloom, use_lz4;
+    if (!get_path_cstr(env, argv[0], path, sizeof(path)) ||
+        !enif_get_uint(env, argv[1], &with_bloom) ||
+        !enif_get_uint(env, argv[2], &use_lz4))
+        return enif_make_badarg(env);
+
+    bulk_sst_writer_t *w = bulk_sst_open(path, with_bloom ? 1 : 0, use_lz4 ? 1 : 0);
+    if (!w) return make_err(env, atom_io_error);
+
+    sst_writer_res_t *r = enif_alloc_resource(sst_writer_type, sizeof(sst_writer_res_t));
+    if (!r) {
+        bulk_sst_abort(w);
+        return make_err(env, atom_oom);
+    }
+    r->w = w;
+    r->closed = 0;
+
+    ERL_NIF_TERM term = enif_make_resource(env, r);
+    enif_release_resource(r);
+    return enif_make_tuple2(env, atom_ok, term);
+}
+
+/* sst_writer_put_batch_nif(ref, packed_kv_bin) -> :ok | {:error, :io_error}
+ * packed_kv_bin: repeated <<klen::32, key::klen, vlen::32, val::vlen>> in
+ * strictly ascending key order. */
+static ERL_NIF_TERM nif_sst_writer_put_batch(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    sst_writer_res_t *r;
+    ErlNifBinary bin;
+    if (!enif_get_resource(env, argv[0], sst_writer_type, (void **)&r) ||
+        r->closed || !r->w ||
+        !enif_inspect_binary(env, argv[1], &bin))
+        return enif_make_badarg(env);
+
+    size_t off = 0;
+    while (off < bin.size) {
+        if (bin.size - off < 8u) return enif_make_badarg(env);
+        uint32_t klen = be32(bin.data + off);
+        off += 4u;
+        if (bin.size - off < (size_t)klen + 4u) return enif_make_badarg(env);
+        const uint8_t *kptr = bin.data + off;
+        off += (size_t)klen;
+        uint32_t vlen = be32(bin.data + off);
+        off += 4u;
+        if (bin.size - off < (size_t)vlen) return enif_make_badarg(env);
+        const uint8_t *vptr = bin.data + off;
+        off += (size_t)vlen;
+
+        if (!bulk_sst_put(r->w, kptr, klen, vptr, vlen)) {
+            return make_err(env, atom_io_error);
+        }
+    }
+
+    return atom_ok;
+}
+
+/* sst_writer_finish_nif(ref) -> :ok | {:error, :io_error} */
+static ERL_NIF_TERM nif_sst_writer_finish(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    sst_writer_res_t *r;
+    if (!enif_get_resource(env, argv[0], sst_writer_type, (void **)&r))
+        return enif_make_badarg(env);
+    if (r->closed || !r->w) return atom_ok;
+    r->closed = 1;
+    bulk_sst_writer_t *w = r->w;
+    r->w = NULL;
+    return bulk_sst_finish(w) ? atom_ok : make_err(env, atom_io_error);
+}
+
 static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {
     (void)priv; (void)info;
     spool_writer_type = enif_open_resource_type(
         env, NULL, "exnode_bulk_spool_writer", spool_writer_dtor, ERL_NIF_RT_CREATE, NULL);
     if (!spool_writer_type) return 1;
+    sst_writer_type = enif_open_resource_type(
+        env, NULL, "exnode_bulk_sst_writer", sst_writer_dtor, ERL_NIF_RT_CREATE, NULL);
+    if (!sst_writer_type) return 1;
     atom_ok = enif_make_atom(env, "ok");
     atom_error = enif_make_atom(env, "error");
     atom_missing_input = enif_make_atom(env, "missing_input");
@@ -1172,6 +1266,9 @@ static ErlNifFunc funcs[] = {
     {"join_bucket_nif", 11, nif_join_bucket, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"sort_spends_range_nif", 3, nif_sort_spends_range, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"sort_undo_bucket_nif", 2, nif_sort_undo_bucket, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"sst_writer_open_nif", 3, nif_sst_writer_open, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"sst_writer_put_batch_nif", 2, nif_sst_writer_put_batch, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"sst_writer_finish_nif", 1, nif_sst_writer_finish, ERL_NIF_DIRTY_JOB_CPU_BOUND},
 };
 
 ERL_NIF_INIT(Elixir.Exnode.BulkIBD.Native, funcs, load, NULL, NULL, NULL)
