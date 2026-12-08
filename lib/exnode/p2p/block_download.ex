@@ -213,8 +213,13 @@ defmodule Exnode.P2P.BlockDownload do
        checking: %{},
        monitors: %{},
        stall_ms: @stall_default_ms,
+       max_stall_ms: Keyword.get(opts, :max_stall_ms, @stall_max_ms),
        # Core m_stalling_since: peer => monotonic ms it was found stalling.
        stalling_since: %{},
+       # Optional BulkIBD hedged head-of-line re-requesting (nil = disabled).
+       hedge_after_ms: Keyword.get(opts, :hedge_after_ms),
+       hedged: %{},
+       hedge_losses: %{},
        # Peers registered as preferred for download (Core m_num_preferred_download_peers).
        preferred: MapSet.new(),
        cursors: %{},
@@ -452,8 +457,10 @@ defmodule Exnode.P2P.BlockDownload do
       # Another peer's request, delivered and held: it would otherwise sit in
       # that peer's slots and budget until its download timeout.
       %{^hash => %{state: :requested, peer: owner}} when ok? ->
+        was_hedged? = Map.has_key?(st.hedged, hash)
         st = release(st, hash)
         st = %{st | stalling_since: Map.delete(st.stalling_since, owner)}
+        st = maybe_evict_hedge_loser(st, owner, was_hedged?)
         {:noreply, st |> count(%{released_delivered: 1}) |> maybe_wake()}
 
       _ ->
@@ -571,6 +578,10 @@ defmodule Exnode.P2P.BlockDownload do
   defp walk(st, idx, peer, best, tip_e, free, mine) do
     fork = HeaderIndex.last_common_ancestor(idx, tip_e, best)
     window_end = min(best.height, fork.height + st.window)
+    now = now_ms(st)
+
+    {hedge_hashes, st} = pick_hedged_head(st, peer, fork.height, free, now)
+    free_normal = free - length(hedge_hashes)
 
     # The cursor, if still on this peer's best chain and above the fork.
     start =
@@ -597,7 +608,10 @@ defmodule Exnode.P2P.BlockDownload do
       first_missing: nil
     }
 
-    acc = walk_chunks(st, idx, best, start + 1, window_end, free, acc)
+    acc =
+      if free_normal > 0,
+        do: walk_chunks(st, idx, best, start + 1, window_end, free_normal, acc),
+        else: acc
 
     st =
       case acc.cursor do
@@ -606,7 +620,6 @@ defmodule Exnode.P2P.BlockDownload do
       end
 
     pick = Enum.reverse(acc.picks)
-    now = now_ms(st)
     est = st.estimate
 
     in_flight =
@@ -622,9 +635,11 @@ defmodule Exnode.P2P.BlockDownload do
 
     per_peer = Map.put(st.per_peer, peer, Enum.reduce(pick, mine, &MapSet.put(&2, &1.hash)))
 
+    total_picked = length(hedge_hashes) + length(pick)
+
     stalling_since =
       case stall_decision(
-             pick != [],
+             total_picked > 0,
              window_end < best.height,
              MapSet.size(mine) == 0,
              acc.waiting_for,
@@ -636,7 +651,7 @@ defmodule Exnode.P2P.BlockDownload do
 
     # Nothing (or less than it could take) to request now: wake it when that changes.
     waiting =
-      if length(pick) < free,
+      if total_picked < free,
         do: Map.put_new(st.waiting, peer, now),
         else: Map.delete(st.waiting, peer)
 
@@ -652,11 +667,56 @@ defmodule Exnode.P2P.BlockDownload do
       |> count(%{
         probes: acc.probes,
         budget_gated: acc.gated,
-        empty: if(pick == [], do: 1, else: 0)
+        empty: if(total_picked == 0, do: 1, else: 0)
       })
-      |> refill_delay(peer, pick != [], now)
+      |> refill_delay(peer, total_picked > 0, now)
 
-    {Enum.map(pick, & &1.hash), st}
+    {hedge_hashes ++ Enum.map(pick, & &1.hash), st}
+  end
+
+  defp pick_hedged_head(%{hedge_after_ms: nil} = st, _peer, _fork_h, _free, _now), do: {[], st}
+
+  defp pick_hedged_head(st, peer, fork_h, free, now) do
+    max_h = fork_h + 32
+    max_take = min(free, 4)
+
+    stuck =
+      for {hash, %{state: :requested, peer: owner, height: h, since: since}} <- st.in_flight,
+          owner != peer,
+          h > fork_h and h <= max_h,
+          now - since >= st.hedge_after_ms,
+          hedgers = Map.get(st.hedged, hash, MapSet.new()),
+          MapSet.size(hedgers) < 2,
+          not MapSet.member?(hedgers, peer) do
+        {h, hash}
+      end
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.take(max_take)
+      |> Enum.map(&elem(&1, 1))
+
+    if stuck == [] do
+      {[], st}
+    else
+      hedged =
+        Enum.reduce(stuck, st.hedged, fn hash, acc ->
+          Map.update(acc, hash, MapSet.new([peer]), &MapSet.put(&1, peer))
+        end)
+
+      {stuck, st |> Map.put(:hedged, hedged) |> count(%{hedged: length(stuck)})}
+    end
+  end
+
+  defp maybe_evict_hedge_loser(st, _owner, false), do: st
+
+  defp maybe_evict_hedge_loser(st, owner, true) do
+    losses = Map.get(st.hedge_losses, owner, 0) + 1
+
+    if losses >= 4 and Map.has_key?(st.per_peer, owner) do
+      send(owner, {:disconnect, :block_stalling})
+      st |> drop_peer(owner) |> count(%{hedge_evicted: 1})
+    else
+      %{st | hedge_losses: Map.put(st.hedge_losses, owner, losses)}
+    end
   end
 
   # Walks heights `from..to` of `best`'s chain in chunks of `free` entries
@@ -782,7 +842,8 @@ defmodule Exnode.P2P.BlockDownload do
           | in_flight: in_flight,
             bytes: st.bytes - r.bytes,
             per_peer: delete_in(st.per_peer, r.peer, hash),
-            checking: delete_in(st.checking, r.peer, hash)
+            checking: delete_in(st.checking, r.peer, hash),
+            hedged: Map.delete(st.hedged, hash)
         }
     end
   end
@@ -803,19 +864,33 @@ defmodule Exnode.P2P.BlockDownload do
 
   defp tick(st) do
     now = now_ms(st)
-    st |> check_stalling(now) |> check_timeouts(now)
+    st |> check_stalling(now) |> check_timeouts(now) |> maybe_wake_for_hedge(now)
+  end
+
+  defp maybe_wake_for_hedge(%{hedge_after_ms: nil} = st, _now), do: st
+  defp maybe_wake_for_hedge(st, _now) when map_size(st.waiting) == 0, do: st
+
+  defp maybe_wake_for_hedge(st, now) do
+    if Enum.any?(st.in_flight, fn {hash, r} ->
+         r.state == :requested and now - r.since >= st.hedge_after_ms and
+           MapSet.size(Map.get(st.hedged, hash, MapSet.new())) < 2
+       end) do
+      maybe_wake(st)
+    else
+      st
+    end
   end
 
   defp now_ms(st), do: Clock.mono(st.clock, :millisecond)
 
   # Core SendMessages: a peer marked stalling for longer than the stall
-  # timeout is disconnected, and the timeout doubles (up to 64 s).
+  # timeout is disconnected, and the timeout doubles (up to max_stall_ms).
   defp check_stalling(st, now) do
     Enum.reduce(st.stalling_since, st, fn {staller, since}, st ->
       if now - since > st.stall_ms and Map.has_key?(st.stalling_since, staller) do
         send(staller, {:disconnect, :block_stalling})
         st = drop_peer(st, staller) |> count(%{stallers: 1})
-        maybe_wake(%{st | stall_ms: min(st.stall_ms * 2, @stall_max_ms)})
+        maybe_wake(%{st | stall_ms: min(st.stall_ms * 2, st.max_stall_ms)})
       else
         st
       end
@@ -877,7 +952,15 @@ defmodule Exnode.P2P.BlockDownload do
     st = Enum.reduce(hashes, %{st | per_peer: per_peer, checking: checking_m}, &release(&2, &1))
     n = length(hashes)
 
-    %{st | stalling_since: Map.delete(st.stalling_since, peer)}
+    hedged =
+      Map.new(st.hedged, fn {h, set} -> {h, MapSet.delete(set, peer)} end)
+
+    %{
+      st
+      | stalling_since: Map.delete(st.stalling_since, peer),
+        hedged: hedged,
+        hedge_losses: Map.delete(st.hedge_losses, peer)
+    }
     |> count(if n > 0, do: %{released_peer: n}, else: %{})
   end
 end

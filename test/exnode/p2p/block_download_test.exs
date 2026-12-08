@@ -127,4 +127,55 @@ defmodule Exnode.P2P.BlockDownloadTest do
     # The window ends at 1,024 above the fork: 24 blocks left, 16 picked.
     assert heights(entries, picked) == Enum.to_list(1_001..1_016)
   end
+
+  test "hedge_after_ms re-requests stuck head blocks from fast peers and evicts repeated losers" do
+    {idx, entries} = chain(100)
+    clock = Exnode.Clock.new()
+    {:ok, headers} = StubHeaders.start_link(idx)
+    {:ok, chain} = StubChain.start_link({self(), hd(entries), MapSet.new()})
+
+    {:ok, bd} =
+      BlockDownload.start_link(
+        headers: headers,
+        chain: chain,
+        params: %{pow_target_spacing: 600},
+        clock: clock,
+        hedge_after_ms: 1_500,
+        max_stall_ms: 4_000
+      )
+
+    best = List.last(entries)
+    test_pid = self()
+
+    slow =
+      spawn(fn ->
+        receive do
+          {:disconnect, reason} -> send(test_pid, {:slow_disconnected, reason})
+        end
+      end)
+
+    fast = spawn(fn -> Process.sleep(:infinity) end)
+
+    # Slow peer grabs head blocks 1..16
+    slow_picks = BlockDownload.request(bd, slow, best.hash)
+    assert heights(entries, slow_picks) == Enum.to_list(1..16)
+
+    # Before 1.5s, fast peer gets normal blocks 17..32 (no hedging yet)
+    fast_early = BlockDownload.request(bd, fast, best.hash)
+    assert heights(entries, fast_early) == Enum.to_list(17..32)
+
+    # Advance clock by 2 seconds: slow peer's head blocks 1..4 are now eligible for hedging
+    Exnode.Clock.advance(clock, 2)
+    fast2 = spawn(fn -> Process.sleep(:infinity) end)
+    hedged_picks = BlockDownload.request(bd, fast2, best.hash)
+    assert Enum.take(heights(entries, hedged_picks), 4) == [1, 2, 3, 4]
+
+    # Fast2 delivers all 4 hedged blocks -> releases them from slow peer and evicts slow peer after 4 losses
+    for h <- Enum.take(hedged_picks, 4) do
+      assert BlockDownload.received(bd, fast2, h, 1000) == true
+      BlockDownload.checked(bd, fast2, h, true)
+    end
+
+    assert_receive {:slow_disconnected, :block_stalling}, 1_000
+  end
 end
