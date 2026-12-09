@@ -128,6 +128,296 @@ defmodule Exnode.Validation.Connect do
     end
   end
 
+  @doc """
+  Milestone state-reconstruction path for an already-authenticated historical
+  block. Produces the exact same `spent` (`[output_id]`), `n_outputs`, and
+  `delta` (`%{created, spent, txids}`) as `connect_block/6` so the resulting
+  canonical archive and overlay are byte-identical, while bypassing:
+
+  * BIP30 pre-connect scan (actual duplicate txids are still handled in `Archive.append/5`)
+  * `:spends` double-spend lookups, `:locs` lookups, and `:outputs` segment `pread`s
+  * coinbase maturity, value/fee/subsidy checks, BIP68 sequence locks, sigops, and scripts
+
+  Fails closed (`{:error, {:consensus, "bad-txns-inputs-missingorspent"}}`) if
+  any input cannot be resolved to a valid existing `output_id` or attempts an
+  intra-block double-spend.
+  """
+  def reconstruct_block(
+        %Archive{} = a,
+        %Block{} = block,
+        %Index.Entry{} = _entry,
+        %ChainParams{} = _p,
+        %Index{} = _idx,
+        opts \\ []
+      ) do
+    base_out =
+      Keyword.get_lazy(opts, :base_out, fn -> elem(Archive.base_ids(a, block.header.hash), 0) end)
+
+    view = Keyword.get(opts, :view, [])
+    committed_ids = Keyword.get(opts, :committed_ids)
+    compact_txs = Keyword.get(opts, :compact_txs)
+
+    prefetch_ids =
+      timed(:perf_resolve_us, fn ->
+        ops =
+          if is_binary(compact_txs),
+            do: input_ops_from_compact(compact_txs),
+            else: for(tx <- tl(block.txs), i <- tx.inputs, do: {i.prev_hash, i.prev_index})
+
+        Archive.labeled(:milestone_ids, fn -> resolve_view_ids(a, ops, view, committed_ids) end)
+      end)
+
+    result =
+      timed(:perf_v_txloop_us, fn ->
+        if is_binary(compact_txs) do
+          reconstruct_compact_txs(compact_txs, base_out, prefetch_ids)
+        else
+          reconstruct_block_txs(block.txs, base_out, prefetch_ids)
+        end
+      end)
+
+    with {:ok, local, ext_spent, spent, next_out, txids} <- result do
+      {:ok,
+       %{
+         spent: Enum.reverse(spent),
+         fees: nil,
+         sigops: nil,
+         scripts_checked: false,
+         checks: nil,
+         flags: nil,
+         n_outputs: next_out - base_out,
+         validation_mode: :milestone,
+         delta: %{
+           id_only: true,
+           created: local,
+           spent: ext_spent,
+           txids: txids
+         }
+       }}
+    end
+  end
+
+  defp reconstruct_block_txs([cb | rest], base_out, prefetch_ids) do
+    {local, ext_spent} = mark_coinbase_inputs_local(cb.inputs, %{}, [])
+    {local, next_out} = add_output_ids(cb.outputs, 0, cb.txid, local, base_out)
+    txids = %{cb.txid => true}
+    reconstruct_txs(rest, local, ext_spent, [], next_out, txids, prefetch_ids)
+  end
+
+  defp mark_coinbase_inputs_local([], local, ext_spent), do: {local, ext_spent}
+
+  defp mark_coinbase_inputs_local([i | rest], local, ext_spent) do
+    key = {i.prev_hash, i.prev_index}
+    mark_coinbase_inputs_local(rest, Map.put(local, key, :spent), [key | ext_spent])
+  end
+
+  defp reconstruct_txs([], local, ext_spent, spent, next_out, txids, _prefetch_ids),
+    do: {:ok, local, ext_spent, spent, next_out, txids}
+
+  defp reconstruct_txs([tx | rest], local, ext_spent, spent, next_out, txids, prefetch_ids) do
+    case consume_tx_inputs_local(tx.inputs, local, ext_spent, spent, prefetch_ids) do
+      {:ok, local, ext_spent, spent} ->
+        {local, next_out} = add_output_ids(tx.outputs, 0, tx.txid, local, next_out)
+
+        reconstruct_txs(
+          rest,
+          local,
+          ext_spent,
+          spent,
+          next_out,
+          Map.put(txids, tx.txid, true),
+          prefetch_ids
+        )
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp consume_tx_inputs_local([], local, ext_spent, spent, _prefetch_ids),
+    do: {:ok, local, ext_spent, spent}
+
+  defp consume_tx_inputs_local([i | rest], local, ext_spent, spent, prefetch_ids) do
+    key = {i.prev_hash, i.prev_index}
+
+    case local do
+      %{^key => :spent} ->
+        {:error, {:consensus, "bad-txns-inputs-missingorspent"}}
+
+      %{^key => id} ->
+        # Intra-block spend: mark spent locally; only mask in overlay if an
+        # earlier block also held this outpoint (synthetic BIP30 repeat).
+        ext_spent =
+          if is_integer(Map.get(prefetch_ids, key)), do: [key | ext_spent], else: ext_spent
+
+        consume_tx_inputs_local(
+          rest,
+          %{local | key => :spent},
+          ext_spent,
+          [id | spent],
+          prefetch_ids
+        )
+
+      _ ->
+        case Map.get(prefetch_ids, key) do
+          id when is_integer(id) ->
+            consume_tx_inputs_local(
+              rest,
+              Map.put(local, key, :spent),
+              [key | ext_spent],
+              [id | spent],
+              prefetch_ids
+            )
+
+          _ ->
+            {:error, {:consensus, "bad-txns-inputs-missingorspent"}}
+        end
+    end
+  end
+
+  defp add_output_ids([], _vout, _txid, local, id), do: {local, id}
+
+  defp add_output_ids([o | rest], vout, txid, local, id) do
+    local =
+      if Script.unspendable?(o.script_pubkey) do
+        local
+      else
+        Map.put(local, {txid, vout}, id)
+      end
+
+    add_output_ids(rest, vout + 1, txid, local, id + 1)
+  end
+
+  defp reconstruct_compact_txs(
+         <<cb_txid::binary-size(32), cb_nin::32, cb_nout::32, cb_nunsp::32, rest::binary>>,
+         base_out,
+         prefetch_ids
+       ) do
+    in_bytes = cb_nin * 36
+    unsp_bytes = cb_nunsp * 4
+
+    <<cb_ins::binary-size(in_bytes), cb_unsp::binary-size(unsp_bytes), txs_rest::binary>> = rest
+
+    {local, ext_spent} = mark_compact_cb_inputs(cb_ins, %{}, [])
+    {local, next_out} = add_compact_outputs(cb_txid, 0, cb_nout, cb_unsp, local, base_out)
+    txids = %{cb_txid => true}
+    reconstruct_compact_loop(txs_rest, local, ext_spent, [], next_out, txids, prefetch_ids)
+  end
+
+  defp mark_compact_cb_inputs(<<>>, local, ext_spent), do: {local, ext_spent}
+
+  defp mark_compact_cb_inputs(
+         <<prev_hash::binary-size(32), prev_index::32, rest::binary>>,
+         local,
+         ext_spent
+       ) do
+    key = {prev_hash, prev_index}
+    mark_compact_cb_inputs(rest, Map.put(local, key, :spent), [key | ext_spent])
+  end
+
+  defp reconstruct_compact_loop(<<>>, local, ext_spent, spent, next_out, txids, _prefetch_ids),
+    do: {:ok, local, ext_spent, spent, next_out, txids}
+
+  defp reconstruct_compact_loop(
+         <<txid::binary-size(32), nin::32, nout::32, nunsp::32, rest::binary>>,
+         local,
+         ext_spent,
+         spent,
+         next_out,
+         txids,
+         prefetch_ids
+       ) do
+    in_bytes = nin * 36
+    unsp_bytes = nunsp * 4
+    <<ins_bin::binary-size(in_bytes), unsp_bin::binary-size(unsp_bytes), txs_rest::binary>> = rest
+
+    case consume_compact_inputs(ins_bin, local, ext_spent, spent, prefetch_ids) do
+      {:ok, local, ext_spent, spent} ->
+        {local, next_out} = add_compact_outputs(txid, 0, nout, unsp_bin, local, next_out)
+
+        reconstruct_compact_loop(
+          txs_rest,
+          local,
+          ext_spent,
+          spent,
+          next_out,
+          Map.put(txids, txid, true),
+          prefetch_ids
+        )
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp consume_compact_inputs(<<>>, local, ext_spent, spent, _prefetch_ids),
+    do: {:ok, local, ext_spent, spent}
+
+  defp consume_compact_inputs(
+         <<prev_hash::binary-size(32), prev_index::32, rest::binary>>,
+         local,
+         ext_spent,
+         spent,
+         prefetch_ids
+       ) do
+    key = {prev_hash, prev_index}
+
+    case local do
+      %{^key => :spent} ->
+        {:error, {:consensus, "bad-txns-inputs-missingorspent"}}
+
+      %{^key => id} ->
+        ext_spent =
+          if is_integer(Map.get(prefetch_ids, key)), do: [key | ext_spent], else: ext_spent
+
+        consume_compact_inputs(
+          rest,
+          %{local | key => :spent},
+          ext_spent,
+          [id | spent],
+          prefetch_ids
+        )
+
+      _ ->
+        case Map.get(prefetch_ids, key) do
+          id when is_integer(id) ->
+            consume_compact_inputs(
+              rest,
+              Map.put(local, key, :spent),
+              [key | ext_spent],
+              [id | spent],
+              prefetch_ids
+            )
+
+          _ ->
+            {:error, {:consensus, "bad-txns-inputs-missingorspent"}}
+        end
+    end
+  end
+
+  # Fast path when a tx has zero unspendable outputs (95%+ of all Bitcoin txs).
+  defp add_compact_outputs(_txid, vout, nout, <<>>, local, id) when vout == nout,
+    do: {local, id}
+
+  defp add_compact_outputs(txid, vout, nout, <<>>, local, id) do
+    add_compact_outputs(txid, vout + 1, nout, <<>>, Map.put(local, {txid, vout}, id), id + 1)
+  end
+
+  defp add_compact_outputs(
+         txid,
+         vout,
+         nout,
+         <<skip_vout::32, rest_unsp::binary>> = unsp,
+         local,
+         id
+       ) do
+    if vout == skip_vout do
+      add_compact_outputs(txid, vout + 1, nout, rest_unsp, local, id + 1)
+    else
+      add_compact_outputs(txid, vout + 1, nout, unsp, Map.put(local, {txid, vout}, id), id + 1)
+    end
+  end
+
   # The block-level checks after the per-tx loop, and the result.
   defp finish(result, block, height, p, scripts?, flags, base_out) do
     with {:ok, st} <- result do
@@ -154,6 +444,7 @@ defmodule Exnode.Validation.Connect do
              checks: if(scripts? == :defer, do: st.checks, else: nil),
              flags: flags,
              n_outputs: st.next_out - base_out,
+             validation_mode: :full,
              delta: %{
                created: st.overlay,
                spent: st.spent_in_block,
@@ -461,7 +752,61 @@ defmodule Exnode.Validation.Connect do
     Map.merge(known, Archive.resolve_many(a, rest, committed))
   end
 
+  @doc false
+  def resolve_view_ids(a, ops, deltas, committed_ids \\ nil)
+
+  def resolve_view_ids(a, ops, [], committed_ids),
+    do: Archive.resolve_output_ids(a, ops, committed_ids)
+
+  def resolve_view_ids(a, ops, deltas, committed_ids) do
+    {known, rest} =
+      Enum.reduce(ops, {%{}, []}, fn op, {k, r} ->
+        if is_map_key(k, op) do
+          {k, r}
+        else
+          case view_lookup_id(deltas, op) do
+            :unknown -> {k, [op | r]}
+            v -> {Map.put(k, op, v), r}
+          end
+        end
+      end)
+
+    Archive.count_labeled(:view, map_size(known))
+
+    case rest do
+      [] -> known
+      _ -> Map.merge(known, Archive.resolve_output_ids(a, rest, committed_ids))
+    end
+  end
+
+  defp view_lookup_id([], _op), do: :unknown
+
+  defp view_lookup_id([%{id_only: true, created: local, txids: txids} | ds], {txid, _} = op) do
+    case local do
+      %{^op => :spent} -> :missing
+      %{^op => id} -> id
+      _ -> if is_map_key(txids, txid), do: :missing, else: view_lookup_id(ds, op)
+    end
+  end
+
+  defp view_lookup_id([d | ds], {txid, _} = op) do
+    case d.created do
+      %{^op => %{output_id: id}} ->
+        id
+
+      _ ->
+        cond do
+          MapSet.member?(d.spent, op) -> :missing
+          MapSet.member?(d.txids, txid) -> :missing
+          true -> view_lookup_id(ds, op)
+        end
+    end
+  end
+
   defp view_lookup([], _op), do: :unknown
+
+  defp view_lookup([%{id_only: true} | _], _op),
+    do: raise(ArgumentError, "id_only delta cannot be queried in full validation mode")
 
   defp view_lookup([d | ds], {txid, _} = op) do
     case d.created do
@@ -584,6 +929,48 @@ defmodule Exnode.Validation.Connect do
       bip34_anc != nil and bip34_anc.hash == p.bip34_hash and
       entry.height < @bip34_implies_bip30_limit
   end
+
+  @doc "Input-only outpoints for milestone state reconstruction (no BIP30 scan)."
+  def input_ops(%Block{txs: [_cb | rest]}),
+    do: for(tx <- rest, i <- tx.inputs, do: {i.prev_hash, i.prev_index})
+
+  def input_ops(_), do: []
+
+  @doc false
+  def input_ops_from_compact(
+        <<_cb_txid::binary-size(32), cb_nin::32, _cb_nout::32, cb_nunsp::32, rest::binary>>
+      ) do
+    skip = cb_nin * 36 + cb_nunsp * 4
+    <<_::binary-size(skip), txs_rest::binary>> = rest
+    extract_compact_ops(txs_rest, [])
+  end
+
+  def input_ops_from_compact(_), do: []
+
+  defp extract_compact_ops(<<>>, acc), do: Enum.reverse(acc)
+
+  defp extract_compact_ops(
+         <<_txid::binary-size(32), nin::32, _nout::32, nunsp::32, rest::binary>>,
+         acc
+       ) do
+    in_bytes = nin * 36
+    unsp_bytes = nunsp * 4
+    <<ins_bin::binary-size(in_bytes), _::binary-size(unsp_bytes), txs_rest::binary>> = rest
+    extract_compact_ops(txs_rest, extract_tx_ops(ins_bin, acc))
+  end
+
+  defp extract_tx_ops(<<>>, acc), do: acc
+
+  defp extract_tx_ops(<<h::binary-size(32), v::32, rest::binary>>, acc),
+    do: extract_tx_ops(rest, [{h, v} | acc])
+
+  @doc false
+  def txids_from_shapes(bin), do: extract_shape_txids(bin, [])
+
+  defp extract_shape_txids(<<>>, acc), do: Enum.reverse(acc)
+
+  defp extract_shape_txids(<<txid::binary-size(32), _::64, rest::binary>>, acc),
+    do: extract_shape_txids(rest, [txid | acc])
 
   @doc "Every outpoint `connect_block/6` looks up for `block`: its inputs, then the BIP30 outputs."
   def lookup_ops(block, entry, prev, p, idx) do

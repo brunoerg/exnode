@@ -254,10 +254,20 @@ defmodule Exnode.P2P.CompactBlock do
   @doc "Core `IsBlockMutated`: merkle root, 64-byte txs without a coinbase, witness root."
   def mutated?(%Block{txs: txs} = b, check_witness_root) do
     cond do
-      BlockRules.check_merkle_root(b) != :ok -> true
-      txs == [] or not Tx.coinbase?(hd(txs)) -> Enum.any?(txs, &(Tx.base_size(&1) == 64))
-      BlockRules.check_witness_malleation(b, check_witness_root) != :ok -> true
-      true -> false
+      BlockRules.check_merkle_root(b) != :ok ->
+        true
+
+      txs == [] or not Tx.coinbase?(hd(txs)) ->
+        Enum.any?(txs, &(Tx.base_size(&1) == 64))
+
+      check_witness_root == :skip_witness ->
+        false
+
+      BlockRules.check_witness_malleation(b, check_witness_root) != :ok ->
+        true
+
+      true ->
+        false
     end
   end
 end

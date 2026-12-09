@@ -161,7 +161,7 @@ defmodule Exnode.P2P.Peer.Serving do
 
     with id when id != nil <- Archive.block_id(reader, hash),
          true <- Archive.on_chain?(reader, id),
-         true <- Archive.witness_pruned(reader) < 0 or not Archive.witness_pruned?(reader, id) do
+         true <- not Archive.witness_pruned?(reader, id) do
       e = HeaderIndex.lookup(Headers.index(data.node.headers), hash)
       {:ok, reader, id, e.height}
     else

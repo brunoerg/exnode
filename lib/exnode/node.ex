@@ -258,6 +258,11 @@ defmodule Exnode.Node do
 
   @impl true
   def init(opts) do
+    if Keyword.get(opts, :milestone_skip_witness, false) and Keyword.get(opts, :shadow, false) do
+      raise ArgumentError,
+            "milestone_skip_witness cannot be combined with shadow validation (shadow requires full witness data)"
+    end
+
     chain = Keyword.fetch!(opts, :chain)
     params = ChainParams.get(chain)
     name = Keyword.get(opts, :name, __MODULE__)
@@ -562,7 +567,11 @@ defmodule Exnode.Node do
             chain_dir: chain_dir,
             boot_open: boot_open,
             assume_valid: Keyword.get(opts, :assume_valid),
+            sync_mode: Keyword.get(opts, :sync_mode),
+            milestone: Keyword.get(opts, :milestone),
+            milestone_skip_witness: Keyword.get(opts, :milestone_skip_witness, false),
             prune_witness: Keyword.get(opts, :prune_witness, false),
+            prune_keep: opts[:prune_keep],
             commit_at_tip: Keyword.get(opts, :commit_at_tip, true),
             batch_blocks:
               Keyword.get(opts, :batch_blocks, elem(ChainState.default_batch_limits(), 0)),
@@ -577,6 +586,9 @@ defmodule Exnode.Node do
               ),
             prefetch_depth: prefetch_depth,
             prefetch_read_handles: prefetch_read_handles,
+            pending_memory_bytes:
+              Keyword.get(opts, :pending_memory_bytes, ChainState.default_pending_memory_bytes()),
+            async_commit: Keyword.get(opts, :async_commit),
             mempool: n.mempool,
             mempool_activity: mempool_activity,
             cache_bytes: Keyword.get(opts, :cache_bytes, 450 * 1024 * 1024),

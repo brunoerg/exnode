@@ -8,6 +8,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
   import Bitwise
   require Logger
 
+  alias Exnode.Archive
   alias Exnode.Chain.{HeaderIndex, Headers, Outcome}
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Codec.Block
@@ -18,6 +19,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
   alias Exnode.P2P.Peer.{Data, HeadersHandler}
   alias Exnode.P2P.Peer.Data.Proto
   alias Exnode.Validation.Block, as: BlockRules
+  alias Exnode.Validation.Policy
 
   @max_partials 16
   @max_cmpct_seen 16
@@ -43,7 +45,8 @@ defmodule Exnode.P2P.Peer.BlockSync do
           data
 
         hashes ->
-          Peer.push(data, {:getdata, Enum.map(hashes, &%{type: :block, witness: true, hash: &1})})
+          items = block_getdata_items(data.node[:headers], data.node[:chain_state], hashes)
+          Peer.push(data, {:getdata, items})
       end
     else
       data
@@ -77,11 +80,25 @@ defmodule Exnode.P2P.Peer.BlockSync do
         {:ok, %Block{} = b} ->
           idx = Headers.index(headers_name)
           prev = HeaderIndex.lookup(idx, b.header.prev_hash)
+          policy = cs && ChainState.view_policy(ChainState.view(cs))
 
           mutated? =
             case prev do
-              nil -> false
-              prev -> CompactBlock.mutated?(b, prev.height + 1 >= params.segwit_height)
+              nil ->
+                false
+
+              prev ->
+                entry = HeaderIndex.lookup(idx, b.header.hash)
+
+                skip_wit? =
+                  policy != nil and entry != nil and
+                    Policy.skip_witness?(policy, idx, entry) and
+                    not Enum.any?(b.txs, & &1.has_witness)
+
+                CompactBlock.mutated?(
+                  b,
+                  if(skip_wit?, do: :skip_witness, else: prev.height + 1 >= params.segwit_height)
+                )
             end
 
           if mutated? do
@@ -190,15 +207,58 @@ defmodule Exnode.P2P.Peer.BlockSync do
                BlockRules.contextual_check_block(b, prev, params, idx, check_witness: false)}
             end
 
+          pre =
+            if checked == :ok, do: Archive.pre_encode_block(b, witness_omitted: false), else: nil
+
           ChainState.submit_raw_block(cs, b.header, b.raw,
             checked: checked,
             contextual: contextual,
+            pre: pre,
             requested: requested,
             source: peer
           )
         else
           ChainState.submit_block(cs, b,
             checked: checked,
+            defer: ibd,
+            requested: requested,
+            source: peer
+          )
+        end
+
+      {:authenticate, prev_pc, check_witness?} ->
+        has_wit? = Enum.any?(b.txs, & &1.has_witness)
+        # When `prev != nil`, `CompactBlock.mutated?/2` already verified the tx
+        # merkle root (and witness commitment whenever `check_witness?` or `has_wit?`).
+        already_checked_merkle? = prev != nil and prev_pc != nil and prev.hash == prev_pc.hash
+
+        auth_res =
+          case ChainState.authenticate_block(b, prev_pc, params,
+                 check_merkle: not already_checked_merkle?,
+                 check_witness: check_witness?,
+                 witness_checked: already_checked_merkle?
+               ) do
+            :ok -> {:ok, check_witness? or has_wit?}
+            {:error, _} = err -> err
+          end
+
+        if ibd and prev != nil and idx != nil and is_binary(b.raw) do
+          skip_wit? = not check_witness? and not has_wit?
+
+          pre =
+            if match?({:ok, _}, auth_res),
+              do: Archive.pre_encode_block(b, witness_omitted: skip_wit?),
+              else: nil
+
+          ChainState.submit_raw_block(cs, b.header, b.raw,
+            authenticated: auth_res,
+            pre: pre,
+            requested: requested,
+            source: peer
+          )
+        else
+          ChainState.submit_block(cs, b,
+            authenticated: auth_res,
             defer: ibd,
             requested: requested,
             source: peer
@@ -317,6 +377,22 @@ defmodule Exnode.P2P.Peer.BlockSync do
   end
 
   # --- internal helpers -------------------------------------------------------
+
+  defp block_getdata_items(headers_name, cs, hashes) do
+    policy = cs && ChainState.view_policy(ChainState.view(cs))
+
+    if policy != nil and policy.milestone_skip_witness and headers_name != nil do
+      idx = Headers.index(headers_name)
+
+      Enum.map(hashes, fn hash ->
+        entry = HeaderIndex.lookup(idx, hash)
+        skip_wit? = entry != nil and Policy.skip_witness?(policy, idx, entry)
+        %{type: :block, witness: not skip_wit?, hash: hash}
+      end)
+    else
+      Enum.map(hashes, &%{type: :block, witness: true, hash: &1})
+    end
+  end
 
   defp compact_block_decoded(data, c) do
     idx = Headers.index(data.node.headers)

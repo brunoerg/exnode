@@ -3,7 +3,7 @@ defmodule Exnode.RPC.Blockchain do
   Core v32.1 `rpc/blockchain.cpp` JSON-RPC methods.
   """
   alias Exnode.{Archive, Mempool}
-  alias Exnode.Chain.HeaderIndex
+  alias Exnode.Chain.{HeaderIndex, Provenance}
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Codec.{Block, Header, Tx}
   alias Exnode.Consensus.Pow
@@ -36,6 +36,12 @@ defmodule Exnode.RPC.Blockchain do
     p = ctx.params
     pruned = Map.get(ctx, :prune_witness, false)
 
+    warnings =
+      case Provenance.warning(Provenance.from_reader(Methods.reader(ctx))) do
+        nil -> []
+        msg -> [msg]
+      end
+
     {:ok,
      obj(
        [
@@ -56,7 +62,7 @@ defmodule Exnode.RPC.Blockchain do
          {"pruned", pruned}
        ] ++
          if(p.network == :signet, do: [{"signet_challenge", hex(p.signet_challenge)}], else: []) ++
-         [{"warnings", []}]
+         [{"warnings", warnings}]
      )}
   end
 

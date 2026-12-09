@@ -122,21 +122,34 @@ defmodule Exnode.Store.KV do
       if create?, do: File.mkdir_p!(path)
 
       block_cache_bytes = Keyword.get(opts, :block_cache_bytes, 256 * 1024 * 1024)
+      ibd_profile? = Keyword.get(opts, :ibd_profile, block_cache_bytes >= 1024 * 1024 * 1024)
       {:ok, cache} = :rocksdb.new_cache(:lru, block_cache_bytes)
 
       # Cap total memtable RAM across all column families and account it inside
-      # the shared block cache so 16 GB RAM hosts stay within their KV budget.
-      wbm_bytes =
-        Keyword.get(
-          opts,
-          :write_buffer_manager_bytes,
-          min(256 * 1024 * 1024, max(32 * 1024 * 1024, div(block_cache_bytes, 2)))
-        )
+      # the shared block cache. Small-RAM hosts (kv_cache < 1 GiB) stay capped
+      # at 256 MiB; high-RAM IBD profiles scale up to `2 GiB - 1` (erlang-rocksdb's
+      # `new_write_buffer_manager/2` parses the size as a signed 32-bit int, so
+      # `2_147_483_647` is the exact NIF maximum).
+      max_wbm_bytes = 2_147_483_647
 
+      default_wbm =
+        if ibd_profile? do
+          min(max_wbm_bytes, max(256 * 1024 * 1024, div(block_cache_bytes, 2)))
+        else
+          min(256 * 1024 * 1024, max(32 * 1024 * 1024, div(block_cache_bytes, 2)))
+        end
+
+      wbm_bytes = min(Keyword.get(opts, :write_buffer_manager_bytes, default_wbm), max_wbm_bytes)
       {:ok, wbm} = :rocksdb.new_write_buffer_manager(wbm_bytes, cache)
 
+      max_bg_cap = if ibd_profile?, do: 12, else: 8
+
       bg_jobs =
-        Keyword.get(opts, :max_background_jobs, max(4, min(System.schedulers_online(), 8)))
+        Keyword.get(
+          opts,
+          :max_background_jobs,
+          max(4, min(System.schedulers_online(), max_bg_cap))
+        )
 
       direct_io? = Keyword.get_lazy(opts, :direct_io, fn -> direct_io_supported?(path) end)
 
@@ -151,7 +164,8 @@ defmodule Exnode.Store.KV do
           write_buffer_manager: wbm,
           use_direct_io_for_flush_and_compaction: direct_io?,
           max_background_jobs: bg_jobs,
-          max_subcompactions: Keyword.get(opts, :max_subcompactions, 2),
+          max_subcompactions:
+            Keyword.get(opts, :max_subcompactions, if(ibd_profile?, do: 4, else: 2)),
           compaction_readahead_size: 2 * 1024 * 1024,
           paranoid_checks: true,
           bytes_per_sync: 1024 * 1024,
@@ -159,7 +173,8 @@ defmodule Exnode.Store.KV do
         ] ++ mode_db_opts(mode)
 
       cf_descs = [
-        {~c"default", []} | Enum.map(names, &{Atom.to_charlist(&1), cf_options(&1, cache)})
+        {~c"default", []}
+        | Enum.map(names, &{Atom.to_charlist(&1), cf_options(&1, cache, ibd_profile?)})
       ]
 
       deadline =
@@ -320,7 +335,7 @@ defmodule Exnode.Store.KV do
   # (whole-key bloom is ignored on `Seek` without a prefix extractor) omit
   # bloom filters to keep filter memory for `spends` and upper-level `txindex`.
   # Settings only affect new SST files, so existing stores open as is.
-  defp cf_options(cf, cache) do
+  defp cf_options(cf, cache, ibd_profile? \\ false) do
     bloom =
       if cf in [:blocks, :locs, :pending, :scripthash],
         do: [],
@@ -341,11 +356,12 @@ defmodule Exnode.Store.KV do
           format_version: 5
         ]
 
-    {wb_size, max_wb} =
+    {wb_size, max_wb, min_merge} =
       cond do
-        cf in [:txindex, :spends, :pending, :scripthash] -> {64 * 1024 * 1024, 4}
-        cf in [:meta, :poisoned] -> {4 * 1024 * 1024, 2}
-        true -> {16 * 1024 * 1024, 2}
+        ibd_profile? and cf in [:txindex, :spends] -> {256 * 1024 * 1024, 6, 2}
+        cf in [:txindex, :spends, :pending, :scripthash] -> {64 * 1024 * 1024, 4, 1}
+        cf in [:meta, :poisoned] -> {4 * 1024 * 1024, 2, 1}
+        true -> {16 * 1024 * 1024, 2, 1}
       end
 
     hit_opts =
@@ -354,18 +370,29 @@ defmodule Exnode.Store.KV do
         else: []
 
     # High-volume IBD index families (`txindex`, `spends`) use 16 KiB SST data
-    # blocks (4x smaller index blocks in RAM + better LZ4 ratio), 128 MiB SST
-    # files (2x fewer open files/MANIFEST entries), and larger L1 to lower
-    # compaction write amplification.
+    # blocks (4x smaller index blocks in RAM + better LZ4 ratio), larger SST
+    # files, and larger L1 base to cut random-key compaction write amplification.
     lsm_opts =
-      if cf in [:txindex, :spends] do
-        [
-          target_file_size_base: 128 * 1024 * 1024,
-          max_bytes_for_level_base: 512 * 1024 * 1024,
-          level0_file_num_compaction_trigger: 8
-        ]
-      else
-        []
+      cond do
+        ibd_profile? and cf in [:txindex, :spends] ->
+          [
+            target_file_size_base: 256 * 1024 * 1024,
+            max_bytes_for_level_base: 2 * 1024 * 1024 * 1024,
+            level0_file_num_compaction_trigger: 16,
+            level0_slowdown_writes_trigger: 32,
+            level0_stop_writes_trigger: 48,
+            min_write_buffer_number_to_merge: min_merge
+          ]
+
+        cf in [:txindex, :spends] ->
+          [
+            target_file_size_base: 128 * 1024 * 1024,
+            max_bytes_for_level_base: 512 * 1024 * 1024,
+            level0_file_num_compaction_trigger: 8
+          ]
+
+        true ->
+          []
       end
 
     # LZ4 when the RocksDB build has it (liblz4-dev present at build time).
@@ -917,6 +944,29 @@ defmodule Exnode.Store.KV do
     case :rocksdb.flush(db, Map.fetch!(cfs, cf), wait: true) do
       :ok -> :ok
       {:error, reason} -> fail!(guard, :flush, cf, reason)
+    end
+  end
+
+  @doc """
+  Bulk-ingests pre-built non-overlapping SST files directly into column family
+  `cf` via RocksDB `IngestExternalFile` (zero WAL, zero memtable, zero L0
+  compaction). `sst_paths` must reside on the same filesystem when
+  `move_files: true` (the default).
+  """
+  @spec ingest_external_files!(t(), atom(), [Path.t()], keyword()) :: :ok
+  def ingest_external_files!(kv, cf, sst_paths, opts \\ [])
+  def ingest_external_files!(%__MODULE__{guard: guard}, _cf, [], _opts), do: Guard.check!(guard)
+
+  def ingest_external_files!(%__MODULE__{db: db, cfs: cfs, guard: guard}, cf, sst_paths, opts)
+      when is_list(sst_paths) do
+    Guard.check!(guard)
+    cf_handle = Map.fetch!(cfs, cf)
+    paths = Enum.map(sst_paths, &String.to_charlist/1)
+    ingest_opts = [move_files: Keyword.get(opts, :move_files, true)]
+
+    case :rocksdb.ingest_external_file(db, cf_handle, paths, ingest_opts) do
+      :ok -> :ok
+      {:error, reason} -> fail!(guard, :ingest_external_file, cf, reason)
     end
   end
 

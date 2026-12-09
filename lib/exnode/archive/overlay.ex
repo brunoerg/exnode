@@ -77,18 +77,31 @@ defmodule Exnode.Archive.Overlay do
 
   @doc """
   Batched counterpart to `answerable?/2`: returns the subset of `ops`
-  (`[{txid, vout}]`) that the overlay does not currently answer, grouping by
-  shard so each non-empty shard's read lock is tried at most once per call.
+  (`[{txid, vout}]`) that the overlay does not currently answer with full coins,
+  grouping by shard so each non-empty shard's read lock is tried at most once.
   """
   def filter_unknown(%__MODULE__{tab: t}, ops), do: filter_unknown_nif(t, ops)
 
   @doc """
+  Milestone counterpart to `filter_unknown/2`: returns the subset of `ops` not
+  answered by either full coins, compact ID-only entries, or uncommitted spends.
+  """
+  def filter_unknown_ids(%__MODULE__{tab: t}, ops), do: filter_unknown_ids_nif(t, ops)
+
+  @doc """
   Batched counterpart to `lookup/2` for the archive owner: returns
   `{coins_map, spent_ops, unknown_ops}` where `coins_map` maps found outpoints
-  to `{:ok, coin}`. Groups by shard so each non-empty shard's read lock is
-  taken at most once per call.
+  to `{:ok, coin}`. Compact ID-only entries are treated as unknown so `:full`
+  validation transparently falls back to committed output reads.
   """
   def lookup_many(%__MODULE__{tab: t}, ops), do: lookup_many_nif(t, ops)
+
+  @doc """
+  Milestone ID-only batched lookup for the archive owner: accepts raw (un-deduped)
+  `ops` and returns `{ids_map, spent_ops, unknown_ops}` where `ids_map` maps found
+  outpoints directly to `output_id` (uint64) across both full and ID-only entries.
+  """
+  def lookup_ids_many(%__MODULE__{tab: t}, ops), do: lookup_ids_many_nif(t, ops)
 
   @doc """
   Applies a connected block: `spent` outpoints are removed and masked, then
@@ -98,6 +111,14 @@ defmodule Exnode.Archive.Overlay do
   """
   def apply_block(%__MODULE__{} = ov, gen, created, spent),
     do: apply_prepared(ov, prepare_block(gen, created, spent))
+
+  @doc """
+  Milestone ID-only counterpart to `apply_block/4`: `created` maps
+  `op => output_id` (or `%{output_id: id}`), storing compact 56-byte entries
+  without value, height, coinbase, or script_pubkey.
+  """
+  def apply_block_ids(%__MODULE__{} = ov, gen, created, spent),
+    do: apply_prepared(ov, prepare_block_ids(gen, created, spent))
 
   @doc """
   The table-independent part of `apply_block/4`: the block's spent
@@ -121,13 +142,55 @@ defmodule Exnode.Archive.Overlay do
 
     %{
       gen: gen,
+      id_only: false,
       mask: pack_ops(spent),
       coins: IO.iodata_to_binary(coins),
       n: n
     }
   end
 
-  @doc "Applies a `prepare_block/3` result: the same effect as `apply_block/4`."
+  @doc """
+  Pure packing counterpart to `apply_block_ids/4` for milestone blocks:
+  `created` entries are `{op, output_id}` (or `{op, %{output_id: id}}`).
+  """
+  def prepare_block_ids(gen, created, spent) do
+    {coins, n} =
+      Enum.reduce(created, {[], 0}, fn
+        {op, id}, {cs, cnt} when is_integer(id) ->
+          {[op_rec(op), <<id::64>> | cs], cnt + 1}
+
+        {op, %{output_id: id}}, {cs, cnt} ->
+          {[op_rec(op), <<id::64>> | cs], cnt + 1}
+
+        {_op, :spent}, acc ->
+          acc
+      end)
+
+    %{
+      gen: gen,
+      id_only: true,
+      mask: pack_ops(spent),
+      coins: IO.iodata_to_binary(coins),
+      n: n
+    }
+  end
+
+  @doc "Applies a `prepare_block/3` or `prepare_block_ids/3` result."
+  def apply_prepared(%__MODULE__{tab: t} = ov, %{
+        gen: gen,
+        id_only: true,
+        mask: mask,
+        coins: coins,
+        n: n
+      }) do
+    {:ok, spent_us, created_us, spent_n} = apply_ids_nif(t, gen, mask, coins)
+    bump(:ov_spent_us, spent_us)
+    bump(:ov_created_us, created_us)
+    bump(:ov_spent_n, spent_n)
+    bump(:ov_created_n, n)
+    ov
+  end
+
   def apply_prepared(%__MODULE__{tab: t} = ov, %{
         gen: gen,
         mask: mask,
@@ -169,6 +232,23 @@ defmodule Exnode.Archive.Overlay do
     %{ov | flushed: gen}
   end
 
+  @doc """
+  Pipelined counterpart to `committed/2`: clears only uncommitted spent masks
+  with `gen <= gen` (preserving newer batch N+1 spent masks) and evicts
+  committed coins `<= gen` to budget.
+  """
+  def committed_upto(%__MODULE__{tab: t, max: max} = ov, gen) do
+    t0 = System.monotonic_time(:microsecond)
+    :ok = clear_spent_upto_nif(t, gen)
+    t1 = System.monotonic_time(:microsecond)
+    {evicted, all?} = evict_to_budget_nif(t, gen, max)
+    bump(:ov_mask_clear_us, t1 - t0)
+    bump(:ov_evict_us, System.monotonic_time(:microsecond) - t1)
+    bump(:ov_evicted, evicted)
+    if all?, do: bump(:ov_evict_all, 1)
+    %{ov | flushed: gen}
+  end
+
   @doc "Drops everything (disconnect)."
   def clear(%__MODULE__{tab: t} = ov) do
     :ok = clear_nif(t, :all)
@@ -198,14 +278,18 @@ defmodule Exnode.Archive.Overlay do
 
   defp new_nif, do: :erlang.nif_error(:nif_not_loaded)
   defp apply_nif(_t, _gen, _mask, _coins), do: :erlang.nif_error(:nif_not_loaded)
+  defp apply_ids_nif(_t, _gen, _mask, _coins), do: :erlang.nif_error(:nif_not_loaded)
   defp lookup_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp try_lookup_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp member_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp filter_unknown_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
+  defp filter_unknown_ids_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
   defp lookup_many_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
+  defp lookup_ids_many_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
   defp gen_of_nif(_t, _txid, _vout), do: :erlang.nif_error(:nif_not_loaded)
   defp evict_to_budget_nif(_t, _flushed, _max), do: :erlang.nif_error(:nif_not_loaded)
   defp drop_nif(_t, _ops), do: :erlang.nif_error(:nif_not_loaded)
+  defp clear_spent_upto_nif(_t, _gen), do: :erlang.nif_error(:nif_not_loaded)
   defp clear_nif(_t, _which), do: :erlang.nif_error(:nif_not_loaded)
   defp info_nif(_t), do: :erlang.nif_error(:nif_not_loaded)
 

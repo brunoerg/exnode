@@ -29,7 +29,7 @@ defmodule Exnode.Archive do
   alias Exnode.Archive.{Codec, Overlay, Query, Segments, SpentBitset}
   alias Exnode.Codec.{Block, Header}
   alias Exnode.{Script, StorageError}
-  alias Exnode.Store.{Guard, KV}
+  alias Exnode.Store.{Guard, KV, Snapshot}
 
   @sparse 64
   @format_version 2
@@ -63,6 +63,7 @@ defmodule Exnode.Archive do
     :overlay,
     spent_bitset: nil,
     batch: nil,
+    flushing: nil,
     prune_keep: nil,
     defer_prune: false,
     wpruned: -1,
@@ -104,6 +105,7 @@ defmodule Exnode.Archive do
   defdelegate read_index_facts(a, id, rec), to: Query
   defdelegate output_origin(a, out_id), to: Query
   defdelegate read_block(a, id), to: Query
+  defdelegate utxo_digest(a), to: Query
 
   defdelegate decode_output(bin), to: Codec
   defdelegate decode_input(bin), to: Codec
@@ -125,7 +127,8 @@ defmodule Exnode.Archive do
       n: 0,
       bytes: 0,
       since: nil,
-      reconnected: false
+      reconnected: false,
+      has_id_only: false
     }
 
   # --- open / recovery ---------------------------------------------------------
@@ -314,7 +317,9 @@ defmodule Exnode.Archive do
   end
 
   def close(%__MODULE__{segs: segs, readers: rs} = a) do
-    if a.batch.n > 0, do: raise("archive closed with #{a.batch.n} uncommitted blocks")
+    if a.batch.n > 0 or a.flushing != nil,
+      do: raise("archive closed with #{a.batch.n} uncommitted blocks")
+
     Overlay.close(a.overlay)
     Enum.each(segs, fn {_, s} -> Segments.close(s) end)
     Enum.each(rs, fn {_, r} -> Segments.close_reader(r) end)
@@ -324,26 +329,32 @@ defmodule Exnode.Archive do
 
   def tip(%__MODULE__{tip: t}), do: t
 
-  def block_id(%__MODULE__{kv: kv, batch: batch}, hash) do
+  def block_id(%__MODULE__{kv: kv, batch: batch, flushing: flushing}, hash) do
     case batch.blockhash do
       %{^hash => id} ->
         id
 
       _ ->
-        case KV.get(kv, :blockhash, hash) do
-          {:ok, <<id::32>>} ->
+        case flushing && flushing.blockhash do
+          %{^hash => id} ->
             id
 
-          {:ok, bad} ->
-            StorageError.raise_and_latch!(
-              kv.guard,
-              :archive,
-              {:corrupt_blockhash, byte_size(bad)},
-              "corrupt blockhash row (#{byte_size(bad)} bytes)"
-            )
+          _ ->
+            case KV.get(kv, :blockhash, hash) do
+              {:ok, <<id::32>>} ->
+                id
 
-          :not_found ->
-            nil
+              {:ok, bad} ->
+                StorageError.raise_and_latch!(
+                  kv.guard,
+                  :archive,
+                  {:corrupt_blockhash, byte_size(bad)},
+                  "corrupt blockhash row (#{byte_size(bad)} bytes)"
+                )
+
+              :not_found ->
+                nil
+            end
         end
     end
   end
@@ -385,33 +396,39 @@ defmodule Exnode.Archive do
     end
   end
 
-  def block_record!(%__MODULE__{kv: kv, batch: batch}, id) do
+  def block_record!(%__MODULE__{kv: kv, batch: batch, flushing: flushing}, id) do
     case batch.blocks do
       %{^id => rec} ->
         rec
 
       _ ->
-        case KV.get(kv, :blocks, <<id::32>>) do
-          {:ok, bin} ->
-            try do
-              :erlang.binary_to_term(bin)
-            rescue
-              e in ArgumentError ->
+        case flushing && flushing.blocks do
+          %{^id => rec} ->
+            rec
+
+          _ ->
+            case KV.get(kv, :blocks, <<id::32>>) do
+              {:ok, bin} ->
+                try do
+                  :erlang.binary_to_term(bin)
+                rescue
+                  e in ArgumentError ->
+                    StorageError.raise_and_latch!(
+                      kv.guard,
+                      :archive,
+                      {:corrupt_block_record, id, e},
+                      "corrupt block record #{id}"
+                    )
+                end
+
+              :not_found ->
                 StorageError.raise_and_latch!(
                   kv.guard,
                   :archive,
-                  {:corrupt_block_record, id, e},
-                  "corrupt block record #{id}"
+                  {:missing_block_record, id},
+                  "missing block record #{id}"
                 )
             end
-
-          :not_found ->
-            StorageError.raise_and_latch!(
-              kv.guard,
-              :archive,
-              {:missing_block_record, id},
-              "missing block record #{id}"
-            )
         end
     end
   end
@@ -488,6 +505,24 @@ defmodule Exnode.Archive do
   def linear?(%__MODULE__{tip: %{height: h}, next: %{block: n}}), do: n == h + 1
   def linear?(%__MODULE__{}), do: false
 
+  @doc "True when either the active batch or an in-flight async flush holds compact ID-only blocks."
+  def has_uncommitted_id_only?(%__MODULE__{batch: b, flushing: nil}), do: b.has_id_only
+
+  def has_uncommitted_id_only?(%__MODULE__{batch: b, flushing: f}),
+    do: b.has_id_only or f.has_id_only
+
+  defp batch_has_txid?(%__MODULE__{batch: b, flushing: nil}, txid),
+    do: is_map_key(b.txindex, txid)
+
+  defp batch_has_txid?(%__MODULE__{batch: b, flushing: f}, txid),
+    do: is_map_key(b.txindex, txid) or is_map_key(f.txindex, txid)
+
+  defp batch_txindex_empty?(%__MODULE__{batch: b, flushing: nil}),
+    do: map_size(b.txindex) == 0
+
+  defp batch_txindex_empty?(%__MODULE__{batch: b, flushing: f}),
+    do: map_size(b.txindex) == 0 and map_size(f.txindex) == 0
+
   @doc "Uncommitted blocks in the batch: `{count, raw bytes}`."
   def batch_size(%__MODULE__{batch: b}), do: {b.n, b.bytes}
 
@@ -514,6 +549,9 @@ defmodule Exnode.Archive do
   """
   def resolve(%__MODULE__{batch: %{n: n}}, _txid, _vout) when n > 0,
     do: raise("resolve/3 with an uncommitted batch")
+
+  def resolve(%__MODULE__{flushing: f}, _txid, _vout) when f != nil,
+    do: raise("resolve/3 with an in-flight async flush")
 
   def resolve(%__MODULE__{} = a, txid, vout) do
     with {:ok, entry} <- newest_on_chain_entry(a, txid),
@@ -556,18 +594,26 @@ defmodule Exnode.Archive do
   They replace the committed lookups; the overlay and the batch still
   answer first, so uncommitted blocks are seen exactly as without them.
   """
-  def resolve_many(%__MODULE__{} = a, outpoints, committed \\ nil) do
+  def resolve_many(a, outpoints, committed \\ nil)
+
+  def resolve_many(%__MODULE__{batch: %{has_id_only: true}}, _outpoints, _committed),
+    do: raise(ArgumentError, "resolve_many/3 with an uncommitted id_only batch; flush first")
+
+  def resolve_many(%__MODULE__{flushing: %{has_id_only: true}}, _outpoints, _committed),
+    do: raise(ArgumentError, "resolve_many/3 with an uncommitted id_only batch; flush first")
+
+  def resolve_many(%__MODULE__{} = a, outpoints, committed) do
     ops = Enum.uniq(outpoints)
     {coins, spent_ops, unknown} = Overlay.lookup_many(a.overlay, ops)
 
     known = Enum.reduce(spent_ops, coins, fn op, acc -> Map.put(acc, op, :missing) end)
 
     {known, rest} =
-      if map_size(a.batch.txindex) == 0 do
+      if batch_txindex_empty?(a) do
         {known, unknown}
       else
         Enum.reduce(unknown, {known, []}, fn {txid, _} = op, {k, r} ->
-          if is_map_key(a.batch.txindex, txid),
+          if batch_has_txid?(a, txid),
             do: {Map.put(k, op, :missing), r},
             else: {k, [op | r]}
         end)
@@ -594,13 +640,72 @@ defmodule Exnode.Archive do
   end
 
   @doc """
+  Lightweight outpoint -> `output_id` resolution for milestone state
+  reconstruction. Returns `%{{txid, vout} => output_id | :missing}`.
+
+  Checks `Overlay` first via `Overlay.lookup_ids_many/2` (single C call returning
+  plain `output_id` integers with zero coin-map or `script_pubkey` copies), then
+  `committed_ids` (from `prefetch_block_ids/4`), then falls back to a single
+  `:txindex` `multi_get` with `0 <= vout < nout` bounds validation. Performs
+  ZERO `:spends` reads, ZERO `:locs` reads, and ZERO `:outputs` segment `pread`s.
+  """
+  def resolve_output_ids(%__MODULE__{} = a, outpoints, committed_ids \\ nil) do
+    {ids, spent_ops, unknown} = Overlay.lookup_ids_many(a.overlay, outpoints)
+
+    known =
+      if spent_ops == [] do
+        ids
+      else
+        Enum.reduce(spent_ops, ids, &Map.put(&2, &1, :missing))
+      end
+
+    {known, rest} =
+      if unknown == [] or batch_txindex_empty?(a) do
+        {known, unknown}
+      else
+        Enum.reduce(unknown, {known, []}, fn {txid, _} = op, {k, r} ->
+          if batch_has_txid?(a, txid),
+            do: {Map.put(k, op, :missing), r},
+            else: {k, [op | r]}
+        end)
+      end
+
+    {given, missing} =
+      case {rest, committed_ids} do
+        {[], _} ->
+          {%{}, []}
+
+        {_, nil} ->
+          {%{}, rest}
+
+        {_, c} ->
+          Enum.reduce(rest, {%{}, []}, fn op, {g, m} ->
+            if is_map_key(c, op), do: {Map.put(g, op, c[op]), m}, else: {g, [op | m]}
+          end)
+      end
+
+    if label = Process.get({__MODULE__, :label}) do
+      count({label, :overlay}, map_size(known))
+      count({label, :given}, map_size(given))
+      count({label, :lookup}, length(missing))
+    end
+
+    case {given, missing} do
+      {g, []} when map_size(g) == 0 -> known
+      {g, []} -> Map.merge(known, g)
+      {g, m} when map_size(g) == 0 -> Map.merge(known, resolve_committed_ids(a, m))
+      {g, m} -> known |> Map.merge(g) |> Map.merge(resolve_committed_ids(a, m))
+    end
+  end
+
+  @doc """
   Runs `fun` with resolution counters labelled `label` (`:inputs` or
   `:bip30`): `resolve_many/3` then counts, per label, outpoints answered by
   the overlay or batch (`overlay`), by prefetched committed answers
   (`given`) and by this process's committed lookups (`lookup`); the
   output-read groups of those lookups go to `<label>_output_groups`.
   """
-  def labeled(label, fun) when label in [:inputs, :bip30] do
+  def labeled(label, fun) when label in [:inputs, :bip30, :milestone_ids] do
     prev = Process.put({__MODULE__, :label}, label)
 
     try do
@@ -683,6 +788,79 @@ defmodule Exnode.Archive do
      }, hist}
   end
 
+  @doc """
+  Milestone prefetch equivalent of `prefetch_block/4`: reads only `:txindex`
+  rows (no `:spends`, no `:locs`, no `:outputs` segment reads) and returns
+  `{id_answers, stats, history}` where `id_answers` maps
+  `{txid, vout} => output_id | :missing`.
+  """
+  def prefetch_block_ids(%__MODULE__{} = a, outpoints, hint, txids) do
+    a = live_chain(a)
+    ops = Enum.uniq(outpoints)
+    sent = if hint, do: Overlay.filter_unknown_ids(hint, ops), else: ops
+    n = length(ops)
+    s = length(sent)
+    lookup = sent |> Enum.map(&elem(&1, 0)) |> Enum.sort() |> Enum.dedup()
+
+    {txids_list, all, {hist, rows}} =
+      if txids == :unique do
+        rows = Map.new(Enum.zip(lookup, KV.multi_get(a.kv, :txindex, lookup)))
+        {[], lookup, {:unique, rows}}
+      else
+        txids_list = txids |> Enum.sort() |> Enum.dedup()
+        all = (lookup ++ txids_list) |> Enum.sort() |> Enum.dedup()
+        rows = Map.new(Enum.zip(all, KV.multi_get(a.kv, :txindex, all)))
+        {txids_list, all, {%{epoch: a.epoch, rows: Map.take(rows, txids_list)}, rows}}
+      end
+
+    {resolve_committed_ids(a, sent, rows),
+     %{
+       considered: n,
+       omitted: n - s,
+       sent: s,
+       history_rows: length(txids_list),
+       history_extra: length(all) - length(lookup)
+     }, hist}
+  end
+
+  @doc """
+  Carries `prefetch_block_ids/4` results computed at `epoch` over the one
+  commit since: `{:ok, id_answers, history, dropped}` or `:stale`.
+  """
+  def revalidate_ids(%__MODULE__{epoch: cur, last_commit: lc} = a, epoch, id_answers, history) do
+    case lc do
+      %{from: ^epoch, txids: txids, spent: spent} when cur == epoch + 1 ->
+        kept =
+          :maps.filter(
+            fn
+              {txid, _}, _ when is_map_key(txids, txid) -> false
+              _, id when is_integer(id) -> not MapSet.member?(spent, id)
+              _, _ -> true
+            end,
+            id_answers
+          )
+
+        history =
+          case history do
+            :unique ->
+              if linear?(a), do: :unique, else: nil
+
+            %{rows: rows} ->
+              if Enum.any?(Map.keys(rows), &is_map_key(txids, &1)),
+                do: nil,
+                else: %{history | epoch: cur}
+
+            nil ->
+              nil
+          end
+
+        {:ok, kept, history, map_size(id_answers) - map_size(kept)}
+
+      _ ->
+        :stale
+    end
+  end
+
   # The prefetch answers stand in for the chain-state process's own
   # committed lookups, which see the whole chain table (the batch's blocks
   # included), so they read it unbounded too.
@@ -747,6 +925,7 @@ defmodule Exnode.Archive do
 
   @plain_counters [
     :committed_ops,
+    :committed_id_ops,
     :output_groups,
     :commits,
     :commit_blocks,
@@ -793,7 +972,7 @@ defmodule Exnode.Archive do
     seg = Segments.take_stats()
 
     labeled =
-      for l <- [:inputs, :bip30],
+      for l <- [:inputs, :bip30, :milestone_ids],
           k <- [:view, :overlay, :given, :lookup, :output_groups],
           into: %{},
           do: {:"#{l}_#{k}", pop_count({l, k})}
@@ -864,6 +1043,34 @@ defmodule Exnode.Archive do
           %{output_id: id, value: value, script_pubkey: spk, height: height, coinbase: pos == 0}}}
       else
         _ -> {op, :missing}
+      end
+    end)
+  end
+
+  defp resolve_committed_ids(a, outpoints, rows \\ nil)
+  defp resolve_committed_ids(_a, [], _rows), do: %{}
+
+  defp resolve_committed_ids(a, outpoints, rows) do
+    count(:committed_id_ops, length(outpoints))
+    txids = outpoints |> Enum.map(&elem(&1, 0)) |> Enum.sort() |> Enum.dedup()
+
+    read =
+      if rows,
+        do: Enum.map(txids, &Map.fetch!(rows, &1)),
+        else: KV.multi_get(a.kv, :txindex, txids)
+
+    entries =
+      txids
+      |> Enum.zip(read)
+      |> Map.new(fn {t, r} -> {t, newest_on_chain_with_height(a, r)} end)
+
+    Map.new(outpoints, fn {t, v} = op ->
+      case entries[t] do
+        {_height, {_block_id, _pos, base_out, nout, _}} when v >= 0 and v < nout ->
+          {op, base_out + v}
+
+        _ ->
+          {op, :missing}
       end
     end)
   end
@@ -1103,10 +1310,12 @@ defmodule Exnode.Archive do
     known = block_id(a, block.header.hash)
     count(:connect_lookup_us, System.monotonic_time(:microsecond) - t0)
 
+    witness_omitted = Keyword.get(opts, :witness_omitted, false) == true
+
     prepared =
       case {known, opts[:prepared]} do
         {nil, %{} = p} ->
-          p = usable_prepared(a, block, height, p)
+          p = usable_prepared(a, block, height, p, witness_omitted)
           count(if(p, do: :append_prepared, else: :append_prepared_mismatch), 1)
           p
 
@@ -1121,10 +1330,13 @@ defmodule Exnode.Archive do
             index_txs: true,
             history: opts[:history],
             prepared: prepared,
-            unique_txids: opts[:unique_txids]
+            pre: opts[:pre],
+            unique_txids: opts[:unique_txids],
+            witness_omitted: witness_omitted
           )
 
         id ->
+          block = if block.txs == nil, do: elem(Block.decode_exact(block.raw), 1), else: block
           # Core AddCoins adds these outputs anew. Any earlier destruction
           # mark for this exact occurrence no longer applies on reconnect.
           rec = block_record!(a, id)
@@ -1154,9 +1366,21 @@ defmodule Exnode.Archive do
 
     a =
       case opts[:delta] do
+        %{id_only: true, created: created, spent: sp} ->
+          overlay =
+            case prepared do
+              %{overlay: %{gen: ^id, id_only: true} = rows} ->
+                Overlay.apply_prepared(a.overlay, rows)
+
+              _ ->
+                Overlay.apply_block_ids(a.overlay, id, created, sp)
+            end
+
+          %{a | overlay: overlay, batch: %{a.batch | has_id_only: true}}
+
         %{created: created, spent: sp} ->
           case prepared do
-            %{overlay: %{gen: ^id} = rows} ->
+            %{overlay: %{gen: ^id, id_only: false} = rows} ->
               %{a | overlay: Overlay.apply_prepared(a.overlay, rows)}
 
             _ ->
@@ -1183,7 +1407,15 @@ defmodule Exnode.Archive do
         }
     }
 
-    a = update_chain(a, %{id: id, height: height, hash: block.header.hash}, length(block.txs))
+    n_tx =
+      cond do
+        prepared != nil -> length(prepared.tx_meta)
+        opts[:pre] != nil -> opts[:pre].n_tx
+        is_list(block.txs) -> length(block.txs)
+        true -> Map.fetch!(a.batch.blocks, id).n_tx
+      end
+
+    a = update_chain(a, %{id: id, height: height, hash: block.header.hash}, n_tx)
     t3 = System.monotonic_time(:microsecond)
     count(:connect_overlay_us, t2 - t1)
     count(:connect_chain_us, t3 - t2)
@@ -1204,12 +1436,30 @@ defmodule Exnode.Archive do
       disk fsyncs so lock-free `View.resolve_active/2` reads do not stall.
   """
   def flush(a, extra_ops \\ [], opts \\ [])
-  def flush(%__MODULE__{batch: %{n: 0}} = a, [], _opts), do: a
+  def flush(%__MODULE__{batch: %{n: 0}, flushing: nil} = a, [], _opts), do: a
+
+  def flush(%__MODULE__{flushing: f}, _extra_ops, _opts) when f != nil,
+    do: raise(ArgumentError, "flush/3 called while an async flush is already in flight")
 
   def flush(%__MODULE__{} = a, extra_ops, opts) do
+    {a, job, pending_swap} = begin_flush(a, extra_ops, opts)
+    {:ok, io_res} = run_flush_io(job, segs: a.segs)
+    finish_flush(a, pending_swap, io_res, opts)
+  end
+
+  @doc """
+  Stage 1 of a pipelined depth-1 commit: freezes the current uncommitted batch
+  into an immutable I/O `job` (for `run_flush_io/2`) and a `pending_swap`
+  metadata map (for `finish_flush/4`), resetting `a.batch` so `Chain.State` can
+  immediately start filling batch N+1 while `run_flush_io/2` executes off-writer.
+  """
+  def begin_flush(a, extra_ops \\ [], opts \\ [])
+
+  def begin_flush(%__MODULE__{flushing: f}, _extra_ops, _opts) when f != nil,
+    do: raise(ArgumentError, "begin_flush/3 called while an async flush is already in flight")
+
+  def begin_flush(%__MODULE__{} = a, extra_ops, opts) do
     t0 = System.monotonic_time(:microsecond)
-    Enum.each(a.segs, fn {_, s} -> :ok = Segments.sync(s) end)
-    t1 = System.monotonic_time(:microsecond)
 
     # When `defer_prune: true` (snapshot-managed mode), raise `wpruned` inside
     # the SAME synced commit batch so the snapshot records it atomically, and
@@ -1218,32 +1468,122 @@ defmodule Exnode.Archive do
     {a, deferred_segs} =
       if a.defer_prune, do: advance_wpruned(a), else: {a, []}
 
-    ops = a.batch.ops |> Enum.reverse() |> Enum.concat()
-    ops = with_meta(a, ops ++ extra_ops)
+    frozen_batch = a.batch
+    ends = Map.new(a.segs, fn {k, s} -> {k, Segments.position(s)} end)
+    seg_targets = for {k, s} <- a.segs, do: {s.dir, k, s.seg, s.guard}
+
+    meta_fields = %{
+      format_version: @format_version,
+      next: a.next,
+      ends: ends,
+      tip: a.tip.id,
+      wpruned: a.wpruned,
+      wseg_max: a.wseg_max,
+      overwritten: MapSet.to_list(a.overwritten)
+    }
+
+    job = %{
+      kv: a.kv,
+      seg_targets: seg_targets,
+      batch_ops: frozen_batch.ops,
+      extra_ops: extra_ops,
+      meta_fields: meta_fields,
+      snapshot_dir: Keyword.get(opts, :snapshot_dir),
+      t0: t0
+    }
+
+    pending_swap = %{
+      tip: a.tip,
+      next: a.next,
+      wpruned: a.wpruned,
+      deferred_segs: deferred_segs,
+      batch: frozen_batch,
+      retain_last?: Keyword.get(opts, :retain_last_commit, true),
+      t0: t0
+    }
+
+    {%{a | batch: empty_batch(), flushing: frozen_batch}, job, pending_swap}
+  end
+
+  @doc """
+  Stage 2 of a pipelined depth-1 commit: executes segment fsyncs, KV write-batch
+  materialization, synced RocksDB `KV.write/3`, and optional canonical snapshot.
+  Safe to run in a dedicated monitored worker process while `Chain.State` fills
+  batch N+1.
+  """
+  def run_flush_io(job, opts \\ []) do
+    t0 = System.monotonic_time(:microsecond)
+
+    case Keyword.get(opts, :segs) do
+      nil ->
+        Enum.each(job.seg_targets, fn {dir, kind, seg, guard} ->
+          :ok = Segments.sync_at(dir, kind, seg, guard)
+        end)
+
+      segs ->
+        Enum.each(segs, fn {_, s} -> :ok = Segments.sync(s) end)
+    end
+
+    t1 = System.monotonic_time(:microsecond)
+    ops = job.batch_ops |> Enum.reverse() |> Enum.concat()
+
+    ops =
+      ops ++ job.extra_ops ++ [{:put, :meta, "archive", :erlang.term_to_binary(job.meta_fields)}]
+
     tm = System.monotonic_time(:microsecond)
     # Key-ordered `spends` and `txindex` runs: an IBD commit's millions of
     # rows insert into the memtable several times faster (Store.PackedSort).
-    :ok = KV.write(a.kv, ops, sync: true, stats: true, sort_packed: true)
+    :ok = KV.write(job.kv, ops, sync: true, stats: true, sort_packed: true)
     t2 = System.monotonic_time(:microsecond)
-    count(:commit_blocks, a.batch.n)
-    count(:commit_materialize_us, tm - t1)
-    count(commit_bucket(t2 - t0), 1)
+
+    {safe_wpruned, snap_us} =
+      case job.snapshot_dir do
+        nil ->
+          {nil, 0}
+
+        dir ->
+          ts = System.monotonic_time(:microsecond)
+          {:ok, safe} = Snapshot.take_canonical_from_kv!(job.kv, dir)
+          {safe, System.monotonic_time(:microsecond) - ts}
+      end
+
+    {:ok,
+     %{
+       sync_us: t1 - t0,
+       materialize_us: tm - t1,
+       kv_us: t2 - t1,
+       io_us: t2 - t0,
+       snap_us: snap_us,
+       safe_wpruned: safe_wpruned
+     }}
+  end
+
+  @doc """
+  Stage 3 of a pipelined depth-1 commit: runs on the owning writer process after
+  `run_flush_io/2` completes, atomically advancing `committed_live`, `wpruned_live`,
+  `Overlay`, `spent_bitset`, `epoch`, and `last_commit`.
+  """
+  def finish_flush(%__MODULE__{} = a, pending_swap, io_res, opts \\ []) do
+    t2 = System.monotonic_time(:microsecond)
+    frozen = pending_swap.batch
+
+    count(:commit_blocks, frozen.n)
+    count(:commit_materialize_us, io_res.materialize_us)
+    count(commit_bucket(io_res.io_us), 1)
 
     t_lc = System.monotonic_time(:microsecond)
-
-    retain_last? = Keyword.get(opts, :retain_last_commit, true)
-    need_last? = not a.batch.reconnected and retain_last?
+    need_last? = not frozen.reconnected and pending_swap.retain_last?
 
     batch_spent =
       if a.spent_bitset != nil or need_last?,
-        do: for({_, rec} <- a.batch.blocks, id <- rec.undo, do: id),
+        do: for({_, rec} <- frozen.blocks, id <- rec.undo, do: id),
         else: []
 
     last_commit =
       if need_last?,
         do: %{
           from: a.epoch,
-          txids: a.batch.txindex,
+          txids: frozen.txindex,
           spent: MapSet.new(batch_spent)
         },
         else: nil
@@ -1267,29 +1607,45 @@ defmodule Exnode.Archive do
                 else: nil
           end
 
-        :atomics.put(a.committed_live, 1, a.tip.height)
-        if deferred_segs != [], do: :atomics.put(a.wpruned_live, 1, a.wpruned)
+        :atomics.put(a.committed_live, 1, pending_swap.tip.height)
+
+        if pending_swap.deferred_segs != [],
+          do: :atomics.put(a.wpruned_live, 1, pending_swap.wpruned)
+
+        ov =
+          if a.batch.n == 0 do
+            Overlay.committed(a.overlay, pending_swap.next.block - 1)
+          else
+            Overlay.committed_upto(a.overlay, pending_swap.next.block - 1)
+          end
 
         %{
           a
-          | batch: empty_batch(),
-            overlay: Overlay.committed(a.overlay, a.next.block - 1),
+          | flushing: nil,
+            overlay: ov,
             spent_bitset: spent_bitset,
-            committed: a.tip,
-            committed_next: a.next,
+            committed: pending_swap.tip,
+            committed_next: pending_swap.next,
             epoch: a.epoch + 1,
             last_commit: last_commit
         }
       end)
 
     t3 = System.monotonic_time(:microsecond)
-    a = if a.defer_prune, do: a, else: prune_witness(a)
+
+    a =
+      cond do
+        io_res.safe_wpruned != nil -> finalize_pruned_witness(a, io_res.safe_wpruned)
+        a.defer_prune -> a
+        true -> prune_witness(a)
+      end
+
     count(:commit_overlay_us, t3 - t2)
     count(:commit_prune_us, System.monotonic_time(:microsecond) - t3)
     count(:commits, 1)
-    count(:commit_sync_us, t1 - t0)
-    count(:commit_kv_us, t2 - t1)
-    count(:commit_us, System.monotonic_time(:microsecond) - t0)
+    count(:commit_sync_us, io_res.sync_us)
+    count(:commit_kv_us, io_res.kv_us)
+    count(:commit_us, io_res.io_us + (System.monotonic_time(:microsecond) - t2))
     a
   end
 
@@ -1322,7 +1678,12 @@ defmodule Exnode.Archive do
   end
 
   @doc "Disconnects the tip block (commits the batch first). Returns `{archive, block_id}`."
-  def disconnect_tip(%__MODULE__{tip: %{height: h}} = a) when h > 0 do
+  def disconnect_tip(a, extra_ops \\ [])
+
+  def disconnect_tip(%__MODULE__{flushing: f}, _extra_ops) when f != nil,
+    do: raise(ArgumentError, "disconnect_tip/2 while an async flush is in flight")
+
+  def disconnect_tip(%__MODULE__{tip: %{height: h}} = a, extra_ops) when h > 0 do
     a = flush(a)
     %{id: id} = a.tip
     rec = block_record!(a, id)
@@ -1345,7 +1706,7 @@ defmodule Exnode.Archive do
         hash: prev.hash
       })
 
-    write_with_meta(a, ops)
+    write_with_meta(a, ops ++ extra_ops)
     {%{a | committed: a.tip, epoch: a.epoch + 1, last_commit: nil}, id}
   end
 
@@ -1353,8 +1714,23 @@ defmodule Exnode.Archive do
   # earlier occurrence is already spent must not poison future input undo.
   defp overwritten_outputs(_a, []), do: []
 
-  defp overwritten_outputs(a, ops) do
-    for {_op, {:ok, coin}} <- resolve_many(a, ops), do: coin.output_id
+  defp overwritten_outputs(%__MODULE__{} = a, ops) do
+    if has_uncommitted_id_only?(a) do
+      {ids, spent_ops, unknown} = Overlay.lookup_ids_many(a.overlay, ops)
+      spent_set = MapSet.new(spent_ops)
+
+      rest =
+        Enum.reject(unknown, fn {txid, _} = op ->
+          MapSet.member?(spent_set, op) or batch_has_txid?(a, txid)
+        end)
+
+      committed_ids =
+        for {_op, {:ok, coin}} <- resolve_committed(a, rest), do: coin.output_id
+
+      Map.values(ids) ++ committed_ids
+    else
+      for {_op, {:ok, coin}} <- resolve_many(a, ops), do: coin.output_id
+    end
   end
 
   # Archives made before recording per-block overwrites still contain the
@@ -1398,6 +1774,242 @@ defmodule Exnode.Archive do
   end
 
   @doc """
+  Pre-encodes a decoded `%Block{}` into contiguous refc binaries (segment record
+  payloads + 4-byte offset tables, `tx_meta`, `tx_shapes`, and `compact_txs` for
+  milestone reconstruction). Pure, so P2P decode workers or prefetch workers run
+  it once and downstream stages (`Prefetch`, `Connect.reconstruct_block`,
+  `Archive.prepare_append`) never re-decode the raw block or copy `%Tx{}` structs
+  onto `Chain.State`.
+  """
+  def pre_encode_block(%Block{header: header, txs: txs}, opts \\ []) do
+    witness_omitted = Keyword.get(opts, :witness_omitted, false) == true
+
+    {out_iod, out_offs, nouts, in_iod, in_offs, nins, wit_iod, wit_offs, tx_meta_rev, shapes_iod,
+     compact_iod, n_tx} =
+      pre_encode_txs(
+        txs,
+        witness_omitted,
+        [],
+        [],
+        0,
+        0,
+        [],
+        [],
+        0,
+        0,
+        [],
+        [],
+        0,
+        [],
+        [],
+        [],
+        0
+      )
+
+    %{
+      hash: header.hash,
+      header: header,
+      witness_omitted: witness_omitted,
+      n_tx: n_tx,
+      nouts: nouts,
+      nins: nins,
+      outputs_bin: IO.iodata_to_binary(Enum.reverse(out_iod)),
+      outputs_offs: IO.iodata_to_binary(Enum.reverse(out_offs)),
+      inputs_bin: IO.iodata_to_binary(Enum.reverse(in_iod)),
+      inputs_offs: IO.iodata_to_binary(Enum.reverse(in_offs)),
+      witness_bin: if(witness_omitted, do: nil, else: IO.iodata_to_binary(Enum.reverse(wit_iod))),
+      witness_offs:
+        if(witness_omitted, do: nil, else: IO.iodata_to_binary(Enum.reverse(wit_offs))),
+      tx_meta_bin: :erlang.term_to_binary(Enum.reverse(tx_meta_rev)),
+      tx_shapes_bin: IO.iodata_to_binary(Enum.reverse(shapes_iod)),
+      compact_txs: IO.iodata_to_binary(Enum.reverse(compact_iod))
+    }
+  end
+
+  @doc false
+  def pre_encode_bytes(nil), do: 0
+
+  def pre_encode_bytes(pre) do
+    byte_size(pre.outputs_bin) + byte_size(pre.outputs_offs) +
+      byte_size(pre.inputs_bin) + byte_size(pre.inputs_offs) +
+      if(is_binary(pre.witness_bin), do: byte_size(pre.witness_bin), else: 0) +
+      if(is_binary(pre.witness_offs), do: byte_size(pre.witness_offs), else: 0) +
+      byte_size(pre.tx_meta_bin) + byte_size(pre.tx_shapes_bin) + byte_size(pre.compact_txs)
+  end
+
+  @doc false
+  def pre_compatible?(nil, _witness_omitted), do: false
+  def pre_compatible?(%{witness_omitted: false}, _witness_omitted), do: true
+  def pre_compatible?(%{witness_omitted: true}, true), do: true
+  def pre_compatible?(%{witness_omitted: true}, false), do: false
+
+  defp pre_encode_txs(
+         [],
+         _wo,
+         out_iod,
+         out_offs,
+         _out_byte,
+         nouts,
+         in_iod,
+         in_offs,
+         _in_byte,
+         nins,
+         wit_iod,
+         wit_offs,
+         _wit_byte,
+         tx_meta,
+         shapes,
+         compact,
+         n_tx
+       ) do
+    {out_iod, out_offs, nouts, in_iod, in_offs, nins, wit_iod, wit_offs, tx_meta, shapes, compact,
+     n_tx}
+  end
+
+  defp pre_encode_txs(
+         [tx | rest],
+         wo,
+         out_iod,
+         out_offs,
+         out_byte,
+         nouts,
+         in_iod,
+         in_offs,
+         in_byte,
+         nins,
+         wit_iod,
+         wit_offs,
+         wit_byte,
+         tx_meta,
+         shapes,
+         compact,
+         n_tx
+       ) do
+    {out_iod, out_offs, out_byte, tx_nout, unsp_rev, n_unsp} =
+      pre_encode_outputs(tx.outputs, 0, out_iod, out_offs, out_byte, [], 0)
+
+    {in_iod, in_offs, in_byte, wit_iod, wit_offs, wit_byte, tx_nin, c_ins_rev} =
+      pre_encode_inputs(
+        tx.inputs,
+        wo,
+        in_iod,
+        in_offs,
+        in_byte,
+        wit_iod,
+        wit_offs,
+        wit_byte,
+        0,
+        []
+      )
+
+    has_wit = if wo, do: false, else: tx.has_witness
+    meta = {tx.version, tx.locktime, tx_nin, tx_nout, has_wit}
+    shape = <<tx.txid::binary-size(32), tx_nin::32, tx_nout::32>>
+
+    c_tx = [
+      <<tx.txid::binary-size(32), tx_nin::32, tx_nout::32, n_unsp::32>>,
+      Enum.reverse(c_ins_rev),
+      Enum.reverse(unsp_rev)
+    ]
+
+    pre_encode_txs(
+      rest,
+      wo,
+      out_iod,
+      out_offs,
+      out_byte,
+      nouts + tx_nout,
+      in_iod,
+      in_offs,
+      in_byte,
+      nins + tx_nin,
+      wit_iod,
+      wit_offs,
+      wit_byte,
+      [meta | tx_meta],
+      [shape | shapes],
+      [c_tx | compact],
+      n_tx + 1
+    )
+  end
+
+  defp pre_encode_outputs([], vout, out_iod, out_offs, out_byte, unsp, n_unsp),
+    do: {out_iod, out_offs, out_byte, vout, unsp, n_unsp}
+
+  defp pre_encode_outputs([o | rest], vout, out_iod, out_offs, out_byte, unsp, n_unsp) do
+    enc = Codec.encode_output(o)
+    len = IO.iodata_length(enc)
+
+    {unsp, n_unsp} =
+      if Script.unspendable?(o.script_pubkey),
+        do: {[<<vout::32>> | unsp], n_unsp + 1},
+        else: {unsp, n_unsp}
+
+    pre_encode_outputs(
+      rest,
+      vout + 1,
+      [enc | out_iod],
+      [<<out_byte::32>> | out_offs],
+      out_byte + len,
+      unsp,
+      n_unsp
+    )
+  end
+
+  defp pre_encode_inputs(
+         [],
+         _wo,
+         in_iod,
+         in_offs,
+         in_byte,
+         wit_iod,
+         wit_offs,
+         wit_byte,
+         nin,
+         c_ins
+       ),
+       do: {in_iod, in_offs, in_byte, wit_iod, wit_offs, wit_byte, nin, c_ins}
+
+  defp pre_encode_inputs(
+         [i | rest],
+         wo,
+         in_iod,
+         in_offs,
+         in_byte,
+         wit_iod,
+         wit_offs,
+         wit_byte,
+         nin,
+         c_ins
+       ) do
+    enc_in = Codec.encode_input(i)
+    in_len = IO.iodata_length(enc_in)
+    c_in = <<i.prev_hash::binary-size(32), i.prev_index::32>>
+
+    {wit_iod, wit_offs, wit_byte} =
+      if wo do
+        {wit_iod, wit_offs, wit_byte}
+      else
+        enc_w = Codec.encode_witness(i.witness)
+        w_len = IO.iodata_length(enc_w)
+        {[enc_w | wit_iod], [<<wit_byte::32>> | wit_offs], wit_byte + w_len}
+      end
+
+    pre_encode_inputs(
+      rest,
+      wo,
+      [enc_in | in_iod],
+      [<<in_byte::32>> | in_offs],
+      in_byte + in_len,
+      wit_iod,
+      wit_offs,
+      wit_byte,
+      nin + 1,
+      [c_in | c_ins]
+    )
+  end
+
+  @doc """
   The part of archiving a new block that depends only on the block, its
   `spent` output ids, its ids (`%{block: id, out: base_out, inp: base_in}`,
   as `next_ids/1` will return just before it is connected) and, optionally,
@@ -1411,13 +2023,26 @@ defmodule Exnode.Archive do
         ids,
         delta \\ nil,
         reader \\ nil,
-        history \\ nil
+        history \\ nil,
+        opts \\ []
       ) do
     t0 = System.monotonic_time(:microsecond)
-    p = encode_append(block, height, spent, ids)
+    witness_omitted = Keyword.get(opts, :witness_omitted, false) == true
+    pre = Keyword.get(opts, :pre)
+
+    p =
+      if pre_compatible?(pre, witness_omitted) do
+        encode_append_pre(pre, height, spent, ids, witness_omitted)
+      else
+        block = if block.txs == nil, do: elem(Block.decode_exact(block.raw), 1), else: block
+        encode_append(block, height, spent, ids, opts)
+      end
 
     p =
       case delta do
+        %{id_only: true, created: created, spent: sp} ->
+          Map.put(p, :overlay, Overlay.prepare_block_ids(ids.block, created, sp))
+
         %{created: created, spent: sp} ->
           Map.put(p, :overlay, Overlay.prepare_block(ids.block, created, sp))
 
@@ -1442,29 +2067,230 @@ defmodule Exnode.Archive do
           Map.put(p, :history, %{epoch: r.epoch, rows: rows})
       end
 
+    p =
+      if history == :unique or
+           (is_map(p) and Map.get(p, :history) == :unique) do
+        own_tx_ops =
+          case for {txid, es} <- p.own,
+                   into: <<>>,
+                   do:
+                     (
+                       v = Codec.encode_txindex(Enum.reverse(es))
+                       <<txid::binary-size(32), byte_size(v)::32, v::binary>>
+                     ) do
+            <<>> -> []
+            bin -> [{:put_packed, :txindex, 32, :var, bin}]
+          end
+
+        has_dup_own = Enum.any?(p.own, fn {_t, es} -> match?([_, _ | _], es) end)
+        Map.merge(p, %{own_tx_ops: own_tx_ops, has_dup_own: has_dup_own})
+      else
+        p
+      end
+
+    p =
+      if witness_omitted and ids.block == height do
+        prev_id = if height == 0, do: nil, else: ids.block - 1
+
+        rec = %{
+          hash: block.header.hash,
+          header: Header.encode(block.header),
+          height: height,
+          prev_id: prev_id,
+          base_out: ids.out,
+          base_in: ids.inp,
+          txs: p.tx_meta,
+          n_tx: length(p.tx_meta),
+          undo: spent || [],
+          overwritten: [],
+          witness_omitted: true
+        }
+
+        Map.merge(p, %{rec: rec, rec_bin: :erlang.term_to_binary(rec)})
+      else
+        Map.put(p, :header_bin, Header.encode(block.header))
+      end
+
     # Records as one binary each: sent between processes by reference.
     segs =
-      Map.new(p.segs, fn {k, {recs, rel, total}} ->
-        {k, {IO.iodata_to_binary(recs), rel, total}}
+      Map.new(p.segs, fn
+        {k, {bin, rel, total}} when is_binary(bin) ->
+          {k, {bin, rel, total}}
+
+        {k, {recs, rel, total}} ->
+          {k, {IO.iodata_to_binary(recs), rel, total}}
       end)
 
     Map.merge(p, %{segs: segs, prepare_us: System.monotonic_time(:microsecond) - t0})
   end
+
+  defp encode_append_pre(
+         pre,
+         height,
+         spent,
+         %{block: id, out: base_out, inp: base_in} = ids,
+         witness_omitted
+       ) do
+    segs =
+      if witness_omitted do
+        %{
+          outputs:
+            Segments.layout_preencoded(
+              pre.outputs_bin,
+              pre.outputs_offs,
+              pre.nouts,
+              base_out,
+              @sparse
+            ),
+          inputs:
+            Segments.layout_preencoded(
+              pre.inputs_bin,
+              pre.inputs_offs,
+              pre.nins,
+              base_in,
+              @sparse
+            )
+        }
+      else
+        %{
+          outputs:
+            Segments.layout_preencoded(
+              pre.outputs_bin,
+              pre.outputs_offs,
+              pre.nouts,
+              base_out,
+              @sparse
+            ),
+          inputs:
+            Segments.layout_preencoded(
+              pre.inputs_bin,
+              pre.inputs_offs,
+              pre.nins,
+              base_in,
+              @sparse
+            ),
+          witness:
+            Segments.layout_preencoded(
+              pre.witness_bin,
+              pre.witness_offs,
+              pre.nins,
+              base_in,
+              @sparse
+            )
+        }
+      end
+
+    tx_meta =
+      case :erlang.binary_to_term(pre.tx_meta_bin) do
+        list when witness_omitted and not pre.witness_omitted ->
+          for {v, l, ni, no, _hw} <- list, do: {v, l, ni, no, false}
+
+        list ->
+          list
+      end
+
+    %{
+      ids: ids,
+      hash: pre.hash,
+      height: height,
+      witness_omitted: witness_omitted,
+      segs: segs,
+      nouts: pre.nouts,
+      nins: pre.nins,
+      tx_meta: tx_meta,
+      own: own_txindex_shapes(id, pre.tx_shapes_bin, 0, base_out, base_in, %{}),
+      spend: if(spent, do: spend_ops_shapes(id, base_in, pre.tx_shapes_bin, spent), else: [])
+    }
+  end
+
+  defp own_txindex_shapes(_id, <<>>, _pos, _o, _i, m), do: m
+
+  defp own_txindex_shapes(
+         id,
+         <<t::binary-size(32), ni::32, no::32, rest::binary>>,
+         pos,
+         o,
+         i,
+         m
+       ) do
+    e = {id, pos, o, no, i}
+
+    m =
+      case m do
+        %{^t => es} -> %{m | t => [e | es]}
+        _ -> Map.put(m, t, [e])
+      end
+
+    own_txindex_shapes(id, rest, pos + 1, o + no, i + ni, m)
+  end
+
+  defp spend_ops_shapes(
+         block_id,
+         base_in,
+         <<_cb_txid::binary-size(32), cb_nin::32, _cb_no::32, rest::binary>>,
+         spent
+       ) do
+    case spend_shapes_loop(rest, base_in + cb_nin, spent, block_id, <<>>) do
+      {<<>>, []} -> []
+      {bin, []} -> [{:put_packed, :spends, 8, 12, bin}]
+      {_, _} -> raise ArgumentError, "more spent output ids than non-coinbase inputs"
+    end
+  end
+
+  defp spend_shapes_loop(<<>>, _i, rest, _b, acc), do: {acc, rest}
+
+  defp spend_shapes_loop(
+         <<_txid::binary-size(32), nin::32, _no::32, rest::binary>>,
+         i,
+         spent,
+         b,
+         acc
+       ) do
+    {acc, i, spent} = spend_n_inputs(nin, i, spent, b, acc)
+    spend_shapes_loop(rest, i, spent, b, acc)
+  end
+
+  defp spend_n_inputs(0, i, spent, _b, acc), do: {acc, i, spent}
+
+  defp spend_n_inputs(n, i, [out | spent], b, acc),
+    do: spend_n_inputs(n - 1, i + 1, spent, b, <<acc::binary, out::64, b::32, i::64>>)
+
+  defp spend_n_inputs(_n, _i, [], _b, _acc),
+    do: raise(ArgumentError, "fewer spent output ids than non-coinbase inputs")
 
   # Encoding shared by both paths of append/5.
   defp encode_append(
          %Block{} = block,
          height,
          spent,
-         %{block: id, out: base_out, inp: base_in} = ids
+         %{block: id, out: base_out, inp: base_in} = ids,
+         opts
        ) do
+    witness_omitted = Keyword.get(opts, :witness_omitted, false) == true
     out_recs = for tx <- block.txs, o <- tx.outputs, do: Codec.encode_output(o)
     in_recs = for tx <- block.txs, i <- tx.inputs, do: Codec.encode_input(i)
-    wit_recs = for tx <- block.txs, i <- tx.inputs, do: Codec.encode_witness(i.witness)
+
+    segs =
+      if witness_omitted do
+        %{
+          outputs: Segments.layout(out_recs, base_out, @sparse),
+          inputs: Segments.layout(in_recs, base_in, @sparse)
+        }
+      else
+        wit_recs = for tx <- block.txs, i <- tx.inputs, do: Codec.encode_witness(i.witness)
+
+        %{
+          outputs: Segments.layout(out_recs, base_out, @sparse),
+          inputs: Segments.layout(in_recs, base_in, @sparse),
+          witness: Segments.layout(wit_recs, base_in, @sparse)
+        }
+      end
 
     {tx_meta, {_, _}} =
       Enum.map_reduce(block.txs, {base_out, base_in}, fn tx, {o, i} ->
-        {{tx.version, tx.locktime, length(tx.inputs), length(tx.outputs), tx.has_witness},
+        has_wit = if witness_omitted, do: false, else: tx.has_witness
+
+        {{tx.version, tx.locktime, length(tx.inputs), length(tx.outputs), has_wit},
          {o + length(tx.outputs), i + length(tx.inputs)}}
       end)
 
@@ -1472,11 +2298,8 @@ defmodule Exnode.Archive do
       ids: ids,
       hash: block.header.hash,
       height: height,
-      segs: %{
-        outputs: Segments.layout(out_recs, base_out, @sparse),
-        inputs: Segments.layout(in_recs, base_in, @sparse),
-        witness: Segments.layout(wit_recs, base_in, @sparse)
-      },
+      witness_omitted: witness_omitted,
+      segs: segs,
       nouts: length(out_recs),
       nins: length(in_recs),
       tx_meta: tx_meta,
@@ -1485,82 +2308,139 @@ defmodule Exnode.Archive do
     }
   end
 
-  # A `prepare_append/7` result for this exact block, height and ids.
-  defp usable_prepared(a, block, height, %{ids: ids, hash: hash, height: height} = p) do
-    if ids == a.next and hash == block.header.hash, do: p
+  # A `prepare_append/8` result for this exact block, height, ids, and witness mode.
+  defp usable_prepared(
+         a,
+         block,
+         height,
+         %{ids: ids, hash: hash, height: height, witness_omitted: wo} = p,
+         witness_omitted
+       ) do
+    if ids == a.next and hash == block.header.hash and wo == witness_omitted, do: p
   end
 
-  defp usable_prepared(_a, _block, _height, _p), do: nil
+  defp usable_prepared(_a, _block, _height, _p, _witness_omitted), do: nil
 
   defp append(a, %Block{} = block, height, spent, opts) do
     t0 = System.monotonic_time(:microsecond)
+    witness_omitted = Keyword.get(opts, :witness_omitted, false) == true
 
     # connect/5 passes :prepared only when it matches this block and a.next.
-    p = opts[:prepared] || encode_append(block, height, spent, a.next)
+    p =
+      cond do
+        opts[:prepared] != nil ->
+          opts[:prepared]
+
+        pre_compatible?(opts[:pre], witness_omitted) ->
+          encode_append_pre(opts[:pre], height, spent, a.next, witness_omitted)
+
+        true ->
+          block = if block.txs == nil, do: elem(Block.decode_exact(block.raw), 1), else: block
+          encode_append(block, height, spent, a.next, witness_omitted: witness_omitted)
+      end
 
     %{block: id, out: base_out, inp: base_in} = p.ids
     t1 = System.monotonic_time(:microsecond)
 
+    kinds = if p.witness_omitted, do: [:outputs, :inputs], else: [:outputs, :inputs, :witness]
+
     {segs, locs, firsts} =
-      Enum.reduce([:outputs, :inputs, :witness], {a.segs, [], %{}}, fn kind,
-                                                                       {segs, ops, firsts} ->
+      Enum.reduce(kinds, {a.segs, [], %{}}, fn kind, {segs, ops, firsts} ->
         {s, first, sparse} = Segments.append_layout(segs[kind], p.segs[kind])
         {Map.put(segs, kind, s), ops ++ sparse_ops(kind, sparse), Map.put(firsts, kind, first)}
       end)
 
-    # Every block has a coinbase input, so it has witness records, all in one
-    # segment. Its exact start is kept: with pruning, the sparse-index entry of
-    # its first id may point into a deleted segment.
-    {wseg, _} = wloc = firsts.witness
-    a = %{a | wseg_max: Map.update(a.wseg_max, wseg, height, &max(&1, height))}
+    # Every full-witness block has a coinbase input, so it has witness records,
+    # all in one segment. Witness-omitted milestone blocks write zero witness
+    # records and mark `witness_omitted: true` so readers report :witness_pruned.
+    {a, wit_fields} =
+      if p.witness_omitted do
+        {a, %{witness_omitted: true}}
+      else
+        {wseg, _} = wloc = firsts.witness
+        a = %{a | wseg_max: Map.update(a.wseg_max, wseg, height, &max(&1, height))}
+        {a, %{wseg: wseg, wloc: wloc}}
+      end
+
     tx_meta = p.tx_meta
     prev_id = if height == 0, do: nil, else: a.tip.id
     t2 = System.monotonic_time(:microsecond)
     history = if Map.has_key?(p, :history), do: p.history, else: opts[:history]
+    unique_fast? = opts[:unique_txids] == true and a.next.block == height
 
-    txindex =
-      if opts[:index_txs],
-        do:
-          txindex_lists(a, p.own, history, opts[:unique_txids] == true and a.next.block == height),
-        else: %{}
+    {txindex, pre_tx_ops} =
+      cond do
+        not opts[:index_txs] ->
+          {%{}, nil}
+
+        unique_fast? and Map.get(p, :own_tx_ops) != nil and not Map.get(p, :has_dup_own, true) and
+            not batch_overlap?(a, p.own) ->
+          count(:txindex_skipped, map_size(p.own))
+          {p.own, p.own_tx_ops}
+
+        true ->
+          {txindex_lists(a, p.own, history, unique_fast?), nil}
+      end
 
     repeated =
-      for {txid, [_, _ | _] = entries} <- txindex,
-          {_b, _pos, _base, n, _} = List.last(entries),
-          v <- 0..(n - 1)//1,
-          do: {txid, v}
+      if pre_tx_ops != nil do
+        []
+      else
+        for {txid, [_, _ | _] = entries} <- txindex,
+            {_b, _pos, _base, n, _} = List.last(entries),
+            v <- 0..(n - 1)//1,
+            do: {txid, v}
+      end
 
     t3 = System.monotonic_time(:microsecond)
     overwritten = overwritten_outputs(a, repeated)
     t4 = System.monotonic_time(:microsecond)
 
-    rec = %{
-      hash: block.header.hash,
-      header: Header.encode(block.header),
-      height: height,
-      prev_id: prev_id,
-      base_out: base_out,
-      base_in: base_in,
-      txs: tx_meta,
-      n_tx: length(tx_meta),
-      undo: spent || [],
-      wseg: wseg,
-      wloc: wloc,
-      overwritten: overwritten
-    }
+    {rec, rec_bin} =
+      case p do
+        %{rec: %{prev_id: ^prev_id} = pre_rec, rec_bin: pre_bin}
+        when overwritten == [] and p.witness_omitted ->
+          {pre_rec, pre_bin}
+
+        _ ->
+          header_bin = Map.get_lazy(p, :header_bin, fn -> Header.encode(block.header) end)
+
+          r =
+            Map.merge(
+              %{
+                hash: block.header.hash,
+                header: header_bin,
+                height: height,
+                prev_id: prev_id,
+                base_out: base_out,
+                base_in: base_in,
+                txs: tx_meta,
+                n_tx: length(tx_meta),
+                undo: spent || [],
+                overwritten: overwritten
+              },
+              wit_fields
+            )
+
+          {r, :erlang.term_to_binary(r)}
+      end
 
     # One packed put (KV.write/3) for the block's txindex rows: 32-byte
     # txid keys, length-prefixed values.
     tx_ops =
-      case for {txid, list} <- txindex,
-               into: <<>>,
-               do:
-                 (
-                   v = Codec.encode_txindex(list)
-                   <<txid::binary-size(32), byte_size(v)::32, v::binary>>
-                 ) do
-        <<>> -> []
-        bin -> [{:put_packed, :txindex, 32, :var, bin}]
+      if pre_tx_ops != nil do
+        pre_tx_ops
+      else
+        case for {txid, list} <- txindex,
+                 into: <<>>,
+                 do:
+                   (
+                     v = Codec.encode_txindex(list)
+                     <<txid::binary-size(32), byte_size(v)::32, v::binary>>
+                   ) do
+          <<>> -> []
+          bin -> [{:put_packed, :txindex, 32, :var, bin}]
+        end
       end
 
     t4a = System.monotonic_time(:microsecond)
@@ -1570,7 +2450,7 @@ defmodule Exnode.Archive do
 
     ops =
       [
-        {:put, :blocks, <<id::32>>, :erlang.term_to_binary(rec)},
+        {:put, :blocks, <<id::32>>, rec_bin},
         {:put, :blockhash, block.header.hash, <<id::32>>},
         {:put, :meta, "ntx" <> block.header.hash, <<length(tx_meta)::32>>}
       ] ++
@@ -1625,19 +2505,44 @@ defmodule Exnode.Archive do
     own
   end
 
+  defp batch_overlap?(%__MODULE__{batch: b, flushing: nil}, own),
+    do: map_overlap?(b.txindex, own)
+
+  defp batch_overlap?(%__MODULE__{batch: b, flushing: f}, own),
+    do: map_overlap?(b.txindex, own) or map_overlap?(f.txindex, own)
+
+  defp map_overlap?(batch, _own) when map_size(batch) == 0, do: false
+
+  defp map_overlap?(batch, own) do
+    Enum.any?(Map.keys(own), &is_map_key(batch, &1))
+  end
+
+  defp batch_prior_txindex(%__MODULE__{batch: b, flushing: nil}, t),
+    do: Map.fetch(b.txindex, t)
+
+  defp batch_prior_txindex(%__MODULE__{batch: b, flushing: f}, t) do
+    case Map.fetch(b.txindex, t) do
+      {:ok, _} = hit -> hit
+      :error -> Map.fetch(f.txindex, t)
+    end
+  end
+
   defp txindex_lists(a, own, _history, true) do
-    batch = a.batch.txindex
     count(:txindex_skipped, map_size(own))
 
     Map.new(own, fn {t, es} ->
-      prior = Map.get(batch, t, [])
+      prior =
+        case batch_prior_txindex(a, t) do
+          {:ok, list} -> list
+          :error -> []
+        end
+
       {t, prior ++ Enum.reverse(es)}
     end)
   end
 
   defp txindex_lists(a, own, history, false) do
-    batch = a.batch.txindex
-    missing = for {t, _} <- own, not is_map_key(batch, t), do: t
+    missing = for {t, _} <- own, not batch_has_txid?(a, t), do: t
 
     {known, read} =
       case history do
@@ -1662,11 +2567,11 @@ defmodule Exnode.Archive do
 
     Map.new(own, fn {t, es} ->
       prior =
-        case batch do
-          %{^t => list} ->
+        case batch_prior_txindex(a, t) do
+          {:ok, list} ->
             list
 
-          _ ->
+          :error ->
             case Map.fetch!(rows, t) do
               {:ok, bin} -> decode_txindex!(a.kv.guard, bin)
               :not_found -> []
@@ -1814,19 +2719,27 @@ defmodule Exnode.Archive do
   def have_block_data?(%__MODULE__{} = a, hash) do
     case block_id(a, hash) do
       nil -> false
-      id -> on_chain?(a, id) or witness_pruned(a) < 0 or not witness_pruned?(a, id)
+      id -> on_chain?(a, id) or not witness_pruned?(a, id)
     end
   end
 
   @doc "Subset of `hashes` whose block data is present in the archive (batched `:blockhash` lookup)."
   def have_block_data_many(%__MODULE__{}, []), do: MapSet.new()
 
-  def have_block_data_many(%__MODULE__{kv: kv, batch: batch} = a, hashes) do
+  def have_block_data_many(%__MODULE__{kv: kv, batch: batch, flushing: flushing} = a, hashes) do
+    flushing_bh = if flushing != nil, do: flushing.blockhash, else: %{}
+
     {in_batch, lookup} =
       Enum.reduce(hashes, {[], []}, fn h, {ib, lk} ->
         case batch.blockhash do
-          %{^h => id} -> {[{h, id} | ib], lk}
-          _ -> {ib, [h | lk]}
+          %{^h => id} ->
+            {[{h, id} | ib], lk}
+
+          _ ->
+            case flushing_bh do
+              %{^h => id} -> {[{h, id} | ib], lk}
+              _ -> {ib, [h | lk]}
+            end
         end
       end)
 
@@ -1867,10 +2780,12 @@ defmodule Exnode.Archive do
   @doc "Whether block `id`'s witness data is pruned (now)."
   def witness_pruned?(%__MODULE__{} = a, id), do: rec_pruned?(a, block_record!(a, id))
 
-  # A block record without `:wseg` has no witness segment to lose.
+  # A block record without `:wseg` has no witness segment to lose, unless its
+  # witnesses were intentionally omitted during milestone MSG_BLOCK sync.
   @doc false
   def rec_pruned?(a, rec) do
     case rec do
+      %{witness_omitted: true} -> true
       %{wseg: s} -> s <= witness_pruned(a)
       _ -> false
     end
