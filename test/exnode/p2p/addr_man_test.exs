@@ -65,11 +65,16 @@ defmodule Exnode.P2P.AddrManTest do
 
   test "peers.dat survives a restart with tried and new entries in place", %{tmp_dir: dir} do
     path = Path.join(dir, "peers.dat")
-    {:ok, am} = AddrMan.start_link(path: path, magic: @magic)
+    # A fixed bucket key: with a random one, some of these 80 addresses
+    # (all from one source) land on a taken new-table slot and are not
+    # stored, so marking the first 10 good could promote fewer than 10.
+    key = :binary.copy(<<7>>, 32)
+    {:ok, am} = AddrMan.start_link(path: path, magic: @magic, key: key)
     src = {:ipv4, <<9, 9, 9, 9>>, 8333}
     addrs = for a <- 1..40, b <- [1, 2], do: addr(a, b)
     AddrMan.add(am, addrs, src, 2 * 3600)
-    for a <- Enum.take(addrs, 10), do: AddrMan.good(am, AddrMan.key(a))
+    stored = Enum.filter(addrs, &AddrMan.find_entry(am, AddrMan.key(&1)))
+    for a <- Enum.take(stored, 10), do: AddrMan.good(am, AddrMan.key(a))
     n = AddrMan.size(am)
     assert n > 50
 
