@@ -170,6 +170,27 @@ defmodule Exnode.BulkIBD.P2PTest do
       assert Snapshot.latest_valid(client_chain_dir) != nil
       refute BulkP2P.eligible?(client_chain_dir)
 
+      # Headers 121..130, synced during the bulk phase, are carried over: a node
+      # with no peers starts with its best header at 130, not at the milestone.
+      offline_name = :"BulkHeadersCarry_#{System.unique_integer([:positive])}"
+
+      {:ok, _sup} =
+        Node.start_link(
+          name: offline_name,
+          chain: :regtest,
+          datadir: client_data,
+          connect: [],
+          assume_valid: "0"
+        )
+
+      try do
+        on = Node.names(offline_name)
+        assert State.tip(on.chain_state).hash == ms_block.header.hash
+        assert Headers.best_header(on.headers).hash == tip130.header.hash
+      after
+        Node.stop(offline_name)
+      end
+
       # Hand over directly to a real Exnode.Node connecting to the same seeder for 121..130
       client_name = :"BulkHandoverP2P_#{System.unique_integer([:positive])}"
 

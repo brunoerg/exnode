@@ -232,6 +232,7 @@ defmodule Exnode.BulkIBD do
       with {:ok, p2a} <- run_phase2a(p1, cfg, dirs),
            {:ok, p2b} <- run_phase2b(p1, p2a, cfg, dirs),
            {:ok, p2c_ms} <- run_phase2c(hot_dir, guard, kv, p1, p2a, p2b, milestone, cfg, dirs) do
+        write_staging_headers!(chain_dir, guard, Map.get(bundle, :staging_headers, []))
         finalize_clean_kv!(kv, guard, chain_dir, cfg.snapshot?, dirs.tmp)
         total_ms = System.monotonic_time(:millisecond) - t_total0
 
@@ -657,6 +658,31 @@ defmodule Exnode.BulkIBD do
     end
 
     File.rm_rf(tmp_dir)
+    :ok
+  end
+
+  # Headers above the milestone that the bulk P2P stack already synced go to
+  # staging `:headers_cache`, where `Exnode.Node` loads ahead-of-tip headers on
+  # start. Without them the node restarts headers sync from the milestone with a
+  # single sync peer. Written while `flush.lock` is still held, so a crash here
+  # leaves the bulk ingest incomplete rather than a clean store with a partial cache.
+  defp write_staging_headers!(_chain_dir, _guard, []), do: :ok
+
+  defp write_staging_headers!(chain_dir, guard, entries) do
+    {:ok, skv} =
+      KV.open(Path.join(chain_dir, "staging"),
+        mode: :staging,
+        guard: guard,
+        block_cache_bytes: 4 * 1024 * 1024
+      )
+
+    try do
+      :ok = KV.write(skv, Headers.cache_ops(entries), sync: false)
+      :ok = KV.sync_wal!(skv)
+    after
+      KV.close(skv)
+    end
+
     :ok
   end
 
