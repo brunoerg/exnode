@@ -32,7 +32,17 @@ defmodule Exnode.BulkIBD.P2P do
   alias Exnode.Chain.Headers
   alias Exnode.Crypto.Hash
   alias Exnode.Node.Runtime
-  alias Exnode.P2P.{AddrMan, BlockDownload, BlockServing, Connman, DecodeBudget, HighBandwidth}
+
+  alias Exnode.P2P.{
+    AddrMan,
+    BanMan,
+    BlockDownload,
+    BlockServing,
+    Connman,
+    DecodeBudget,
+    HighBandwidth
+  }
+
   alias Exnode.P2P.{Message, SyncState}
   alias Exnode.Store.Guard
   alias Exnode.Validation.Milestone
@@ -118,6 +128,7 @@ defmodule Exnode.BulkIBD.P2P do
       clock: clock,
       headers: n.headers,
       addrman: n.addrman,
+      banman: n.banman,
       sync: n.sync,
       chain_state: n.chain_state,
       block_download: n.block_download,
@@ -138,17 +149,32 @@ defmodule Exnode.BulkIBD.P2P do
     default_full = max(1, div(bulk_peers * 3, 5))
     default_block_relay = max(0, bulk_peers - default_full)
 
+    banlist_path =
+      case Keyword.get(opts, :banlist_path) do
+        nil -> Path.join(chain_dir, "banlist.json")
+        path -> Path.expand(path, chain_dir)
+      end
+
+    banman_opts =
+      [
+        name: n.banman,
+        magic: params.magic,
+        clock: clock,
+        discouraged_path: Path.join(chain_dir, "discouraged.dat"),
+        banlist_path: banlist_path
+      ] ++ Keyword.take(opts, [:bantime, :static_bans])
+
     connman_opts =
       [
         name: n.connman,
         node: node_ctx,
         node_name: run_name,
         peer_sup: n.peer_sup,
+        banman: n.banman,
         magic: params.magic,
         max_outbound_full_relay: Keyword.get(opts, :max_outbound_full_relay, default_full),
         max_block_relay: Keyword.get(opts, :max_block_relay, default_block_relay),
-        anchors_path: Path.join(chain_dir, "anchors.dat"),
-        discouraged_path: Path.join(chain_dir, "discouraged.dat")
+        anchors_path: Path.join(chain_dir, "anchors.dat")
       ] ++
         Keyword.take(opts, [:connect, :max_connections])
 
@@ -190,6 +216,7 @@ defmodule Exnode.BulkIBD.P2P do
        path: Path.join(chain_dir, "peers.dat"),
        magic: params.magic,
        clock: fn -> Clock.now(clock) end},
+      {BanMan, banman_opts},
       {SyncState, name: n.sync},
       {BlockDownload, bd_opts},
       {HighBandwidth, name: n.high_bandwidth},

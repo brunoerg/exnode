@@ -317,7 +317,8 @@ defmodule Exnode.P2P.Wave4HardeningTest do
         tick_ms: nil
       }
 
-      {:ok, pid} = Peer.start_link(%{node: node, conn_type: :inbound})
+      pid = start_supervised!({Peer, %{node: node, conn_type: :inbound}})
+      ref = Process.monitor(pid)
       {:ok, client} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
       {:ok, server_sock} = :gen_tcp.accept(lsock)
       :ok = :gen_tcp.controlling_process(server_sock, pid)
@@ -369,6 +370,7 @@ defmodule Exnode.P2P.Wave4HardeningTest do
 
       send(holder, :release)
       :gen_tcp.close(client)
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:closed, _}}}, 1_000
       :gen_tcp.close(lsock)
     end
   end

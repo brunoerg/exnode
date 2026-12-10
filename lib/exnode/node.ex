@@ -9,7 +9,7 @@ defmodule Exnode.Node do
       ├─ ScriptExec (the shared native script executor)
       ├─ ChainState
       ├─ Relay (rest_for_one): MempoolVerify (Task.Supervisor), Mempool, TxRelay
-      ├─ P2P (rest_for_one): Book (AddrMan), SyncState, BlockDownload,
+      ├─ P2P (rest_for_one): Book (AddrMan), BanMan, SyncState, BlockDownload,
        │    HighBandwidth, BlockServing, DecodeBudget, Conns (one_for_all): PeerSup, Connman; Listener (optional)
       └─ Services (one_for_one): BlockFilter, Scripthash, RPC, REST (optional)
 
@@ -79,7 +79,7 @@ defmodule Exnode.Node do
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Node.Runtime
   alias Exnode.P2P.BlockDownload
-  alias Exnode.P2P.{AddrMan, Connman, Listener, SyncState}
+  alias Exnode.P2P.{AddrMan, BanMan, Connman, Listener, SyncState}
   alias Exnode.Store.Guard
 
   def start_link(opts),
@@ -110,6 +110,7 @@ defmodule Exnode.Node do
       handles: Runtime.handles_table(prefix),
       headers: Module.concat(prefix, Headers),
       addrman: Module.concat(prefix, AddrMan),
+      banman: Module.concat(prefix, BanMan),
       sync: Module.concat(prefix, SyncState),
       peer_sup: Module.concat(prefix, PeerSup),
       local_nonces: Module.concat(prefix, LocalNonces),
@@ -155,7 +156,7 @@ defmodule Exnode.Node do
         sup -> for {_, pid, _, _} <- DynamicSupervisor.which_children(sup), is_pid(pid), do: pid
       end
 
-    Exnode.Clock.tick([n.block_download | peers] ++ [n.tx_relay, n.connman])
+    Exnode.Clock.tick([n.block_download | peers] ++ [n.tx_relay, n.banman, n.connman])
   end
 
   @doc "The P2P port the node's listener bound (`listen: 0` picks a free one); nil if not listening."
@@ -208,6 +209,7 @@ defmodule Exnode.Node do
           headers: n.headers,
           mempool: n.mempool,
           tx_relay: n.tx_relay,
+          banman: n.banman,
           connman: n.connman,
           params: params,
           services: node.services,
@@ -374,6 +376,7 @@ defmodule Exnode.Node do
       reachable_nets: reachable_nets,
       headers: n.headers,
       addrman: n.addrman,
+      banman: n.banman,
       sync: n.sync,
       chain_state: n.chain_state,
       block_download: n.block_download,
@@ -408,15 +411,33 @@ defmodule Exnode.Node do
       serve_headers: Keyword.get(opts, :serve_headers, true)
     }
 
+    banlist_path =
+      case Keyword.get(opts, :banlist_path) do
+        nil ->
+          Path.join([datadir, Atom.to_string(chain), "banlist.json"])
+
+        path ->
+          Path.expand(path, Path.join([datadir, Atom.to_string(chain)]))
+      end
+
+    banman_opts =
+      [
+        name: n.banman,
+        magic: params.magic,
+        clock: clock,
+        discouraged_path: Path.join([datadir, Atom.to_string(chain), "discouraged.dat"]),
+        banlist_path: banlist_path
+      ] ++ Keyword.take(opts, [:bantime, :static_bans, :discouraged_cap])
+
     connman_opts =
       [
         name: n.connman,
         node: node,
         node_name: name,
         peer_sup: n.peer_sup,
+        banman: n.banman,
         magic: params.magic,
-        anchors_path: Path.join([datadir, Atom.to_string(chain), "anchors.dat"]),
-        discouraged_path: Path.join([datadir, Atom.to_string(chain), "discouraged.dat"])
+        anchors_path: Path.join([datadir, Atom.to_string(chain), "anchors.dat"])
       ] ++
         Keyword.take(opts, [
           :connect,
@@ -641,6 +662,7 @@ defmodule Exnode.Node do
                  magic: params.magic,
                  clock: fn -> Exnode.Clock.now(clock) end}
               ]),
+              {BanMan, banman_opts},
               {SyncState, name: n.sync},
               {BlockDownload,
                name: n.block_download,

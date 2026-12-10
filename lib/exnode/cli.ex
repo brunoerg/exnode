@@ -51,7 +51,10 @@ defmodule Exnode.CLI do
     proxy: :string,
     onion: :string,
     proxyrandomize: :boolean,
-    onlynet: :keep
+    onlynet: :keep,
+    ban: :keep,
+    bantime: :integer,
+    banlist: :string
   ]
 
   @doc "`mix exnode.node` and `bin/exnoded`: runs a node until it stops."
@@ -82,6 +85,9 @@ defmodule Exnode.CLI do
     proxy = parse_proxy_opt(opts[:proxy], "--proxy")
     onion = parse_proxy_opt(opts[:onion], "--onion")
     onlynet = parse_onlynet_opts(Keyword.get_values(opts, :onlynet))
+    static_bans = parse_ban_opts(Keyword.get_values(opts, :ban))
+    bantime = parse_bantime_opt(opts[:bantime])
+    banlist_path = resolve_banlist_path(opts[:banlist], datadir, chain)
 
     proxy_cfg = Exnode.P2P.Socks5.config(proxy: proxy, onion: onion)
     reachable_nets = Exnode.P2P.Socks5.reachable_nets(proxy_cfg, onlynet)
@@ -174,6 +180,9 @@ defmodule Exnode.CLI do
         if(proxy, do: [proxy: proxy], else: []) ++
         if(onion, do: [onion: onion], else: []) ++
         if(onlynet == [], do: [], else: [onlynet: onlynet]) ++
+        if(static_bans == [], do: [], else: [static_bans: static_bans]) ++
+        if(bantime, do: [bantime: bantime], else: []) ++
+        if(banlist_path, do: [banlist_path: banlist_path], else: []) ++
         if(opts[:listen], do: [listen: opts[:listen]], else: []) ++
         if(opts[:max_connections], do: [max_connections: opts[:max_connections]], else: []) ++
         case opts[:script_workers] do
@@ -345,6 +354,36 @@ defmodule Exnode.CLI do
     |> Enum.uniq()
   end
 
+  defp parse_ban_opts(values) do
+    Enum.map(values, fn s ->
+      case Exnode.P2P.SubNet.parse(s) do
+        {:ok, subnet} ->
+          subnet
+
+        :error ->
+          fail(
+            "invalid --ban target #{inspect(s)}; expected IP, IP/CIDR, IP/netmask, or Tor v3 .onion"
+          )
+      end
+    end)
+    |> Enum.uniq()
+  end
+
+  defp parse_bantime_opt(nil), do: nil
+  defp parse_bantime_opt(n) when is_integer(n) and n >= 1, do: n
+
+  defp parse_bantime_opt(other),
+    do: fail("invalid --bantime #{inspect(other)}; expected integer >= 1 (seconds)")
+
+  defp resolve_banlist_path(nil, _datadir, _chain), do: nil
+
+  defp resolve_banlist_path("", _datadir, _chain),
+    do: fail("invalid --banlist path; expected a non-empty file path")
+
+  defp resolve_banlist_path(path, datadir, chain) do
+    Path.expand(path, Path.join([datadir, Atom.to_string(chain)]))
+  end
+
   defp parse_cli_sync_mode(nil), do: nil
   defp parse_cli_sync_mode("full"), do: :full
   defp parse_cli_sync_mode("milestone"), do: :milestone
@@ -418,7 +457,13 @@ defmodule Exnode.CLI do
             else: []
           ) ++
           if(cold_dir, do: [cold_dir: cold_dir], else: []) ++
-          Keyword.take(node_opts, [:connect, :max_connections])
+          Keyword.take(node_opts, [
+            :connect,
+            :max_connections,
+            :static_bans,
+            :bantime,
+            :banlist_path
+          ])
 
       case Exnode.BulkIBD.P2P.sync(chain_dir, params, milestone, p2p_opts) do
         {:ok, stats} ->

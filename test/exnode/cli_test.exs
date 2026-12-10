@@ -150,6 +150,41 @@ defmodule Exnode.CLITest do
     assert out8 =~ "not enough file descriptors"
   end
 
+  test "node validates --ban, --bantime, and --banlist flags", %{tmp_dir: dir} do
+    {out1, code1} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--ban">>, <<"not-a-subnet">>])|
+      )
+
+    assert code1 == 1
+    assert out1 =~ "invalid --ban target"
+
+    {out2, code2} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--bantime">>, <<"0">>])|
+      )
+
+    assert code2 == 1
+    assert out2 =~ "invalid --bantime"
+
+    {out3, code3} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--banlist">>, <<"">>])|
+      )
+
+    assert code3 == 1
+    assert out3 =~ "invalid --banlist path"
+
+    # Valid --ban (IP, CIDR, IPv6 CIDR), --bantime, and --banlist pass validation and reach FD check.
+    {out4, code4} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--ban">>, <<"192.0.2.1">>, <<"--ban">>, <<"198.51.100.0/24">>, <<"--ban">>, <<"2001:db8::/32">>, <<"--bantime">>, <<"3600">>, <<"--banlist">>, <<"custom_banlist.json">>, <<"--max-connections">>, <<"999999">>])|
+      )
+
+    assert code4 == 1
+    assert out4 =~ "not enough file descriptors"
+  end
+
   test "restore reports already-clean stores and rejects unknown chains or missing datadirs", %{
     tmp_dir: dir
   } do
