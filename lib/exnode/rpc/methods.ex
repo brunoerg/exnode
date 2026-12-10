@@ -50,7 +50,11 @@ defmodule Exnode.RPC.Methods do
     "uptime" => {Net, :uptime},
     "getconnectioncount" => {Net, :getconnectioncount},
     "getnetworkinfo" => {Net, :getnetworkinfo},
-    "getpeerinfo" => {Net, :getpeerinfo}
+    "getpeerinfo" => {Net, :getpeerinfo},
+    "setban" => {Net, :setban},
+    "listbanned" => {Net, :listbanned},
+    "clearbanned" => {Net, :clearbanned},
+    "disconnectnode" => {Net, :disconnectnode}
   }
 
   def known?(m), do: Map.has_key?(@dispatch, m)

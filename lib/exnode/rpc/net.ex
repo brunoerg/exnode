@@ -13,6 +13,11 @@ defmodule Exnode.RPC.Net do
   @rpc_misc_error -1
   @rpc_type_error -3
   @rpc_invalid_parameter -8
+  @rpc_client_node_already_added -23
+  @rpc_client_node_not_connected -29
+  @rpc_client_invalid_ip_or_subnet -30
+  @rpc_client_p2p_disabled -31
+  @rpc_invalid_params -32602
 
   @max_mocktime 0xFFFFFFFF
 
@@ -141,8 +146,9 @@ defmodule Exnode.RPC.Net do
 
     list =
       peers
+      |> Enum.sort_by(fn {_pid, p} -> p[:id] || 0 end)
       |> Enum.with_index()
-      |> Enum.map(fn {{pid, p}, id} ->
+      |> Enum.map(fn {{pid, p}, idx} ->
         info =
           try do
             Exnode.P2P.Peer.info(pid)
@@ -150,7 +156,9 @@ defmodule Exnode.RPC.Net do
             :exit, _ -> %{}
           end
 
+        id = p[:id] || idx
         {host, port} = p.target || {"", 0}
+        addr_str = format_peer_addr(host, port)
         svc = info[:services] || 0
 
         ping =
@@ -164,7 +172,7 @@ defmodule Exnode.RPC.Net do
         obj(
           [
             {"id", id},
-            {"addr", "#{host}:#{port}"},
+            {"addr", addr_str},
             {"network", peer_network_name("#{host}")},
             {"services",
              svc |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(16, "0")},
@@ -210,6 +218,147 @@ defmodule Exnode.RPC.Net do
       end)
 
     {:ok, list}
+  end
+
+  # Core: setban (rpc/net.cpp)
+  def setban(params, ctx) do
+    subnet = Methods.arg(params, 0)
+    command = Methods.arg(params, 1)
+    bantime = Methods.arg(params, 2, 0)
+    absolute = Methods.arg(params, 3, false)
+
+    with {:ok, banman} <- require_banman(ctx),
+         :ok <- Methods.check_type(subnet, "string", &is_binary/1),
+         :ok <- Methods.check_type(command, "string", &is_binary/1),
+         :ok <- check_ban_command(command) do
+      case command do
+        "add" ->
+          with :ok <- Methods.check_type(bantime, "number", &is_integer/1),
+               :ok <- Methods.check_type(absolute, "bool", &is_boolean/1) do
+            case Exnode.P2P.BanMan.ban(banman, subnet, bantime: bantime, absolute: absolute) do
+              {:ok, parsed_subnet} ->
+                if ctx[:connman] do
+                  try do
+                    Exnode.P2P.Connman.disconnect_subnet(ctx.connman, parsed_subnet)
+                  catch
+                    :exit, _ -> :ok
+                  end
+                end
+
+                {:ok, nil}
+
+              {:error, :invalid_subnet} ->
+                {:error, @rpc_client_invalid_ip_or_subnet, "Error: Invalid IP/Subnet"}
+
+              {:error, :already_banned} ->
+                {:error, @rpc_client_node_already_added, "Error: IP/Subnet already banned"}
+
+              {:error, :past_timestamp} ->
+                {:error, @rpc_invalid_parameter, "Error: Absolute timestamp is in the past"}
+            end
+          end
+
+        "remove" ->
+          case Exnode.P2P.BanMan.unban(banman, subnet) do
+            :ok ->
+              {:ok, nil}
+
+            {:error, :invalid_subnet} ->
+              {:error, @rpc_client_invalid_ip_or_subnet, "Error: Invalid IP/Subnet"}
+
+            {:error, :not_found} ->
+              {:error, @rpc_client_invalid_ip_or_subnet,
+               "Error: Unban failed. Requested address/subnet was not previously manually banned."}
+          end
+      end
+    end
+  end
+
+  # Core: listbanned (rpc/net.cpp)
+  def listbanned(_params, ctx) do
+    with {:ok, banman} <- require_banman(ctx) do
+      rows =
+        banman
+        |> Exnode.P2P.BanMan.list_banned()
+        |> Enum.map(fn entry ->
+          obj([
+            {"address", entry.address},
+            {"ban_created", entry.ban_created},
+            {"banned_until", entry.banned_until},
+            {"ban_duration", entry.ban_duration},
+            {"time_remaining", entry.time_remaining}
+          ])
+        end)
+
+      {:ok, rows}
+    end
+  end
+
+  # Core: clearbanned (rpc/net.cpp)
+  def clearbanned(_params, ctx) do
+    with {:ok, banman} <- require_banman(ctx) do
+      :ok = Exnode.P2P.BanMan.clear_banned(banman)
+      {:ok, nil}
+    end
+  end
+
+  # Core: disconnectnode (rpc/net.cpp)
+  def disconnectnode(params, ctx) do
+    address = Methods.arg(params, 0)
+    nodeid = Methods.arg(params, 1)
+
+    with {:ok, connman} <- require_connman(ctx),
+         :ok <- check_optional_type(address, "string", &is_binary/1),
+         :ok <- check_optional_type(nodeid, "number", &is_integer/1) do
+      selector =
+        cond do
+          is_binary(address) and address != "" and nodeid == nil ->
+            {:ok, {:address, address}}
+
+          is_integer(nodeid) and (address == nil or address == "") ->
+            {:ok, {:id, nodeid}}
+
+          true ->
+            {:error, @rpc_invalid_params, "Only one of address and nodeid should be provided."}
+        end
+
+      with {:ok, sel} <- selector do
+        case Exnode.P2P.Connman.disconnect_node(connman, sel) do
+          :ok ->
+            {:ok, nil}
+
+          {:error, :not_found} ->
+            {:error, @rpc_client_node_not_connected, "Node not found in connected nodes"}
+        end
+      end
+    end
+  end
+
+  defp require_banman(%{banman: bm}) when bm != nil, do: {:ok, bm}
+
+  defp require_banman(_),
+    do:
+      {:error, @rpc_client_p2p_disabled, "Error: Peer-to-peer functionality missing or disabled"}
+
+  defp require_connman(%{connman: cm}) when cm != nil, do: {:ok, cm}
+
+  defp require_connman(_),
+    do:
+      {:error, @rpc_client_p2p_disabled, "Error: Peer-to-peer functionality missing or disabled"}
+
+  defp check_ban_command(cmd) when cmd in ["add", "remove"], do: :ok
+
+  defp check_ban_command(cmd),
+    do:
+      {:error, @rpc_invalid_parameter,
+       "Error: Invalid command #{inspect(cmd)}; expected 'add' or 'remove'"}
+
+  defp check_optional_type(nil, _expected, _ok?), do: :ok
+  defp check_optional_type(v, expected, ok?), do: Methods.check_type(v, expected, ok?)
+
+  defp format_peer_addr(host, port) do
+    host_str = to_string(host)
+    if String.contains?(host_str, ":"), do: "[#{host_str}]:#{port}", else: "#{host_str}:#{port}"
   end
 
   defp peer_network_name(host) do
