@@ -16,12 +16,12 @@ defmodule Exnode.P2P.Connman do
     `-inboundrelaypercent` 50, `EvictTxPeerIfFull`): a new tx-relaying
     inbound peer evicts another tx-relaying one or is itself dropped
     (`tx_relay_capacity/2`, Core `MaybeDisconnectForTxRelayCapacity`).
-  * A peer that exits with `{:misbehaving, _}` is discouraged: no new
-    outbound connections to it, and inbound accepted only if slots are not
-    (almost) full; a discouraged inbound peer is preferred for eviction
-    (Core `DiscourageAddress`, `prefer_evict`). Discouragement is by IP
-    (any port), lasts 24 h, does not apply to manual peers, and is saved to
-    `discouraged.dat` (`Exnode.P2P.Discouraged`).
+  * A peer that exits with `{:misbehaving, _}` is discouraged via
+    `Exnode.P2P.BanMan`: no new outbound connections to it, and inbound
+    accepted only if slots are not (almost) full; a discouraged inbound peer
+    is preferred for eviction (Core `DiscourageAddress`, `prefer_evict`).
+    Manual bans and discouragement state (plus `banlist.json` and
+    `discouraged.dat`) live in `BanMan` and are read lock-free via ETS.
   * Outbound targets come from the address book as in Core's
     `ThreadOpenConnections`: anchors first (the block-relay peers of the
     last run, `anchors.dat`), then full-relay slots, then block-relay ones;
@@ -60,13 +60,14 @@ defmodule Exnode.P2P.Connman do
 
   alias Exnode.P2P.{
     AddrMan,
+    BanMan,
     BlockDownload,
-    Discouraged,
     NetAddr,
     OutboundRotation,
     Peer,
     PeerFile,
-    Socks5
+    Socks5,
+    SubNet
   }
 
   @max_full_relay 8
@@ -143,7 +144,24 @@ defmodule Exnode.P2P.Connman do
   @doc "Whether a peer address (any form `Discouraged.key/1` takes) is discouraged now."
   def discouraged?(server, addr), do: GenServer.call(server, {:discouraged?, addr}, 5_000)
 
-  @doc "The addresses of `addrs` that are not discouraged now, in one call."
+  @doc "Whether a peer address is manually banned (by IP, CIDR, or Tor v3) now."
+  def banned?(server, addr), do: GenServer.call(server, {:banned?, addr}, 5_000)
+
+  @doc """
+  Disconnects all connected peers whose address falls within `subnet`
+  (used by RPC `setban` after `BanMan.ban/3`).
+  """
+  def disconnect_subnet(server, %SubNet{} = subnet),
+    do: GenServer.call(server, {:disconnect_subnet, subnet}, 5_000)
+
+  @doc """
+  Disconnects a connected peer by `{:id, peer_id}` or `{:address, "host:port"}`
+  (Core `CConnman::DisconnectNode`). Returns `:ok` or `{:error, :not_found}`.
+  """
+  def disconnect_node(server, selector),
+    do: GenServer.call(server, {:disconnect_node, selector}, 5_000)
+
+  @doc "The addresses of `addrs` that are neither discouraged nor banned now, in one call."
   def reject_discouraged(server, addrs),
     do: GenServer.call(server, {:reject_discouraged, addrs}, 5_000)
 
@@ -164,7 +182,7 @@ defmodule Exnode.P2P.Connman do
     magic = Keyword.get(opts, :magic, <<0, 0, 0, 0>>)
     node = Keyword.fetch!(opts, :node)
     clock = Keyword.get(opts, :clock, node[:clock])
-    disc_path = Keyword.get(opts, :discouraged_path)
+    banman = Keyword.get(opts, :banman, node[:banman])
     now_mono = Clock.mono(clock, :second)
     now_wall = Clock.now(clock)
 
@@ -233,17 +251,7 @@ defmodule Exnode.P2P.Connman do
       next_peer_id: 1,
       peers: %{},
       monitors: %{},
-      # Discouraged IPs (no port) with their insertion times, 24 h TTL, saved
-      # to discouraged.dat, by unix time.
-      discouraged:
-        read_discouraged(
-          disc_path,
-          magic,
-          now_wall,
-          Keyword.take(opts, [:discouraged_cap])
-        ),
-      disc_path: disc_path,
-      disc_flushed_at: now_mono,
+      banman: banman,
       clock: clock,
       # Bootstrap state (non-manual mode): times in monotonic seconds,
       # DNS seeding :idle | {:running, monitor ref} and when it last started,
@@ -268,7 +276,7 @@ defmodule Exnode.P2P.Connman do
   def handle_call({:register_inbound, pid, target}, _from, st) do
     st = track(st, pid, :inbound, target)
     # Core prefer_evict: the address was discouraged when it connected.
-    prefer = target != nil and disc?(st, Discouraged.key(target))
+    prefer = target != nil and disc?(st, target)
     {:reply, :ok, update_in(st.peers[pid], &%{&1 | prefer_evict: prefer})}
   end
 
@@ -287,9 +295,13 @@ defmodule Exnode.P2P.Connman do
   def handle_call({:accept_inbound?, target}, _from, st) do
     inbound = Enum.count(st.peers, fn {_, p} -> p.type == :inbound end)
     max_inbound = max_inbound(st)
-    discouraged = target != nil and disc?(st, Discouraged.key(target))
+    banned = target != nil and banned_addr?(st, target)
+    discouraged = target != nil and disc?(st, target)
 
     cond do
+      banned ->
+        {:reply, false, st}
+
       discouraged and inbound + 1 >= max_inbound ->
         {:reply, false, st}
 
@@ -332,10 +344,49 @@ defmodule Exnode.P2P.Connman do
   end
 
   def handle_call({:discouraged?, addr}, _from, st),
-    do: {:reply, disc?(st, Discouraged.key(addr)), st}
+    do: {:reply, disc?(st, addr), st}
 
-  def handle_call({:reject_discouraged, addrs}, _from, st),
-    do: {:reply, Enum.reject(addrs, &disc?(st, Discouraged.key(&1))), st}
+  def handle_call({:banned?, addr}, _from, st),
+    do: {:reply, banned_addr?(st, addr), st}
+
+  def handle_call({:disconnect_subnet, %SubNet{} = subnet}, _from, st) do
+    {:reply, :ok, disconnect_matching_peers(st, subnet)}
+  end
+
+  def handle_call({:disconnect_node, {:id, node_id}}, _from, st) do
+    case Enum.find(st.peers, fn {_pid, p} -> not p.evicting and p.id == node_id end) do
+      {pid, p} ->
+        Logger.info("disconnecting peer #{p.id} (#{inspect(p.target)}) by RPC")
+        {:reply, :ok, mark_disconnecting(st, pid, :disconnected)}
+
+      nil ->
+        {:reply, {:error, :not_found}, st}
+    end
+  end
+
+  def handle_call({:disconnect_node, {:address, addr_str}}, _from, st) when is_binary(addr_str) do
+    case Enum.find(st.peers, fn {_pid, p} ->
+           not p.evicting and peer_addr_matches?(p.target, addr_str)
+         end) do
+      {pid, p} ->
+        Logger.info("disconnecting peer #{p.id} (#{inspect(p.target)}) by RPC")
+        {:reply, :ok, mark_disconnecting(st, pid, :disconnected)}
+
+      nil ->
+        {:reply, {:error, :not_found}, st}
+    end
+  end
+
+  def handle_call({:reject_discouraged, addrs}, _from, st) do
+    kept =
+      try do
+        BanMan.reject_unwanted(st.banman, addrs)
+      catch
+        :exit, _ -> addrs
+      end
+
+    {:reply, kept, st}
+  end
 
   def handle_call(:stale_tip_state, _from, st) do
     {:reply,
@@ -438,21 +489,19 @@ defmodule Exnode.P2P.Connman do
           st
 
         {%{target: t}, {:shutdown, {:misbehaving, why}}} when t != nil ->
-          case Discouraged.key(t) do
-            k when k != nil ->
-              if Discouraged.local?(k) do
-                # Core: "disconnecting but not discouraging local peer".
-                Logger.info("disconnecting but not discouraging local peer #{inspect(t)}: #{why}")
-                st
-              else
-                Logger.info("discouraging #{inspect(t)}: #{why}")
-                %{st | discouraged: Discouraged.put(st.discouraged, k, Clock.now(st.clock))}
-              end
+          case safe_discourage(st.banman, t) do
+            :local ->
+              # Core: "disconnecting but not discouraging local peer".
+              Logger.info("disconnecting but not discouraging local peer #{inspect(t)}: #{why}")
 
-            # A DNS name has no key (Discouraged.key/1): nothing to record.
-            nil ->
-              st
+            :ok ->
+              Logger.info("discouraging #{inspect(t)}: #{why}")
+
+            :noop ->
+              :ok
           end
+
+          st
 
         # Core DisconnectNodes: ShouldReconnectV1, so retry this peer with v1.
         {%{target: t, type: type, v2: true}, {:shutdown, {:reconnect_v1, _}}} when t != nil ->
@@ -466,12 +515,11 @@ defmodule Exnode.P2P.Connman do
     {:noreply, st}
   end
 
-  # The periodic pass: overdue evictions, discouragement flush, tip freshness,
+  # The periodic pass: overdue evictions, tip freshness,
   # stale-tip & extra-outbound eviction, seeding, outbound slots.
   defp tick(st) do
     st
     |> kill_overdue_evictions()
-    |> maybe_flush_discouraged()
     |> refresh_tip_update()
     |> check_stale_tip_and_evict_peers()
     |> maybe_seed()
@@ -677,8 +725,10 @@ defmodule Exnode.P2P.Connman do
 
   defp in_flight_peers(_st), do: MapSet.new()
 
-  defp mark_evicting(st, pid) do
-    send(pid, {:disconnect, :evicted})
+  defp mark_evicting(st, pid), do: mark_disconnecting(st, pid, :evicted)
+
+  defp mark_disconnecting(st, pid, reason) do
+    send(pid, {:disconnect, reason})
     deadline = Clock.mono(st.clock, :millisecond) + st.evict_grace_ms
     update_in(st.peers[pid], &%{&1 | evicting: true, evict_deadline: deadline})
   end
@@ -790,7 +840,7 @@ defmodule Exnode.P2P.Connman do
 
     Enum.reduce(manual, st, fn target, st ->
       # Core ThreadOpenConnections (-connect): v2 whenever we support it.
-      if MapSet.member?(connected, target),
+      if MapSet.member?(connected, target) or banned_addr?(st, target),
         do: st,
         else: start_outbound(st, target, :manual, local_v2?(st.node))
     end)
@@ -883,7 +933,7 @@ defmodule Exnode.P2P.Connman do
 
     if NetAddr.valid?(a) and not NetAddr.local?(a) and a.net in st.reachable_nets and
          desirable?(a.services) and not already_connected?(connected_targets(st), k) and
-         group_ok? do
+         not banned_addr?(st, a) and group_ok? do
       host_str = NetAddr.ip_string(a)
       Logger.info("reconnecting anchor #{inspect(host_str)}:#{a.port}")
       AddrMan.attempt(st.node.addrman, k, count_failures?(st))
@@ -938,7 +988,7 @@ defmodule Exnode.P2P.Connman do
           tries < 50 and NetAddr.bad_port?(info.port) ->
             {:cont, nil}
 
-          disc?(st, Discouraged.key(info)) ->
+          disc?(st, info) or banned_addr?(st, info) ->
             {:cont, nil}
 
           already_connected?(connected, info.key) ->
@@ -1047,64 +1097,50 @@ defmodule Exnode.P2P.Connman do
     end
   end
 
-  # --- discouraged.dat ------------------------------------------------------------
+  # --- BanMan helpers -------------------------------------------------------------
 
-  defp disc?(st, key), do: Discouraged.member?(st.discouraged, key, Clock.now(st.clock))
+  defp safe_discourage(nil, _target), do: :noop
 
-  # Missing or corrupt: an empty table (as peers.dat); expired entries are dropped.
-  defp read_discouraged(nil, _magic, _now, opts), do: Discouraged.new(cap_opt(opts))
-
-  defp read_discouraged(path, magic, now, opts) do
-    case PeerFile.read(path, magic) do
-      {:ok, term} ->
-        t = Discouraged.from_term(term, now, cap_opt(opts))
-
-        if Discouraged.size(t) > 0,
-          do: Logger.info("#{Discouraged.size(t)} discouraged addresses loaded")
-
-        t
-
-      :missing ->
-        Discouraged.new(cap_opt(opts))
-
-      other ->
-        Logger.warning("#{path}: #{inspect(other)}; starting with no discouraged addresses")
-        Discouraged.new(cap_opt(opts))
-    end
+  defp safe_discourage(bm, target) do
+    BanMan.discourage(bm, target)
+  catch
+    :exit, _ -> :noop
   end
 
-  defp cap_opt(opts), do: if(c = opts[:discouraged_cap], do: [cap: c], else: [])
-
-  # From the tick: prune, and write when changed, at most once per
-  # @disc_flush_s (never per insert: no fsync per misbehaving peer).
-  @disc_flush_s 60
-
-  defp maybe_flush_discouraged(st) do
-    if mono_s(st) - st.disc_flushed_at >= @disc_flush_s do
-      d = Discouraged.prune(st.discouraged, Clock.now(st.clock))
-      write_discouraged(%{st | discouraged: d, disc_flushed_at: mono_s(st)})
-    else
-      st
-    end
+  defp disc?(%{banman: bm}, addr) do
+    BanMan.discouraged?(bm, addr)
+  catch
+    :exit, _ -> false
   end
 
-  defp write_discouraged(%{disc_path: path, discouraged: %{dirty: true} = d} = st)
-       when is_binary(path) do
-    case PeerFile.write(path, st.magic, Discouraged.to_term(d)) do
-      :ok ->
-        %{st | discouraged: %{d | dirty: false}}
-
-      err ->
-        Logger.warning("could not write #{path}: #{inspect(err)}")
-        st
-    end
+  defp banned_addr?(%{banman: bm}, addr) do
+    BanMan.banned?(bm, addr)
+  catch
+    :exit, _ -> false
   end
 
-  defp write_discouraged(st), do: st
+  defp disconnect_matching_peers(st, subnet) do
+    Enum.reduce(st.peers, st, fn {pid, p}, acc ->
+      if p.target != nil and not p.evicting and SubNet.match?(subnet, p.target) do
+        Logger.info("disconnecting banned peer #{inspect(p.target)}")
+        mark_disconnecting(acc, pid, :banned)
+      else
+        acc
+      end
+    end)
+  end
+
+  defp peer_addr_matches?(nil, _addr_str), do: false
+
+  defp peer_addr_matches?({host, port}, addr_str) do
+    host_str = to_string(host)
+
+    addr_str == "#{host_str}:#{port}" or
+      (String.contains?(host_str, ":") and addr_str == "[#{host_str}]:#{port}")
+  end
 
   @impl true
   def terminate(reason, st) do
-    write_discouraged(st)
     write_anchors(reason, st)
   end
 

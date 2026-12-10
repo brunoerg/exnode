@@ -15,6 +15,7 @@ defmodule Exnode.ArchCheck do
                       "lib/exnode/chain/state.ex",
                       "lib/exnode/chain/view.ex",
                       "lib/exnode/node/runtime.ex",
+                      "lib/exnode/p2p/ban_man.ex",
                       "lib/exnode/store/guard.ex"
                     ])
 
@@ -40,11 +41,13 @@ defmodule Exnode.ArchCheck do
                       "lib/exnode/mempool/package.ex",
                       "lib/exnode/mempool/policy.ex",
                       "lib/exnode/mempool/pool.ex",
+                      "lib/exnode/p2p/ban_list.ex",
                       "lib/exnode/p2p/compact_block.ex",
                       "lib/exnode/p2p/eviction.ex",
                       "lib/exnode/p2p/frame.ex",
                       "lib/exnode/p2p/frame_buffer.ex",
                       "lib/exnode/p2p/outbound_rotation.ex",
+                      "lib/exnode/p2p/sub_net.ex",
                       "lib/exnode/p2p/tx_relay/orphanage.ex",
                       "lib/exnode/p2p/tx_relay/request_tracker.ex",
                       "lib/exnode/p2p/v2/cipher.ex"
