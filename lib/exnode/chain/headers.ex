@@ -46,6 +46,9 @@ defmodule Exnode.Chain.Headers do
   @doc "Encodes header entries as canonical `:headers` KV put ops."
   def canonical_ops(entries), do: for(e <- entries, do: {:put, :headers, e.hash, encode(e)})
 
+  @doc "Encodes header entries as staging `:headers_cache` KV put ops (ahead-of-tip headers)."
+  def cache_ops(entries), do: ops(:headers_cache, entries)
+
   @doc """
   The index (ETS handles; `HeaderIndex.best/1` reads the best header). Safe
   to read from any process. Without a call when `server` is a registered

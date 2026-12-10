@@ -29,7 +29,7 @@ defmodule Exnode.BulkIBD.P2P do
 
   alias Exnode.{BulkIBD, ChainParams, Clock, Node}
   alias Exnode.BulkIBD.Receiver
-  alias Exnode.Chain.Headers
+  alias Exnode.Chain.{HeaderIndex, Headers}
   alias Exnode.Crypto.Hash
   alias Exnode.Node.Runtime
   alias Exnode.P2P.{AddrMan, BlockDownload, BlockServing, Connman, DecodeBudget, HighBandwidth}
@@ -255,7 +255,17 @@ defmodule Exnode.BulkIBD.P2P do
 
           case phase1 do
             {:ok, bundle} ->
+              # Read before the stop: the header tree dies with its `Headers` owner.
+              above = headers_above_milestone(n.headers, milestone)
+              bundle = Map.put(bundle, :staging_headers, above)
               stop_p2p_sup(sup, sup_ref, run_name)
+
+              if above != [] do
+                Logger.info(
+                  "bulk milestone IBD: carrying #{length(above)} header(s) above the " <>
+                    "milestone (to height #{List.last(above).height}) over to the node"
+                )
+              end
 
               Logger.info(
                 "bulk milestone IBD Phase 1 complete (#{bundle.p1.blocks} blocks in " <>
@@ -342,6 +352,27 @@ defmodule Exnode.BulkIBD.P2P do
         end
     end
   end
+
+  # The best header chain from `milestone.height + 1` to the best header, in
+  # height order, or `[]` when the best chain does not descend from the milestone.
+  defp headers_above_milestone(headers, %Milestone{height: mh, hash: mhash}) do
+    idx = Headers.index(headers)
+    best = HeaderIndex.best(idx)
+
+    with true <- best.height > mh,
+         %{hash: ^mhash} <- HeaderIndex.ancestor(idx, best, mh) do
+      collect_down_to(idx, best, mh, [])
+    else
+      _ -> []
+    end
+  catch
+    _, _ -> []
+  end
+
+  defp collect_down_to(_idx, %{height: h}, mh, acc) when h <= mh, do: acc
+
+  defp collect_down_to(idx, e, mh, acc),
+    do: collect_down_to(idx, HeaderIndex.prev(idx, e), mh, [e | acc])
 
   defp stop_p2p_sup(sup, sup_ref, run_name) do
     Runtime.mark_stopping(run_name)
