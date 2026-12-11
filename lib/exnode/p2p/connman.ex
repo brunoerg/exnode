@@ -254,6 +254,7 @@ defmodule Exnode.P2P.Connman do
       add_fixed_seeds: true,
       seed_fun: Keyword.get(opts, :seed_fun, &AddrMan.seed_from_dns/4),
       addr_call_timeout_ms: Keyword.get(opts, :addr_call_timeout_ms, 5_000),
+      asmap: Keyword.get(opts, :asmap, node[:asmap]),
       # Core nKeyedNetGroup: netgroups hashed with a secret, so which groups
       # eviction protects cannot be predicted.
       netgroup_key: :crypto.strong_rand_bytes(32)
@@ -879,7 +880,9 @@ defmodule Exnode.P2P.Connman do
   defp connect_anchor(%{anchors: [a | rest]} = st) do
     st = %{st | anchors: rest}
     k = AddrMan.key(a)
-    group_ok? = a.net not in [:ipv4, :ipv6] or AddrMan.group(a) not in outbound_groups(st)
+
+    group_ok? =
+      a.net not in [:ipv4, :ipv6] or AddrMan.group(a, st.asmap) not in outbound_groups(st)
 
     if NetAddr.valid?(a) and not NetAddr.local?(a) and a.net in st.reachable_nets and
          desirable?(a.services) and not already_connected?(connected_targets(st), k) and
@@ -919,7 +922,7 @@ defmodule Exnode.P2P.Connman do
             {:cont, nil}
 
           # Outbound IPv4/IPv6 connections (not feelers or Tor v3) to distinct groups.
-          not feeler and info.net in [:ipv4, :ipv6] and AddrMan.group(info) in groups ->
+          not feeler and info.net in [:ipv4, :ipv6] and AddrMan.group(info, st.asmap) in groups ->
             {:cont, nil}
 
           not NetAddr.valid?(info) or NetAddr.local?(info) ->
@@ -1196,7 +1199,7 @@ defmodule Exnode.P2P.Connman do
       end
 
     key = target && addr_key(target)
-    group = if key, do: AddrMan.group(key), else: nil
+    group = if target, do: AddrMan.group(key, st.asmap), else: nil
     id = st.next_peer_id
 
     %{st | next_peer_id: id + 1}

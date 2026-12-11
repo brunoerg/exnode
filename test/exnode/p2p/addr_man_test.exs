@@ -6,10 +6,11 @@ defmodule Exnode.P2P.AddrManTest do
   """
   use ExUnit.Case, async: true
 
-  alias Exnode.P2P.{AddrMan, PeerFile}
+  alias Exnode.P2P.{AddrMan, ASMap, PeerFile}
 
   @moduletag :tmp_dir
   @magic <<0xFA, 0xBF, 0xB5, 0xDA>>
+  @asmap_raw_path Path.expand("../../../vendor/bitcoin/src/test/data/asmap.raw", __DIR__)
 
   defp addr(a, b, c \\ 1),
     do: %{
@@ -143,5 +144,54 @@ defmodule Exnode.P2P.AddrManTest do
       )
 
     assert out =~ "ENTRIES=#{n}"
+  end
+
+  test "peers.dat re-buckets when asmap is enabled or removed across restarts", %{tmp_dir: dir} do
+    import ExUnit.CaptureLog
+
+    {:ok, asmap} = ASMap.load(@asmap_raw_path)
+    path = Path.join(dir, "peers.dat")
+    key = Exnode.Crypto.Hash.hash256(<<1::little-32>>)
+    src = {:ipv4, <<250, 1, 2, 1>>, 8333}
+    a = addr(250, 1, 2)
+
+    # Start without ASMap -> /16 bucket.
+    {:ok, am1} = AddrMan.start_link(path: path, magic: @magic, key: key)
+    AddrMan.add(am1, [a], src)
+    pos_legacy = AddrMan.find_entry(am1, AddrMan.key(a))
+    GenServer.stop(am1)
+
+    # Restart with ASMap -> re-bucketed into AS1000 bucket and logs health check.
+    log =
+      capture_log(fn ->
+        {:ok, am2} = AddrMan.start_link(path: path, magic: @magic, asmap: asmap)
+        pos_asmap = AddrMan.find_entry(am2, AddrMan.key(a))
+        assert pos_asmap.bucket != pos_legacy.bucket
+        assert AddrMan.size(am2) == 1
+        GenServer.stop(am2)
+      end)
+
+    assert log =~ "re-bucketed"
+    assert log =~ "ASMap health check: 1 clearnet addresses mapped to 1 ASNs (0 unmapped)"
+
+    # Restart with the same ASMap -> restores without re-bucketing.
+    log2 =
+      capture_log(fn ->
+        {:ok, am3} = AddrMan.start_link(path: path, magic: @magic, asmap: asmap)
+        assert AddrMan.size(am3) == 1
+        GenServer.stop(am3)
+      end)
+
+    refute log2 =~ "re-bucketed"
+
+    # Restart without ASMap -> re-bucketed back to legacy /16 bucket.
+    log3 =
+      capture_log(fn ->
+        {:ok, am4} = AddrMan.start_link(path: path, magic: @magic)
+        assert AddrMan.find_entry(am4, AddrMan.key(a)) == pos_legacy
+        GenServer.stop(am4)
+      end)
+
+    assert log3 =~ "re-bucketed"
   end
 end

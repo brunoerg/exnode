@@ -9,10 +9,11 @@ defmodule Exnode.P2P.AddrMan.TableTest do
   use ExUnit.Case, async: true
 
   alias Exnode.P2P.AddrMan.Table
-  alias Exnode.P2P.NetAddr
+  alias Exnode.P2P.{ASMap, NetAddr}
 
   @det_key <<1, 0::248>>
   @now 1_800_000_000
+  @asmap_raw_path Path.expand("../../../vendor/bitcoin/src/test/data/asmap.raw", __DIR__)
 
   defp ip(s) do
     {:ok, t} = :inet.parse_address(to_charlist(s))
@@ -394,5 +395,181 @@ defmodule Exnode.P2P.AddrMan.TableTest do
     # Internal: NET_INTERNAL followed by the 10 name-hash bytes.
     assert NetAddr.group(NetAddr.internal("baz.net")) ==
              <<6>> <> binary_part(:crypto.hash(:sha256, "baz.net"), 0, 10)
+  end
+
+  describe "ASMap netgroup & AddrMan buckets (Core addrman_tests.cpp)" do
+    setup do
+      {:ok, asmap} = ASMap.load(@asmap_raw_path)
+
+      %{
+        asmap: asmap,
+        k1: Exnode.Crypto.Hash.hash256(<<1::little-32>>),
+        k2: Exnode.Crypto.Hash.hash256(<<2::little-32>>)
+      }
+    end
+
+    test "NetAddr.mapped_as/2 and NetAddr.group/2 with ASMap", %{asmap: asmap} do
+      # Mapped IPv4 and linked-IPv4 embeddings return ASN and NET_IPV6 <> <<asn::little-32>>.
+      for addr_str <- [
+            "250.1.1.1",
+            "::FFFF:0:fa01:0101",
+            "64:FF9B::fa01:0101",
+            "2002:fa01:0101:9999::1"
+          ] do
+        a = ip(addr_str)
+        assert NetAddr.mapped_as(a, asmap) == 1000
+        assert NetAddr.group(a, asmap) == <<2, 1000::little-32>>
+      end
+
+      # Unmapped clearnet IPv4 falls back to /16 prefix group.
+      assert NetAddr.mapped_as(ip("1.2.3.4"), asmap) == 0
+      assert NetAddr.group(ip("1.2.3.4"), asmap) == <<1, 1, 2>>
+
+      # Unroutable, internal, and non-clearnet (Tor/I2P/CJDNS) return ASN 0 and keep normal groups.
+      for unroutable <- ["127.0.0.1", "10.0.0.1"] do
+        assert NetAddr.mapped_as(ip(unroutable), asmap) == 0
+        assert NetAddr.group(ip(unroutable), asmap) == <<0>>
+      end
+
+      internal = NetAddr.internal("baz.net")
+      assert NetAddr.mapped_as(internal, asmap) == 0
+      assert NetAddr.group(internal, asmap) == NetAddr.group(internal)
+
+      tor = %{net: :torv3, addr: :binary.copy(<<0xAB>>, 32)}
+      assert NetAddr.mapped_as(tor, asmap) == 0
+      assert NetAddr.group(tor, asmap) == NetAddr.group(tor)
+
+      # Dual-stack: IPv4 and native IPv6 mapped to the same ASN share the exact same group.
+      # Constant RETURN 42 maps every 128-bit address (IPv4 or IPv6) to AS42.
+      # RETURN 42: [0] + [0] + 15-bit BE (42 - 1 = 41) = 17 bits -> 3 bytes LE-packed.
+      # Byte 0: bits 0..7 = 00000000 -> 0x00
+      # Byte 1: bits 8..15 = 00010100 (LSB-first: bit 11=1, bit 13=1 -> 0x08 | 0x20 = 0x28)
+      # Byte 2: bit 16 = 1 -> 0x01
+      const_42 = <<0x00, 0x28, 0x01>>
+      {:ok, all_42} = ASMap.new(const_42)
+      assert NetAddr.mapped_as(ip("1.2.3.4"), all_42) == 42
+      assert NetAddr.mapped_as(ip("2001:2001::1"), all_42) == 42
+      assert NetAddr.group(ip("1.2.3.4"), all_42) == <<2, 42::little-32>>
+      assert NetAddr.group(ip("2001:2001::1"), all_42) == <<2, 42::little-32>>
+    end
+
+    test "caddrinfo_get_tried_bucket with asmap.raw", %{asmap: asmap, k1: k1, k2: k2} do
+      a1 = svc("250.1.1.1", 8333)
+      assert Table.tried_bucket(k1, a1, asmap) == 236
+      assert Table.tried_bucket(k1, a1, asmap) != Table.tried_bucket(k2, a1, asmap)
+
+      assert Table.tried_bucket(k1, a1, asmap) !=
+               Table.tried_bucket(k1, svc("250.1.1.1", 9999), asmap)
+
+      # 101.{0..254}.1.1 span multiple ASNs/unmapped /16s -> > 8 buckets.
+      assert MapSet.size(MapSet.new(0..254, &Table.tried_bucket(k1, svc("101.#{&1}.1.1"), asmap))) >
+               8
+
+      # 250.{0..254}.1.1 are all AS1000 despite different /16s -> capped at 8 tried buckets!
+      assert MapSet.size(MapSet.new(0..254, &Table.tried_bucket(k1, svc("250.#{&1}.1.1"), asmap))) ==
+               8
+    end
+
+    test "caddrinfo_get_new_bucket with asmap.raw", %{asmap: asmap, k1: k1, k2: k2} do
+      a1 = svc("250.1.2.1", 8333)
+      src = ip("250.1.2.1")
+      assert Table.new_bucket(k1, a1, src, asmap) == 795
+      assert Table.new_bucket(k1, a1, src, asmap) != Table.new_bucket(k2, a1, src, asmap)
+
+      assert Table.new_bucket(k1, a1, src, asmap) ==
+               Table.new_bucket(k1, svc("250.1.2.1", 9999), src, asmap)
+
+      # Same AS for addr and source -> 1 bucket across all 250.1.1.x.
+      assert MapSet.size(
+               MapSet.new(
+                 0..254,
+                 &Table.new_bucket(k1, svc("250.1.1.#{&1}"), ip("250.1.1.#{&1}"), asmap)
+               )
+             ) == 1
+
+      # Same source group (251.4.1.1 is AS1000) -> at most 64 buckets.
+      same_src =
+        for j <- 0..(4 * 255 - 1),
+            do:
+              Table.new_bucket(
+                k1,
+                svc("#{250 + div(j, 255)}.#{rem(j, 256)}.1.1"),
+                ip("251.4.1.1"),
+                asmap
+              )
+
+      assert MapSet.size(MapSet.new(same_src)) <= 64
+
+      # 250.0.0.0/8 all map to AS1000 (1 source group) -> <= 64 buckets (in fact 1 since addr is also AS1000).
+      assert MapSet.size(
+               MapSet.new(
+                 0..254,
+                 &Table.new_bucket(k1, svc("250.1.1.1"), ip("250.#{&1}.1.1"), asmap)
+               )
+             ) == 1
+
+      # Different source groups (101.{0..254}.1.1) -> > 64 buckets.
+      assert MapSet.size(
+               MapSet.new(
+                 0..254,
+                 &Table.new_bucket(k1, svc("250.1.1.1"), ip("101.#{&1}.1.1"), asmap)
+               )
+             ) > 64
+    end
+
+    test "from_term/2 restores buckets on matching asmap and re-buckets on mismatch", %{
+      asmap: asmap
+    } do
+      src = ip("250.1.2.1")
+      a_new = caddr("250.1.2.1", 8333, @now)
+      a_tried = caddr("250.1.1.1", 8333, @now)
+
+      t_asmap = Table.new(@det_key, asmap)
+      {t_asmap, 1} = add(t_asmap, a_new, src)
+      {t_asmap, 1} = add(t_asmap, a_tried, src)
+      {t_asmap, true} = good(t_asmap, a_tried)
+
+      pos_new_asmap = Table.find_entry(t_asmap, Table.key(a_new))
+      pos_tried_asmap = Table.find_entry(t_asmap, Table.key(a_tried))
+      term_asmap = Table.to_term(t_asmap)
+      assert term_asmap.asmap_version == asmap.version
+
+      # Same ASMap -> exact same buckets & positions.
+      t_same = Table.from_term(term_asmap, asmap)
+      assert Table.find_entry(t_same, Table.key(a_new)) == pos_new_asmap
+      assert Table.find_entry(t_same, Table.key(a_tried)) == pos_tried_asmap
+      assert Map.has_key?(t_same.new, {pos_new_asmap.bucket, pos_new_asmap.position})
+
+      # Deserializing ASMap term into non-ASMap table -> re-bucketed into /16 buckets.
+      t_noasmap = Table.from_term(term_asmap, nil)
+      pos_new_no = Table.find_entry(t_noasmap, Table.key(a_new))
+      pos_tried_no = Table.find_entry(t_noasmap, Table.key(a_tried))
+      assert pos_new_no.bucket != pos_new_asmap.bucket
+      assert pos_tried_no.bucket != pos_tried_asmap.bucket
+      assert Map.has_key?(t_noasmap.new, {pos_new_no.bucket, pos_new_no.position})
+      assert Map.has_key?(t_noasmap.tried, {pos_tried_no.bucket, pos_tried_no.position})
+
+      # Deserializing non-ASMap term (including legacy term without :asmap_version) into ASMap table -> re-bucketed.
+      legacy_term = Map.delete(Table.to_term(t_noasmap), :asmap_version)
+      t_re = Table.from_term(legacy_term, asmap)
+      assert Table.find_entry(t_re, Table.key(a_new)) == pos_new_asmap
+      assert Table.find_entry(t_re, Table.key(a_tried)) == pos_tried_asmap
+      assert Map.has_key?(t_re.new, {pos_new_asmap.bucket, pos_new_asmap.position})
+      assert Map.has_key?(t_re.tried, {pos_tried_asmap.bucket, pos_tried_asmap.position})
+    end
+
+    test "asmap_health/1 reports clearnet, distinct ASNs, and unmapped counts", %{asmap: asmap} do
+      assert Table.asmap_health(Table.new(@det_key)) == nil
+
+      src = ip("8.8.8.8")
+      t = Table.new(@det_key, asmap)
+      {t, 1} = add(t, caddr("250.1.1.1", 8333, @now), src)
+      {t, 1} = add(t, caddr("250.2.1.1", 8333, @now), src)
+      {t, 1} = add(t, caddr("101.2.1.1", 8333, @now), src)
+      {t, 1} = add(t, caddr("1.2.3.4", 8333, @now), src)
+      {t, 1} = add(t, %{net: :torv3, addr: :binary.copy(<<1>>, 32), port: 8333, time: @now}, src)
+
+      assert Table.asmap_health(t) == %{clearnet: 4, asns: 2, unmapped: 1}
+    end
   end
 end

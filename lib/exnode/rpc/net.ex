@@ -6,7 +6,7 @@ defmodule Exnode.RPC.Net do
   import Bitwise
 
   alias Exnode.Mempool.Policy
-  alias Exnode.P2P.{NetAddr, Socks5}
+  alias Exnode.P2P.{ASMap, NetAddr, Socks5}
   alias Exnode.RPC.Methods
   import Exnode.RPC.JSON, only: [obj: 1, amount: 1]
 
@@ -60,42 +60,53 @@ defmodule Exnode.RPC.Net do
         end
       end
 
+    asmap_version =
+      case ctx[:asmap] do
+        %ASMap{} = asmap -> [{"asmap_version", ASMap.version_hex(asmap)}]
+        _ -> []
+      end
+
     {:ok,
-     obj([
-       {"version", 320_100},
-       {"subversion", ctx.user_agent},
-       {"protocolversion", Exnode.P2P.Message.protocol_version()},
-       {"localservices",
-        services |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(16, "0")},
-       {"localservicesnames", service_names(services)},
-       {"localrelay", true},
-       {"timeoffset", 0},
-       {"tx_send_rate", 14},
-       {"inv_buckets",
-        obj([
-          {"inbound", bucket_json(inv && inv[:inbound])},
-          {"outbound", bucket_json(inv && inv[:outbound])}
-        ])},
-       {"networkactive", true},
-       {"connections", map_size(peers)},
-       {"connections_in", inbound},
-       {"connections_out", map_size(peers) - inbound},
-       {"networks",
-        for(
-          {name, net_atom} <- [
-            {"ipv4", :ipv4},
-            {"ipv6", :ipv6},
-            {"onion", :torv3},
-            {"i2p", :i2p},
-            {"cjdns", :cjdns}
-          ],
-          do: network_info_json(name, net_atom, ctx)
-        )},
-       {"relayfee", amount(Policy.default_min_relay_tx_fee())},
-       {"incrementalfee", amount(Policy.default_incremental_relay_fee())},
-       {"localaddresses", []},
-       {"warnings", []}
-     ])}
+     obj(
+       [
+         {"version", 320_100},
+         {"subversion", ctx.user_agent},
+         {"protocolversion", Exnode.P2P.Message.protocol_version()},
+         {"localservices",
+          services |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(16, "0")},
+         {"localservicesnames", service_names(services)},
+         {"localrelay", true},
+         {"timeoffset", 0},
+         {"tx_send_rate", 14},
+         {"inv_buckets",
+          obj([
+            {"inbound", bucket_json(inv && inv[:inbound])},
+            {"outbound", bucket_json(inv && inv[:outbound])}
+          ])},
+         {"networkactive", true},
+         {"connections", map_size(peers)},
+         {"connections_in", inbound},
+         {"connections_out", map_size(peers) - inbound},
+         {"networks",
+          for(
+            {name, net_atom} <- [
+              {"ipv4", :ipv4},
+              {"ipv6", :ipv6},
+              {"onion", :torv3},
+              {"i2p", :i2p},
+              {"cjdns", :cjdns}
+            ],
+            do: network_info_json(name, net_atom, ctx)
+          )}
+       ] ++
+         asmap_version ++
+         [
+           {"relayfee", amount(Policy.default_min_relay_tx_fee())},
+           {"incrementalfee", amount(Policy.default_incremental_relay_fee())},
+           {"localaddresses", []},
+           {"warnings", []}
+         ]
+     )}
   end
 
   defp network_info_json(name, net_atom, ctx) do
@@ -153,6 +164,18 @@ defmodule Exnode.RPC.Net do
         {host, port} = p.target || {"", 0}
         svc = info[:services] || 0
 
+        mapped_as =
+          case {ctx[:asmap], p.target} do
+            {%ASMap{} = asmap, target} when target != nil ->
+              case NetAddr.mapped_as(NetAddr.from_target(target), asmap) do
+                0 -> []
+                asn -> [{"mapped_as", asn}]
+              end
+
+            _ ->
+              []
+          end
+
         ping =
           if(info[:ping_ms], do: [{"pingtime", info.ping_ms / 1000}], else: []) ++
             cond do
@@ -165,22 +188,25 @@ defmodule Exnode.RPC.Net do
           [
             {"id", id},
             {"addr", "#{host}:#{port}"},
-            {"network", peer_network_name("#{host}")},
-            {"services",
-             svc |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(16, "0")},
-            {"servicesnames", service_names(svc)},
-            {"relaytxes", p.type != :block_relay and Map.get(info, :relay, true)},
-            {"last_inv_sequence", 0},
-            {"inv_to_send", 0},
-            {"lastsend", info[:last_send] || 0},
-            {"lastrecv", info[:last_recv] || 0},
-            {"last_transaction", p[:last_tx] || 0},
-            {"last_block", p[:last_block] || 0},
-            {"bytessent", info[:bytes_sent] || 0},
-            {"bytesrecv", info[:bytes_recv] || 0},
-            {"conntime", info[:conntime] || 0},
-            {"timeoffset", info[:timeoffset] || 0}
+            {"network", peer_network_name("#{host}")}
           ] ++
+            mapped_as ++
+            [
+              {"services",
+               svc |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(16, "0")},
+              {"servicesnames", service_names(svc)},
+              {"relaytxes", p.type != :block_relay and Map.get(info, :relay, true)},
+              {"last_inv_sequence", 0},
+              {"inv_to_send", 0},
+              {"lastsend", info[:last_send] || 0},
+              {"lastrecv", info[:last_recv] || 0},
+              {"last_transaction", p[:last_tx] || 0},
+              {"last_block", p[:last_block] || 0},
+              {"bytessent", info[:bytes_sent] || 0},
+              {"bytesrecv", info[:bytes_recv] || 0},
+              {"conntime", info[:conntime] || 0},
+              {"timeoffset", info[:timeoffset] || 0}
+            ] ++
             ping ++
             [
               {"version", info[:version] || 0},

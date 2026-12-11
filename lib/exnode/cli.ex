@@ -8,7 +8,7 @@ defmodule Exnode.CLI do
 
   alias Exnode.Chain.Headers
   alias Exnode.Crypto.Hash
-  alias Exnode.P2P.{Connman, Peer}
+  alias Exnode.P2P.{ASMap, Connman, Peer}
   alias Exnode.Store.KV
 
   @switches [
@@ -51,7 +51,8 @@ defmodule Exnode.CLI do
     proxy: :string,
     onion: :string,
     proxyrandomize: :boolean,
-    onlynet: :keep
+    onlynet: :keep,
+    asmap: :string
   ]
 
   @doc "`mix exnode.node` and `bin/exnoded`: runs a node until it stops."
@@ -67,6 +68,8 @@ defmodule Exnode.CLI do
 
     params = Exnode.ChainParams.get(chain)
     datadir = opts |> Keyword.get(:datadir, Path.expand("~/.exnode")) |> Path.expand()
+
+    asmap = load_asmap_opt(opts[:asmap], Path.join(datadir, Atom.to_string(chain)))
 
     connect =
       for c <- Keyword.get_values(opts, :connect) do
@@ -168,7 +171,8 @@ defmodule Exnode.CLI do
         index_scripthash: Keyword.get(opts, :indexscripthash, false),
         rest_port: opts[:restport],
         v2_transport: Keyword.get(opts, :v2transport, true),
-        proxy_randomize: Keyword.get(opts, :proxyrandomize, true)
+        proxy_randomize: Keyword.get(opts, :proxyrandomize, true),
+        asmap: asmap
       ] ++
         if(connect == [], do: [], else: [connect: connect]) ++
         if(proxy, do: [proxy: proxy], else: []) ++
@@ -418,7 +422,7 @@ defmodule Exnode.CLI do
             else: []
           ) ++
           if(cold_dir, do: [cold_dir: cold_dir], else: []) ++
-          Keyword.take(node_opts, [:connect, :max_connections])
+          Keyword.take(node_opts, [:connect, :max_connections, :asmap])
 
       case Exnode.BulkIBD.P2P.sync(chain_dir, params, milestone, p2p_opts) do
         {:ok, stats} ->
@@ -457,6 +461,26 @@ defmodule Exnode.CLI do
     case Integer.parse(p) do
       {port, ""} when port in 1..65_535 -> {:ok, {host, port}}
       _ -> :error
+    end
+  end
+
+  defp load_asmap_opt(nil, _chain_dir), do: nil
+
+  defp load_asmap_opt(path, chain_dir) do
+    full_path = Path.expand(path, chain_dir)
+
+    case ASMap.load(full_path) do
+      {:ok, asmap} ->
+        asmap
+
+      {:error, {:file, :enoent}} ->
+        fail("could not find asmap file #{inspect(full_path)}")
+
+      {:error, {:file, reason}} ->
+        fail("could not read asmap file #{inspect(full_path)}: #{:file.format_error(reason)}")
+
+      {:error, :invalid_asmap} ->
+        fail("could not parse asmap file #{inspect(full_path)}")
     end
   end
 

@@ -21,9 +21,10 @@ defmodule Exnode.P2P.AddrMan do
   require Logger
 
   alias Exnode.P2P.AddrMan.Table
-  alias Exnode.P2P.{NetAddr, PeerFile}
+  alias Exnode.P2P.{ASMap, NetAddr, PeerFile}
 
   @dump_interval_ms 15 * 60 * 1000
+  @asmap_health_interval_ms 24 * 3600 * 1000
   # net_processing.cpp MAX_ADDR_TO_SEND, MAX_PCT_ADDR_TO_SEND
   @max_addr_to_send 1000
   @max_pct_addr_to_send 23
@@ -131,9 +132,10 @@ defmodule Exnode.P2P.AddrMan do
 
   def key(%{net: n, addr: a, port: p}), do: {n, a, p}
 
-  @doc "Core `GetGroup` of a key or address (bytes)."
-  def group({net, a, _port}), do: NetAddr.group(%{net: net, addr: a})
-  def group(%{net: _, addr: _} = x), do: NetAddr.group(x)
+  @doc "Core `GetGroup` of a key or address (bytes), optionally using `asmap`."
+  def group(x, asmap \\ nil)
+  def group({net, a, _port}, asmap), do: NetAddr.group(%{net: net, addr: a}, asmap)
+  def group(%{net: _, addr: _} = x, asmap), do: NetAddr.group(x, asmap)
 
   def routable?({net, a, _}), do: NetAddr.routable?(%{net: net, addr: a})
 
@@ -145,10 +147,31 @@ defmodule Exnode.P2P.AddrMan do
     path = opts[:path]
     magic = Keyword.get(opts, :magic, <<0, 0, 0, 0>>)
 
+    asmap =
+      case opts[:asmap] do
+        nil ->
+          nil
+
+        %ASMap{} = m ->
+          m
+
+        other ->
+          raise ArgumentError,
+                "invalid :asmap option #{inspect(other)}; expected nil or %Exnode.P2P.ASMap{}"
+      end
+
     table =
       case path && PeerFile.read(path, magic) do
         {:ok, term} ->
-          t = Table.from_term(term)
+          expected = asmap && asmap.version
+          rebucketed? = Map.get(term, :asmap_version) != expected
+          t = Table.from_term(term, asmap)
+
+          if rebucketed? do
+            Logger.info(
+              "bucketing method changed; re-bucketed #{Table.size(t)} addresses from #{path}"
+            )
+          end
 
           Logger.info(
             "loaded #{Table.size(t)} addresses from #{path} (#{t.n_tried} tried, #{t.n_new} new)"
@@ -158,17 +181,23 @@ defmodule Exnode.P2P.AddrMan do
 
         {:error, reason} ->
           Logger.warning("#{path}: #{inspect(reason)}; starting with an empty address book")
-          new_table(opts)
+          new_table(opts, asmap)
 
         _ ->
-          new_table(opts)
+          new_table(opts, asmap)
       end
 
     if path, do: Process.send_after(self(), :dump, @dump_interval_ms)
 
+    if match?(%ASMap{}, asmap) do
+      log_asmap_health(table)
+      Process.send_after(self(), :asmap_health, @asmap_health_interval_ms)
+    end
+
     {:ok,
      %{
        t: table,
+       asmap: asmap,
        path: path,
        magic: magic,
        clock: Keyword.get(opts, :clock, fn -> System.os_time(:second) end),
@@ -250,6 +279,12 @@ defmodule Exnode.P2P.AddrMan do
     {:noreply, st}
   end
 
+  def handle_info(:asmap_health, st) do
+    log_asmap_health(st.t)
+    Process.send_after(self(), :asmap_health, @asmap_health_interval_ms)
+    {:noreply, st}
+  end
+
   def handle_info(_, st), do: {:noreply, st}
 
   @impl true
@@ -264,8 +299,25 @@ defmodule Exnode.P2P.AddrMan do
     end
   end
 
+  defp log_asmap_health(t) do
+    case Table.asmap_health(t) do
+      %{clearnet: total, asns: asns, unmapped: unmapped} ->
+        Logger.info(
+          "ASMap health check: #{total} clearnet addresses mapped to #{asns} ASNs (#{unmapped} unmapped)"
+        )
+
+      nil ->
+        :ok
+    end
+  end
+
   # Test only: `key:` fixes the bucket secret, for deterministic placement.
-  defp new_table(opts), do: if(k = opts[:key], do: Table.new(k), else: Table.new())
+  defp new_table(opts, asmap),
+    do:
+      if(k = opts[:key],
+        do: Table.new(k, asmap),
+        else: Table.new(:crypto.strong_rand_bytes(32), asmap)
+      )
 
   defp source_addr(:seed), do: NetAddr.internal("dnsseed")
   defp source_addr({:internal, name}), do: NetAddr.internal(name)

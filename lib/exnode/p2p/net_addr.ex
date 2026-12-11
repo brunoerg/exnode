@@ -2,7 +2,7 @@ defmodule Exnode.P2P.NetAddr do
   @moduledoc """
   Network address classification. Port of the parts of Core v32.1
   `netaddress.cpp` (`CNetAddr`, `CService`) and `netgroup.cpp`
-  (`NetGroupManager::GetGroup`, without ASMap) that the address manager and
+  (`NetGroupManager::GetGroup`, `GetMappedAS`) that the address manager and
   connection manager rely on.
 
   An address is `%{net: net, addr: bytes}` (a service adds `port`), with
@@ -11,6 +11,8 @@ defmodule Exnode.P2P.NetAddr do
   """
 
   import Bitwise
+
+  alias Exnode.P2P.ASMap
 
   # netaddress.h enum Network (GetNetClass values, the first byte of a group).
   @net_unroutable 0
@@ -278,11 +280,52 @@ defmodule Exnode.P2P.NetAddr do
   @doc "Core `CService::GetKey`: address bytes and the big-endian port."
   def service_key(%{port: p} = s), do: addr_bytes(s) <> <<p::16>>
 
-  @doc "Core `NetGroupManager::GetGroup` (no ASMap), as bytes."
-  # Internal addresses: their own group, the 10 name-hash bytes.
-  def group(%{net: :internal, addr: a}), do: <<@net_internal>> <> a
+  @doc """
+  Core `NetGroupManager::GetMappedAS`: returns the ASN for a routable IPv4 or
+  IPv6 address (including linked-IPv4 embeddings like RFC6052/6145/6to4/Teredo)
+  using `asmap`, or `0` if `asmap` is `nil`, the address is not clearnet, or
+  the address is unmapped.
+  """
+  def mapped_as(_x, nil), do: 0
 
-  def group(x) do
+  def mapped_as(x, %ASMap{} = asmap) do
+    case net_class(x) do
+      class when class in [@net_ipv4, @net_ipv6] ->
+        ip16 =
+          if linked_ipv4?(x),
+            do: @ipv4_in_ipv6 <> linked_ipv4(x),
+            else: x.addr
+
+        ASMap.interpret(asmap, ip16)
+
+      _ ->
+        0
+    end
+  end
+
+  @doc """
+  Core `NetGroupManager::GetGroup`, as bytes.
+
+  When `asmap` is provided and maps the address to a non-zero ASN, returns
+  `<<2, asn::little-32>>` (`NET_IPV6` for both IPv4 and IPv6 so dual-stack
+  peers in the same AS share one group). Otherwise falls back to prefix-based
+  grouping.
+  """
+  # Internal addresses: their own group, the 10 name-hash bytes.
+  def group(x, asmap \\ nil)
+  def group(%{net: :internal, addr: a}, _asmap), do: <<@net_internal>> <> a
+
+  def group(x, asmap) do
+    case mapped_as(x, asmap) do
+      asn when asn != 0 ->
+        <<@net_ipv6, asn::little-32>>
+
+      0 ->
+        prefix_group(x)
+    end
+  end
+
+  defp prefix_group(x) do
     class = net_class(x)
 
     cond do
