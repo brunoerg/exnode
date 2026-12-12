@@ -11,6 +11,8 @@ defmodule Exnode.Kernel do
   cannot be passed through this API.
   """
 
+  @behaviour Exnode.ScriptEngine
+
   import Bitwise
 
   @on_load :load_nif
@@ -40,8 +42,8 @@ defmodule Exnode.Kernel do
   def flags_to_int(names),
     do: Enum.reduce(names, 0, fn n, acc -> acc ||| Map.fetch!(@flags, n) end)
 
-  @type spent_output :: {script_pubkey :: binary(), amount :: integer()}
-  @type input_result :: :ok | :invalid | {:error, atom()}
+  @type spent_output :: Exnode.ScriptEngine.spent_output()
+  @type input_result :: Exnode.ScriptEngine.input_result()
 
   @doc """
   Verifies every input of `raw_tx` against its spent output.
@@ -53,6 +55,7 @@ defmodule Exnode.Kernel do
 
   Returns `{:ok, [input_result]}` or `{:error, reason}`.
   """
+  @impl Exnode.ScriptEngine
   @spec verify_tx(binary(), [spent_output()], non_neg_integer()) ::
           {:ok, [input_result()]} | {:error, atom()}
   def verify_tx(raw_tx, spent_outputs, flags)
@@ -81,10 +84,11 @@ defmodule Exnode.Kernel do
   defp valid_spent_output?(_), do: false
 
   @doc "Verifies a tx and folds the per-input results into `:ok` or `{:error, {input_index, reason}}`."
+  @impl Exnode.ScriptEngine
   def verify_tx_all(raw_tx, spent_outputs, flags) do
-    with {:ok, results} <- verify_tx(raw_tx, spent_outputs, flags) do
-      fold_results(results, 0)
-    end
+    raw_tx
+    |> verify_tx(spent_outputs, flags)
+    |> Exnode.ScriptEngine.fold_results()
   end
 
   @doc """
@@ -118,15 +122,12 @@ defmodule Exnode.Kernel do
   end
 
   @doc "Verifies an input range of `raw_tx` and folds results into `:ok` or `{:error, {input_index, reason}}`."
+  @impl Exnode.ScriptEngine
   def verify_tx_range_all(raw_tx, spent_outputs, flags, start_idx, count) do
-    with {:ok, results} <- verify_tx_range(raw_tx, spent_outputs, flags, start_idx, count) do
-      fold_results(results, start_idx)
-    end
+    raw_tx
+    |> verify_tx_range(spent_outputs, flags, start_idx, count)
+    |> Exnode.ScriptEngine.fold_results(start_idx)
   end
-
-  defp fold_results([], _idx), do: :ok
-  defp fold_results([:ok | rest], idx), do: fold_results(rest, idx + 1)
-  defp fold_results([r | _rest], idx), do: {:error, {idx, r}}
 
   defp verify_tx_nif(_tx, _spent, _flags), do: :erlang.nif_error(:nif_not_loaded)
 

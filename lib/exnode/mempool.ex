@@ -225,7 +225,7 @@ defmodule Exnode.Mempool do
       tip_hash: initial_tip_hash(chain_state),
       unbroadcast: MapSet.new(),
       listeners: Keyword.get(opts, :listeners, []),
-      verify: Keyword.get(opts, :verify, &Exnode.Kernel.verify_tx_all/3),
+      verify: Exnode.ScriptEngine.verify_fun(opts),
       verify_sup: Keyword.get_lazy(opts, :verify_sup, &start_verify_sup/0),
       # task ref => accept waiting for its scripts
       jobs: %{},

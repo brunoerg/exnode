@@ -62,6 +62,8 @@ defmodule Exnode.Node do
       `nil`: the VM default)
     * `:script_workers`: native script jobs run at once by the node's executor,
       blocks and mempool together (default `ScriptExec.default_workers/0`)
+    * `:script_engine`: module implementing `Exnode.ScriptEngine` (default
+      `Exnode.ScriptEngine.default/0`, which defaults to `Exnode.Kernel`)
     * `:rpc_port`: serve JSON-RPC on this port (default: off); cookie auth via
       `<datadir>/<chain>/.cookie`, plus `:rpc_user` / `:rpc_password` if given
     * `:name`: registered name prefix (default `Exnode.Node`)
@@ -365,6 +367,7 @@ defmodule Exnode.Node do
     proxies = Exnode.P2P.Socks5.config(opts)
     onlynet = Keyword.get(opts, :onlynet)
     reachable_nets = Exnode.P2P.Socks5.reachable_nets(proxies, onlynet)
+    script_engine = Keyword.get(opts, :script_engine) || Exnode.ScriptEngine.default()
 
     node = %{
       params: params,
@@ -372,6 +375,7 @@ defmodule Exnode.Node do
       proxies: proxies,
       onlynet: onlynet,
       reachable_nets: reachable_nets,
+      script_engine: script_engine,
       headers: n.headers,
       addrman: n.addrman,
       sync: n.sync,
@@ -544,11 +548,12 @@ defmodule Exnode.Node do
           # restarts it, and the executor waits for its old workers' native
           # calls before taking new work (ScriptExec moduledoc).
           {Exnode.Validation.ScriptExec,
-           name: n.script_exec, workers: Keyword.get(opts, :script_workers)},
+           name: n.script_exec, workers: Keyword.get(opts, :script_workers), engine: script_engine},
           {
             ChainState,
             # BlockDownload wakes waiting peers when the tip advances.
             script_exec: n.script_exec,
+            script_engine: script_engine,
             min_heap_size:
               Keyword.get(opts, :chain_state_min_heap, ChainState.default_min_heap_size()),
             min_bin_vheap_size:

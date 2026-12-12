@@ -7,7 +7,8 @@ defmodule Exnode.Validation.Scripts do
   kernel NIF call per tx (the kernel shares its precomputed tx data across
   the tx's inputs). The chain state sends a block's txs in chunks of
   `chunk_size/0` to the node's shared executor (`Exnode.Validation.ScriptExec`);
-  `verify_all/2` is the standalone form (callers outside a node).
+  `verify_all/3` is the standalone form (callers outside a node; `engine`
+  defaults to `Exnode.ScriptEngine.default/0`).
 
   Outcomes are classified (`classify/1`), because only one of them proves
   anything about the block:
@@ -22,7 +23,7 @@ defmodule Exnode.Validation.Scripts do
     invalid block: the chain state quarantines the block (as for a crash)
     instead of marking its header failed or punishing its source.
   """
-  alias Exnode.Kernel
+  alias Exnode.ScriptEngine
 
   @chunk 32
   @target_inputs 64
@@ -76,7 +77,7 @@ defmodule Exnode.Validation.Scripts do
   end
 
   @doc """
-  Classifies one `Exnode.Kernel.verify_tx_all/3` result. `{:error, {i,
+  Classifies one `Exnode.ScriptEngine.verify_tx_all/3` result. `{:error, {i,
   :invalid}}` is the only script failure; every other error is local.
   """
   def classify(:ok), do: :ok
@@ -85,21 +86,26 @@ defmodule Exnode.Validation.Scripts do
   def classify({:error, reason}), do: {:local, {:kernel_api, reason}}
 
   @doc """
-  Verifies a chunk of `{raw_tx, [{script_pubkey, value}]}` jobs with `flags`.
+  Verifies a chunk of `{raw_tx, [{script_pubkey, value}]}` jobs with `flags`
+  using `engine` (default `Exnode.ScriptEngine.default/0`). Range-sliced jobs
+  `{raw_tx, spent, start_idx, count}` (from `chunk_checks/2` splitting large
+  transactions) go through `ScriptEngine.verify_tx_range_all/6`, which uses
+  the engine's optional `verify_tx_range_all/5` or falls back to
+  `verify_tx_all/3`.
   The first proven failure stops the chunk; a local error is remembered
   but the chunk continues, since a later tx may still prove the block
   invalid (proof outranks a local error). Returns `:ok`, `{:invalid, r}` or
   `{:local, r}`.
   """
-  def check_chunk(checks, flags) do
+  def check_chunk(checks, flags, engine \\ ScriptEngine.default()) do
     Enum.reduce_while(checks, :ok, fn item, acc ->
       res =
         case item do
           {raw, spent} ->
-            Kernel.verify_tx_all(raw, spent, flags)
+            engine.verify_tx_all(raw, spent, flags)
 
           {raw, spent, start, count} ->
-            Kernel.verify_tx_range_all(raw, spent, flags, start, count)
+            ScriptEngine.verify_tx_range_all(engine, raw, spent, flags, start, count)
         end
 
       case classify(res) do
@@ -137,10 +143,10 @@ defmodule Exnode.Validation.Scripts do
   `Task.async_stream` on the calling node's schedulers; inside a node the
   chain state uses the shared executor instead.
   """
-  def verify_all(checks, flags) do
+  def verify_all(checks, flags, engine \\ ScriptEngine.default()) do
     checks
     |> chunk_checks()
-    |> Task.async_stream(&check_chunk(&1, flags),
+    |> Task.async_stream(&check_chunk(&1, flags, engine),
       max_concurrency: System.schedulers_online(),
       ordered: false,
       timeout: :infinity

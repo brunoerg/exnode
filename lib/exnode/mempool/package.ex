@@ -90,7 +90,7 @@ defmodule Exnode.Mempool.Package do
   Returns a package result.
   """
   def test_accept(state, txs, chain, opts \\ []) do
-    verify = Keyword.get(opts, :verify, &Exnode.Kernel.verify_tx_all/3)
+    verify = Exnode.ScriptEngine.verify_fun(opts)
 
     {res, _} =
       multi(
@@ -110,7 +110,8 @@ defmodule Exnode.Mempool.Package do
   """
   # Core: MemPoolAccept::AcceptPackage (validation.cpp)
   def accept(state, txs, chain, opts \\ []) do
-    verify = Keyword.get(opts, :verify, &Exnode.Kernel.verify_tx_all/3)
+    verify = Exnode.ScriptEngine.verify_fun(opts)
+
     max_feerate = Keyword.get(opts, :max_feerate)
 
     args =
