@@ -67,6 +67,7 @@ defmodule Exnode.Validation.Connect do
       Keyword.get_lazy(opts, :base_out, fn -> elem(Archive.base_ids(a, block.header.hash), 0) end)
 
     scripts? = Keyword.get(opts, :scripts, true)
+    script_engine = Keyword.get(opts, :script_engine, Exnode.ScriptEngine.default())
     view = Keyword.get(opts, :view, [])
     # Prefetched committed-state answers (Chain.Prefetch), already checked for the epoch.
     committed = Keyword.get(opts, :committed)
@@ -123,7 +124,7 @@ defmodule Exnode.Validation.Connect do
         end)
 
       timed(:perf_v_finish_us, fn ->
-        finish(result, block, height, p, scripts?, flags, base_out)
+        finish(result, block, height, p, scripts?, script_engine, flags, base_out)
       end)
     end
   end
@@ -419,7 +420,7 @@ defmodule Exnode.Validation.Connect do
   end
 
   # The block-level checks after the per-tx loop, and the result.
-  defp finish(result, block, height, p, scripts?, flags, base_out) do
+  defp finish(result, block, height, p, scripts?, script_engine, flags, base_out) do
     with {:ok, st} <- result do
       reward = st.fees + subsidy(height, p)
       value_out = Enum.reduce(hd(block.txs).outputs, 0, &(&2 + &1.value))
@@ -430,7 +431,7 @@ defmodule Exnode.Validation.Connect do
 
         scripts? == true and
             timed(:perf_scripts_us, fn ->
-              Exnode.Validation.Scripts.verify_all(st.checks, flags)
+              Exnode.Validation.Scripts.verify_all(st.checks, flags, script_engine)
             end) != :ok ->
           {:error, {:consensus, "block-script-verify-flag-failed"}}
 

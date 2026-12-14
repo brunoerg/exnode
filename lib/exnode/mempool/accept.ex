@@ -147,7 +147,9 @@ defmodule Exnode.Mempool.Accept do
   Core `AcceptToMemoryPool` for one tx. Options: `:mode` (see `mode_policy/1`),
   `:test_accept`, `:bypass_limits` (re-adding a disconnected block's txs),
   `:allow_replacement` (default true), `:allow_sibling_eviction` (default true),
-  `:verify` (script verifier function, defaults to `Exnode.Kernel.verify_tx_all/3`).
+  `:verify` (script verifier fun) or `:script_engine` (an `Exnode.ScriptEngine`
+  module, default `Exnode.ScriptEngine.default/0`); passing both raises
+  `ArgumentError`.
   `state` is `%{pool, fees, opts}`.
   """
   # Core: MemPoolAccept::AcceptSingleTransactionInternal (validation.cpp)
@@ -238,7 +240,7 @@ defmodule Exnode.Mempool.Accept do
     |> Map.merge(%{
       package_coins: %{},
       max_feerate: nil,
-      verify: &Exnode.Kernel.verify_tx_all/3
+      verify: Exnode.ScriptEngine.verify_fun(rest)
     })
     |> Map.merge(rest)
   end
@@ -734,8 +736,12 @@ defmodule Exnode.Mempool.Accept do
   # Core: PolicyScriptChecks then ConsensusScriptChecks. Both run with the
   # tip's consensus flags here (the kernel has no policy flags).
   @doc false
-  def script_checks(ws, chain, verify \\ &Exnode.Kernel.verify_tx_all/3),
-    do: script_verdict(ws, verify_scripts(ws, chain, verify))
+  def script_checks(
+        ws,
+        chain,
+        verify \\ Function.capture(Exnode.ScriptEngine.default(), :verify_tx_all, 3)
+      ),
+      do: script_verdict(ws, verify_scripts(ws, chain, verify))
 
   @doc "The kernel call the script checks make: `{raw_tx, spent_outputs, flags}`."
   def script_input(ws, chain),

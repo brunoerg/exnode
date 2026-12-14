@@ -53,7 +53,7 @@ defmodule Exnode.Chain.State do
   alias Exnode.StorageError
   alias Exnode.Store.{Guard, KV, Snapshot}
   alias Exnode.Validation.Block, as: BlockRules
-  alias Exnode.Validation.{Connect, Milestone, Policy, ScriptExec, Scripts}
+  alias Exnode.Validation.{Connect, Milestone, Policy, ScriptExec, Scripts, Signet}
 
   @batch_blocks 1024
   @batch_bytes 64 * 1024 * 1024
@@ -82,6 +82,7 @@ defmodule Exnode.Chain.State do
     :view,
     :exec,
     :exec_private,
+    :script_engine,
     :assume_valid,
     :policy,
     :rule_override,
@@ -214,14 +215,20 @@ defmodule Exnode.Chain.State do
   @doc """
   Core `CheckBlock` for `b`, run by the caller (a peer process, in parallel
   with other peers) instead of the chain state.
+
+  `opts` are passed to `BlockRules.check_block/3` (e.g. `:check_merkle`);
+  `:script_engine` selects the `Exnode.ScriptEngine` module for the signet
+  check (default `Exnode.ScriptEngine.default/0`).
   """
-  def check_block(%Block{} = b, p, opts \\ []),
-    do:
-      BlockRules.check_block(
-        b,
-        p,
-        Keyword.put(opts, :signet_check, &Exnode.Validation.Signet.check(&1, p))
-      )
+  def check_block(%Block{} = b, p, opts \\ []) do
+    engine = Keyword.get(opts, :script_engine) || Exnode.ScriptEngine.default()
+
+    BlockRules.check_block(
+      b,
+      p,
+      Keyword.put(opts, :signet_check, &Signet.check(&1, p, engine))
+    )
+  end
 
   @doc """
   Milestone block authentication for `b` (PoW, structural safety, Merkle root,
@@ -430,17 +437,20 @@ defmodule Exnode.Chain.State do
       {:ok, _safe} = take_canonical_snapshot!(a, chain_dir)
     end
 
+    script_engine = Keyword.get(opts, :script_engine) || Exnode.ScriptEngine.default()
+
     {exec, private} =
       case Keyword.get(opts, :script_exec) do
         nil ->
           {:ok, pid} =
             ScriptExec.start_private(
               self(),
-              Keyword.take(opts, [:script_workers, :script_run])
-              |> Enum.map(fn
-                {:script_workers, n} -> {:workers, n}
-                {:script_run, f} -> {:run, f}
-              end)
+              [engine: script_engine] ++
+                (Keyword.take(opts, [:script_workers, :script_run])
+                 |> Enum.map(fn
+                   {:script_workers, n} -> {:workers, n}
+                   {:script_run, f} -> {:run, f}
+                 end))
             )
 
           {pid, Process.monitor(pid)}
@@ -512,6 +522,7 @@ defmodule Exnode.Chain.State do
       view: view,
       exec: exec,
       exec_private: private && {exec, private},
+      script_engine: script_engine,
       assume_valid: policy.assume_valid,
       policy: policy,
       provenance: provenance,
@@ -1622,7 +1633,8 @@ defmodule Exnode.Chain.State do
                authenticated,
                milestone?,
                skip_wit?,
-               st.p
+               st.p,
+               st.script_engine
              ) do
           :ok ->
             st = hold(st, hash, b, Map.get(opts, :pre))
@@ -1671,7 +1683,7 @@ defmodule Exnode.Chain.State do
         # A mutated duplicate (e.g. a peer re-sending the current tip with
         # corrupted txs) is rejected back to the caller, never invalidated and
         # never sent to Shadow.Monitor as a consensus rejection.
-        case checked || authenticated || check_block(b, st.p) do
+        case checked || authenticated || check_block(b, st.p, script_engine: st.script_engine) do
           :ok -> {reply, st}
           {:ok, _} -> {reply, st}
           {:error, reason} -> {{:error, reason}, st}
@@ -1754,7 +1766,18 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp run_submit_checks(b, entry, idx, _checked, _contextual, authenticated, true, skip_wit?, p) do
+  defp run_submit_checks(
+         b,
+         entry,
+         idx,
+         _checked,
+         _contextual,
+         authenticated,
+         true,
+         skip_wit?,
+         p,
+         _script_engine
+       ) do
     prev = HeaderIndex.prev(idx, entry)
     need_witness? = not skip_wit? or (is_list(b.txs) and Enum.any?(b.txs, & &1.has_witness))
 
@@ -1780,8 +1803,19 @@ defmodule Exnode.Chain.State do
     end
   end
 
-  defp run_submit_checks(b, entry, idx, checked, contextual, _authenticated, false, _skip_wit?, p) do
-    case checked || check_block(b, p) do
+  defp run_submit_checks(
+         b,
+         entry,
+         idx,
+         checked,
+         contextual,
+         _authenticated,
+         false,
+         _skip_wit?,
+         p,
+         script_engine
+       ) do
+    case checked || check_block(b, p, script_engine: script_engine) do
       :ok ->
         prev = HeaderIndex.prev(idx, entry)
 
@@ -2733,7 +2767,7 @@ defmodule Exnode.Chain.State do
       :ok
     else
       case BlockRules.check_block(block, st.p,
-             signet_check: &Exnode.Validation.Signet.check(&1, st.p)
+             signet_check: &Signet.check(&1, st.p, st.script_engine)
            ) do
         {:error, {:crash, r}} -> raise Scripts.LocalError, reason: r
         other -> other
