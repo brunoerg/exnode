@@ -19,8 +19,7 @@ defmodule Exnode.DoS.EvictionStallTest do
 
   @p Exnode.ChainParams.get(:regtest)
 
-  test "blocked evicted peers are killed after the grace; pending evictions are capped",
-       %{tmp_dir: dir} do
+  test "blocked evicted peers are killed after the grace; pending evictions are capped" do
     {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
     # Frozen: the grace runs out only when the test moves the clock.
     clock = Exnode.Clock.new()
@@ -41,8 +40,7 @@ defmodule Exnode.DoS.EvictionStallTest do
         clock: clock,
         connect: [],
         magic: @p.magic,
-        max_connections: 51,
-        discouraged_path: Path.join(dir, "discouraged.dat")
+        max_connections: 51
       )
 
     stuck = fn -> spawn(fn -> Process.sleep(:infinity) end) end

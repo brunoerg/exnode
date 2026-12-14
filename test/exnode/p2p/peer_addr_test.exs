@@ -19,7 +19,7 @@ defmodule Exnode.P2P.PeerAddrTest do
   """
   use Exnode.NodeCase
 
-  alias Exnode.P2P.{AddrMan, Discouraged, Frame, Message}
+  alias Exnode.P2P.{AddrMan, BanMan, Frame, Message}
   alias Exnode.P2P.AddrMan.Table
 
   @p Exnode.ChainParams.get(:regtest)
@@ -203,12 +203,9 @@ defmodule Exnode.P2P.PeerAddrTest do
   test "discouraged addresses are not stored", %{n: n} do
     now = System.os_time(:second)
     bad = addr(1, now)
+    assert :ok = BanMan.discourage(n.banman, bad)
 
-    :sys.replace_state(n.connman, fn st ->
-      %{st | discouraged: Discouraged.put(st.discouraged, Discouraged.key(bad), now)}
-    end)
-
-    {pid, sock} = FakePeer.connect_from(n, node: %{addrman: n.addrman, connman: n.connman})
+    {pid, sock} = FakePeer.connect_from(n, node: %{addrman: n.addrman, banman: n.banman})
     handshaked(pid)
     assert [{"getaddr", _}] = FakePeer.recv(sock, ["getaddr"], 1)
     :ok = FakePeer.send_msgs(sock, {:addr, [bad, addr(2, now)]})

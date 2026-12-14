@@ -57,6 +57,7 @@ defmodule Exnode.NodeSupervisionTest do
           :p2p_sup,
           :book_sup,
           :addrman,
+          :banman,
           :sync,
           :block_download,
           :high_bandwidth,
@@ -245,6 +246,7 @@ defmodule Exnode.NodeSupervisionTest do
              MapSet.new([
                :book_sup,
                :addrman,
+               :banman,
                :sync,
                :block_download,
                :high_bandwidth,

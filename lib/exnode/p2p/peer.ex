@@ -59,6 +59,7 @@ defmodule Exnode.P2P.Peer do
   alias Exnode.P2P.{
     AddrMan,
     AddrRate,
+    BanMan,
     Connman,
     DecodeBudget,
     FilterServing,
@@ -1222,13 +1223,20 @@ defmodule Exnode.P2P.Peer do
         do: %{a | time: now - 5 * 86_400},
         else: a
     end)
-    |> reject_discouraged(data.node[:connman])
+    |> reject_unwanted(data.node[:banman], data.node[:connman])
   end
 
-  defp reject_discouraged([], _connman), do: []
-  defp reject_discouraged(addrs, nil), do: addrs
+  defp reject_unwanted([], _banman, _connman), do: []
 
-  defp reject_discouraged(addrs, connman) do
+  defp reject_unwanted(addrs, banman, _connman) when banman != nil do
+    BanMan.reject_unwanted(banman, addrs)
+  catch
+    :exit, _ -> addrs
+  end
+
+  defp reject_unwanted(addrs, nil, nil), do: addrs
+
+  defp reject_unwanted(addrs, nil, connman) do
     Connman.reject_discouraged(connman, addrs)
   catch
     :exit, _ -> addrs

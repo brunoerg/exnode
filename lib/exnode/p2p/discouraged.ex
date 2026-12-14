@@ -15,9 +15,9 @@ defmodule Exnode.P2P.Discouraged do
   100,000); on overflow the oldest are evicted.
 
   Core persists discouragement in `banlist.json`; here the table is saved
-  to `discouraged.dat` with `PeerFile` by its owner (Connman), periodically
-  and at shutdown, never on each insert, so mass misbehaviour cannot force
-  an fsync per event.
+  to `discouraged.dat` with `PeerFile` by its owner (`Exnode.P2P.BanMan`),
+  periodically and at shutdown, never on each insert, so mass misbehaviour
+  cannot force an fsync per event.
   """
 
   # banman.h DEFAULT_MISBEHAVING_BANTIME: 60 * 60 * 24

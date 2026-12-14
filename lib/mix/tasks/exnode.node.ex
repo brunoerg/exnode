@@ -31,7 +31,12 @@ defmodule Mix.Tasks.Exnode.Node do
   `--onion <host[:port]>` (SOCKS5 proxy for Tor v3 `.onion` peers only,
   overrides `--proxy` for `.onion`), `--no-proxyrandomize` (disable randomized
   SOCKS5 credentials for Tor stream isolation), `--onlynet <ipv4|ipv6|onion>`
-  (repeatable; restrict outbound connections to the listed networks).
+  (repeatable; restrict outbound connections to the listed networks),
+  `--ban <ip|cidr|onion>` (repeatable; permanently ban an IP, CIDR subnet,
+  or Tor v3 `.onion` for this run without mutating `banlist.json`),
+  `--bantime <seconds>` (default manual ban duration in seconds, default
+  86400), `--banlist <file>` (override path to Core-compatible `banlist.json`;
+  relative paths resolve under `<datadir>/<chain>`).
 
   Storage options: `--datadir-cold <dir>` (inputs and witness segments, which
   are rarely read), `--prune-witness` (keep witness data for the last 288

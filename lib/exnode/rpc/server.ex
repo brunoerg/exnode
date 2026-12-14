@@ -34,7 +34,10 @@ defmodule Exnode.RPC.Server do
     "testmempoolaccept" => ~w(rawtxs maxfeerate),
     "sendrawtransaction" => ~w(hexstring maxfeerate maxburnamount),
     "submitpackage" => ~w(package maxfeerate maxburnamount),
-    "getblockfilter" => ~w(blockhash filtertype)
+    "getblockfilter" => ~w(blockhash filtertype),
+    "setmocktime" => ~w(timestamp),
+    "setban" => ~w(subnet command bantime absolute),
+    "disconnectnode" => ~w(address nodeid)
   }
 
   def child_spec(opts) do

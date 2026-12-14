@@ -458,11 +458,17 @@ defmodule Exnode.DoS.OrphanageTest do
     r
   end
 
-  defp extracted?(txid) do
+  defp extracted?(txid, timeout \\ 1_000) do
+    extracted_until?(txid, System.monotonic_time(:millisecond) + timeout)
+  end
+
+  defp extracted_until?(txid, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
     receive do
-      {:extract, txids} -> txid in txids or extracted?(txid)
+      {:extract, txids} -> txid in txids or extracted_until?(txid, deadline)
     after
-      0 -> false
+      remaining -> false
     end
   end
 

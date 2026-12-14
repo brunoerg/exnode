@@ -15,7 +15,7 @@ defmodule Exnode.P2P.DiscouragementTest do
   import Exnode.Test.Wait
 
   alias Exnode.Clock
-  alias Exnode.P2P.{Connman, Discouraged, PeerFile}
+  alias Exnode.P2P.{BanMan, Connman, Discouraged, PeerFile}
 
   @moduletag :tmp_dir
   @p Exnode.ChainParams.get(:regtest)
@@ -44,20 +44,29 @@ defmodule Exnode.P2P.DiscouragementTest do
   defp start_cm(dir, c, opts \\ []) do
     {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
 
+    {:ok, bm} =
+      BanMan.start_link(
+        [
+          magic: @p.magic,
+          discouraged_path: Path.join(dir, "discouraged.dat"),
+          clock: c
+        ] ++ Keyword.take(opts, [:discouraged_cap])
+      )
+
     {:ok, cm} =
       Connman.start_link(
         [
           node: Keyword.get(opts, :node, node_map()),
           peer_sup: sup,
+          banman: bm,
           connect: Keyword.get(opts, :connect, []),
           magic: @p.magic,
           max_connections: 12,
-          discouraged_path: Path.join(dir, "discouraged.dat"),
           clock: c
-        ] ++ Keyword.drop(opts, [:node, :connect])
+        ] ++ Keyword.drop(opts, [:node, :connect, :discouraged_cap])
       )
 
-    cm
+    {cm, bm}
   end
 
   # An inbound peer from `target` that misbehaves and exits.
@@ -87,7 +96,7 @@ defmodule Exnode.P2P.DiscouragementTest do
 
   test "port rotation: the same IP from a new source port is still discouraged", %{tmp_dir: dir} do
     c = clocks()
-    cm = start_cm(dir, c)
+    {cm, _bm} = start_cm(dir, c)
     misbehave(cm, {"1.2.3.4", 50_000})
 
     # Refused when it would take the last inbound slot; another IP is accepted.
@@ -106,7 +115,7 @@ defmodule Exnode.P2P.DiscouragementTest do
 
   test "a manual peer that misbehaves is not discouraged (Core: manual peers are not punished)",
        %{tmp_dir: dir} do
-    cm = start_cm(dir, clocks())
+    {cm, _bm} = start_cm(dir, clocks())
     pid = spawn(fn -> receive do: (:go -> exit({:shutdown, {:misbehaving, "test"}})) end)
 
     # The function runs inside Connman, so the monitor is Connman's own.
@@ -137,7 +146,7 @@ defmodule Exnode.P2P.DiscouragementTest do
 
   test "a local peer that misbehaves is disconnected but not discouraged (Core IsLocal)",
        %{tmp_dir: dir} do
-    cm = start_cm(dir, clocks())
+    {cm, bm} = start_cm(dir, clocks())
 
     for t <- [
           {"127.0.0.1", 50_000},
@@ -155,12 +164,13 @@ defmodule Exnode.P2P.DiscouragementTest do
     misbehave(cm, {"128.0.0.1", 1})
     assert Connman.discouraged?(cm, {"128.0.0.1", 1})
     GenServer.stop(cm)
+    GenServer.stop(bm)
     assert file_term(dir) |> Map.keys() == [{:ipv4, <<128, 0, 0, 1>>}]
   end
 
   test "expiry: absent after 24 h, and pruned from the table and the file", %{tmp_dir: dir} do
     c = clocks()
-    cm = start_cm(dir, c)
+    {cm, bm} = start_cm(dir, c)
     misbehave(cm, {"1.2.3.4", 50_000})
     advance(c, @day - 1)
     assert Connman.discouraged?(cm, {"1.2.3.4", 2})
@@ -169,47 +179,50 @@ defmodule Exnode.P2P.DiscouragementTest do
     assert Connman.accept_inbound?(cm, {"1.2.3.4", 50_001})
 
     # The tick (past the flush interval) prunes it.
-    :ok = Clock.tick(cm)
-    assert Discouraged.size(:sys.get_state(cm).discouraged) == 0
+    :ok = Clock.tick(bm)
+    assert Discouraged.size(:sys.get_state(bm).discouraged) == 0
   end
 
   test "persistence: kept across a restart with its remaining TTL; written only at flush points",
        %{tmp_dir: dir} do
     c = clocks()
-    cm = start_cm(dir, c)
+    {cm, bm} = start_cm(dir, c)
     misbehave(cm, {"1.2.3.4", 50_000})
 
     # Not written on the insert, nor by a tick before 60 s.
     advance(c, 30)
-    :ok = Clock.tick(cm)
+    :ok = Clock.tick(bm)
     assert file_term(dir) == :missing
     advance(c, 30)
-    :ok = Clock.tick(cm)
+    :ok = Clock.tick(bm)
     assert %{{:ipv4, <<1, 2, 3, 4>>} => _} = file_term(dir)
 
     # A later insert waits for the next flush point...
     misbehave(cm, {"5.6.7.8", 1})
     advance(c, 30)
-    :ok = Clock.tick(cm)
+    :ok = Clock.tick(bm)
     refute Map.has_key?(file_term(dir), {:ipv4, <<5, 6, 7, 8>>})
     # ...or for shutdown.
     GenServer.stop(cm)
+    GenServer.stop(bm)
     assert map_size(file_term(dir)) == 2
 
-    # A fresh Connman loads both; they expire 24 h after their insertion.
-    cm = start_cm(dir, c)
+    # A fresh BanMan + Connman loads both; they expire 24 h after their insertion.
+    {cm, bm} = start_cm(dir, c)
     assert Connman.discouraged?(cm, {"1.2.3.4", 9})
     refute Connman.accept_inbound?(cm, {"1.2.3.4", 9})
     advance(c, @day - 90)
     refute Connman.discouraged?(cm, {"1.2.3.4", 9})
     assert Connman.discouraged?(cm, {"5.6.7.8", 9})
     GenServer.stop(cm)
+    GenServer.stop(bm)
 
     # Expired entries are dropped on load.
     advance(c, @day)
-    cm = start_cm(dir, c)
-    assert Discouraged.size(:sys.get_state(cm).discouraged) == 0
+    {cm, bm} = start_cm(dir, c)
+    assert Discouraged.size(:sys.get_state(bm).discouraged) == 0
     GenServer.stop(cm)
+    GenServer.stop(bm)
   end
 
   test "a corrupt discouraged.dat gives an empty table, no crash", %{tmp_dir: dir} do
@@ -218,8 +231,8 @@ defmodule Exnode.P2P.DiscouragementTest do
       "exnode-peers garbage that is long enough to have a checksum"
     )
 
-    cm = start_cm(dir, clocks())
-    assert Discouraged.size(:sys.get_state(cm).discouraged) == 0
+    {cm, bm} = start_cm(dir, clocks())
+    assert Discouraged.size(:sys.get_state(bm).discouraged) == 0
     refute Connman.discouraged?(cm, {"1.2.3.4", 1})
   end
 
@@ -271,7 +284,7 @@ defmodule Exnode.P2P.DiscouragementTest do
         {[cand(bad, 18_444), cand(bad, 18_445), cand(good, 18_444)], self()}
       )
 
-    cm =
+    {cm, bm} =
       start_cm(dir, c,
         node: node_map(book),
         connect: nil,
@@ -282,6 +295,7 @@ defmodule Exnode.P2P.DiscouragementTest do
     assert_receive {:attempt, {:ipv4, ^good, 18_444}}, 3_000
     refute_received {:attempt, {:ipv4, ^bad, _}}
     GenServer.stop(cm)
+    GenServer.stop(bm)
   end
 
   describe "Discouraged table" do
