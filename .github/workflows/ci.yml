@@ -162,4 +162,6 @@ jobs:
           test -x vendor/bitcoin/build/bin/bitcoind
           test -x vendor/bitcoin/build/bin/bitcoin-cli
 
-      - run: mix test --warnings-as-errors
+      # Exclude :bench tests (e.g. orphan_fanout_test spins up 124+ TCP connections
+      # and can exhaust RAM on standard runners).
+      - run: mix test --warnings-as-errors --exclude bench
