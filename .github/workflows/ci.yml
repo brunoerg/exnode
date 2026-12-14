@@ -165,3 +165,71 @@ jobs:
       # Exclude :bench tests (e.g. orphan_fanout_test spins up 124+ TCP connections
       # and can exhaust RAM on standard runners).
       - run: mix test --warnings-as-errors --exclude bench
+
+  test-macos:
+    name: Build and test (macOS)
+    runs-on: macos-15
+    env:
+      MIX_ENV: test
+      # Erlang/OTP is built from source by mise (kerl); cached afterwards.
+      KERL_CONFIGURE_OPTIONS: --without-javac --without-wx --without-odbc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: brew install boost libevent lz4 pkg-config openssl@3
+
+      # setup-beam does not support macOS; mise reads .tool-versions too.
+      - name: Set OpenSSL for the Erlang build
+        run: echo "KERL_CONFIGURE_OPTIONS=$KERL_CONFIGURE_OPTIONS --with-ssl=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+
+      - uses: jdx/mise-action@v2
+        with:
+          install: true
+          cache: true
+
+      - name: Cache Bitcoin Core build
+        id: core-cache
+        uses: actions/cache@v4
+        with:
+          path: vendor/bitcoin
+          key: core-${{ runner.os }}-${{ runner.arch }}-macos-15-${{ env.CORE_COMMIT }}-v1
+
+      - name: Build Bitcoin Core
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$CORE_TAG" https://github.com/bitcoin/bitcoin vendor/bitcoin
+          test "$(git -C vendor/bitcoin rev-parse HEAD)" = "$CORE_COMMIT"
+          cd vendor/bitcoin
+          cmake -B build-kernel -DBUILD_KERNEL_LIB=ON -DBUILD_SHARED_LIBS=ON \
+                -DBUILD_DAEMON=OFF -DBUILD_CLI=OFF -DBUILD_BITCOIN_BIN=OFF \
+                -DBUILD_TESTS=OFF -DENABLE_WALLET=OFF -DENABLE_IPC=OFF
+          cmake --build build-kernel -j"$(sysctl -n hw.ncpu)"
+          cmake -B build -DBUILD_KERNEL_LIB=OFF -DBUILD_BITCOIN_BIN=OFF \
+                -DBUILD_TESTS=OFF -DENABLE_WALLET=OFF -DENABLE_IPC=OFF
+          cmake --build build --target bitcoind bitcoin-cli -j"$(sysctl -n hw.ncpu)"
+
+      - name: Cache Mix deps and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: mix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions') }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            mix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions') }}-
+
+      - run: mix deps.get
+      - run: mix compile --warnings-as-errors
+
+      - name: Verify bitcoind is present for :interop tests
+        run: |
+          test -x vendor/bitcoin/build/bin/bitcoind
+          test -x vendor/bitcoin/build/bin/bitcoin-cli
+
+      # The CLI tests expect the file descriptor check to fail for
+      # --max-connections 999999, so the limit must be finite and moderate.
+      - name: Test
+        run: |
+          ulimit -n 10240
+          mix test --warnings-as-errors --exclude bench
