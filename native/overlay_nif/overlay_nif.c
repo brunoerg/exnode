@@ -2157,8 +2157,8 @@ static ERL_NIF_TERM nif_lookup_ids_many(ErlNifEnv *env, int argc, const ERL_NIF_
 static ERL_NIF_TERM nif_evict_to_budget(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
-    int64_t flushed_i64;
-    uint64_t max_bytes;
+    ErlNifSInt64 flushed_i64;
+    ErlNifUInt64 max_bytes;
     if (!get_ov(env, argv[0], &ov) ||
         !enif_get_int64(env, argv[1], &flushed_i64) ||
         !enif_get_uint64(env, argv[2], &max_bytes))
@@ -2309,7 +2309,7 @@ static ERL_NIF_TERM nif_drop(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]
 static ERL_NIF_TERM nif_clear_spent_upto(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     overlay_t *ov;
-    int64_t max_gen_i64;
+    ErlNifSInt64 max_gen_i64;
     if (!get_ov(env, argv[0], &ov) || !enif_get_int64(env, argv[1], &max_gen_i64))
         return enif_make_badarg(env);
     if (max_gen_i64 < 0) return atom_ok;

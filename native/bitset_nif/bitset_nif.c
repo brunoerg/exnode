@@ -123,7 +123,7 @@ static ERL_NIF_TERM nif_set_many(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
     /* Validate all ids first so badarg or out_of_range leaves bitset clean. */
     ERL_NIF_TERM cur = argv[1], head, tail;
     while (enif_get_list_cell(env, cur, &head, &tail)) {
-        uint64_t id;
+        ErlNifUInt64 id;
         if (!enif_get_uint64(env, head, &id)) return enif_make_badarg(env);
         if (id >= MAX_BITS) return atom_out_of_range;
         cur = tail;
@@ -133,7 +133,7 @@ static ERL_NIF_TERM nif_set_many(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
     cur = argv[1];
     int oom = 0;
     while (enif_get_list_cell(env, cur, &head, &tail)) {
-        uint64_t id;
+        ErlNifUInt64 id;
         enif_get_uint64(env, head, &id);
         uint64_t cid = id >> CHUNK_BITS_SHIFT;
         bitset_chunk_t *c = ensure_chunk(bs, cid);
@@ -159,7 +159,7 @@ static ERL_NIF_TERM nif_clear_many(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
 
     ERL_NIF_TERM cur = argv[1], head, tail;
     while (enif_get_list_cell(env, cur, &head, &tail)) {
-        uint64_t id;
+        ErlNifUInt64 id;
         if (!enif_get_uint64(env, head, &id)) return enif_make_badarg(env);
         cur = tail;
     }
@@ -167,7 +167,7 @@ static ERL_NIF_TERM nif_clear_many(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     enif_mutex_lock(bs->write_lock);
     cur = argv[1];
     while (enif_get_list_cell(env, cur, &head, &tail)) {
-        uint64_t id;
+        ErlNifUInt64 id;
         enif_get_uint64(env, head, &id);
         if (id < MAX_BITS) {
             uint64_t cid = id >> CHUNK_BITS_SHIFT;
@@ -197,7 +197,7 @@ static ERL_NIF_TERM nif_filter_spent(ErlNifEnv *env, int argc, const ERL_NIF_TER
     ERL_NIF_TERM spent = enif_make_list(env, 0);
     ERL_NIF_TERM cur = argv[1], head, tail;
     while (enif_get_list_cell(env, cur, &head, &tail)) {
-        uint64_t id;
+        ErlNifUInt64 id;
         if (!enif_get_uint64(env, head, &id)) return enif_make_badarg(env);
         if (id >= MAX_BITS) return atom_fallback;
         uint64_t cid = id >> CHUNK_BITS_SHIFT;

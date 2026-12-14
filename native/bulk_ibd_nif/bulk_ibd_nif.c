@@ -315,7 +315,7 @@ static ERL_NIF_TERM nif_spool_append_block(ErlNifEnv *env, int argc, const ERL_N
     (void)argc;
     spool_writer_t *w;
     unsigned int block_id;
-    uint64_t base_out, base_in;
+    ErlNifUInt64 base_out, base_in;
     ErlNifBinary compact;
 
     if (!enif_get_resource(env, argv[0], spool_writer_type, (void **)&w) ||
@@ -674,7 +674,7 @@ static ERL_NIF_TERM nif_join_bucket(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     (void)argc;
     unsigned int bucket_id;
     char tx_path[1024], in_path[1024], out_sst_path[1024], spends_dir[1024], undo_dir[1024];
-    uint64_t total_outputs;
+    ErlNifUInt64 total_outputs;
     unsigned int num_spend_ranges, total_blocks, num_undo_buckets, use_lz4;
 
     if (!enif_get_uint(env, argv[0], &bucket_id) ||
