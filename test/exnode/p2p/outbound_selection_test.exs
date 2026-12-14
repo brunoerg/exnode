@@ -11,9 +11,10 @@ defmodule Exnode.P2P.OutboundSelectionTest do
   use Exnode.NodeCase
   import ExUnit.CaptureLog
 
-  alias Exnode.P2P.{Connman, Peer}
+  alias Exnode.P2P.{ASMap, Connman, Peer}
 
   @p Exnode.ChainParams.get(:regtest)
+  @asmap_raw_path Path.expand("../../../vendor/bitcoin/src/test/data/asmap.raw", __DIR__)
 
   # A stand-in address book: answers select from a list, records attempts.
   defmodule FakeBook do
@@ -331,5 +332,100 @@ defmodule Exnode.P2P.OutboundSelectionTest do
     :ok = FakePeer.send_msgs(sock, [{:inv, items}, {:version, FakePeer.version(services: 1033)}])
     assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 5_000
     assert reason == {:shutdown, :feeler_done}
+  end
+
+  test "Connman with ASMap diversifies outbound connections by ASN instead of /16" do
+    {:ok, asmap} = ASMap.load(@asmap_raw_path)
+
+    # 250.1.0.1 and 250.2.0.1 are different /16 prefixes, but both map to AS1000
+    # in asmap.raw. 101.2.0.1 maps to AS2.
+    mk = fn {a, b, c, d}, port ->
+      %{
+        net: :ipv4,
+        addr: <<a, b, c, d>>,
+        port: port,
+        key: {:ipv4, <<a, b, c, d>>, port},
+        services: 1 + 8,
+        last_try: 0,
+        attempts: 0,
+        in_tried: false
+      }
+    end
+
+    cands = [
+      mk.({250, 1, 0, 1}, 18_101),
+      mk.({250, 2, 0, 1}, 18_102),
+      mk.({101, 2, 0, 1}, 18_103)
+    ]
+
+    {:ok, book} = GenServer.start_link(FakeBook, {cands, self()})
+    {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
+
+    node = %{
+      params: @p,
+      addrman: book,
+      asmap: asmap,
+      services: 9,
+      nonce: 1,
+      user_agent: "/t/",
+      headers: nil,
+      sync: nil
+    }
+
+    {:ok, cm} =
+      Connman.start_link(
+        node: node,
+        peer_sup: sup,
+        max_outbound_full_relay: 2,
+        max_block_relay: 0
+      )
+
+    # 250.1.0.1 (AS1000) is dialed first; 250.2.0.1 (also AS1000) is skipped;
+    # 101.2.0.1 (AS2) is dialed second.
+    assert_receive {:attempt, {:ipv4, <<250, 1, 0, 1>>, 18_101}, _}, 3_000
+    assert_receive {:attempt, {:ipv4, <<101, 2, 0, 1>>, 18_103}, _}, 3_000
+    refute_received {:attempt, {:ipv4, <<250, 2, 0, 1>>, 18_102}, _}
+
+    groups = cm |> Connman.peers() |> Map.values() |> Enum.map(& &1.group) |> MapSet.new()
+    assert groups == MapSet.new([<<2, 1000::little-32>>, <<2, 2::little-32>>])
+  end
+
+  test "Connman with ASMap groups inbound peers from different /16s in the same ASN for eviction" do
+    {:ok, asmap} = ASMap.load(@asmap_raw_path)
+    {:ok, book} = GenServer.start_link(FakeBook, {[], self()})
+    {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
+
+    node = %{
+      params: @p,
+      addrman: book,
+      asmap: asmap,
+      services: 9,
+      nonce: 1,
+      user_agent: "/t/",
+      headers: nil,
+      sync: nil
+    }
+
+    {:ok, cm} =
+      Connman.start_link(
+        node: node,
+        peer_sup: sup,
+        max_outbound_full_relay: 0,
+        max_block_relay: 0,
+        max_connections: 10
+      )
+
+    p1 = spawn(fn -> Process.sleep(:infinity) end)
+    p2 = spawn(fn -> Process.sleep(:infinity) end)
+    p3 = spawn(fn -> Process.sleep(:infinity) end)
+
+    Connman.register_inbound(cm, p1, {"250.1.0.1", 50_001})
+    Connman.register_inbound(cm, p2, {"250.2.0.1", 50_002})
+    Connman.register_inbound(cm, p3, {"101.2.0.1", 50_003})
+
+    peers = Connman.peers(cm)
+    assert peers[p1].group == <<2, 1000::little-32>>
+    assert peers[p2].group == <<2, 1000::little-32>>
+    assert peers[p3].group == <<2, 2::little-32>>
   end
 end
