@@ -300,8 +300,12 @@ defmodule Exnode.P2P.OutboundSelectionTest do
     Process.unlink(pid)
     ref = Process.monitor(pid)
 
-    assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:connect_failed, :einval}}},
+    # Linux exits with badarg (mapped to :einval); macOS returns
+    # :ehostunreach. Either way it must be a failed connect, not a crash.
+    assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:connect_failed, reason}}},
                    5_000
+
+    assert reason in [:einval, :ehostunreach]
   end
 
   # Regression: an oversized inv/headers/addr before the
