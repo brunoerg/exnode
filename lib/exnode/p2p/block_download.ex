@@ -644,12 +644,22 @@ defmodule Exnode.P2P.BlockDownload do
       bytes: st.bytes + st.held_bytes,
       probes: 0,
       gated: 0,
-      first_missing: nil
+      first_missing: nil,
+      invalid_chain: false
     }
 
     acc =
       if free_normal > 0,
-        do: walk_chunks(st, idx, best, start + 1, window_end, free_normal, acc),
+        do:
+          walk_chunks(
+            st,
+            idx,
+            walk_source(idx, best, start + 1, window_end),
+            start + 1,
+            window_end,
+            free_normal,
+            acc
+          ),
         else: acc
 
     st =
@@ -681,7 +691,7 @@ defmodule Exnode.P2P.BlockDownload do
              total_picked > 0,
              window_end < best.height,
              MapSet.size(mine) == 0,
-             acc.waiting_for,
+             if(acc.invalid_chain, do: nil, else: acc.waiting_for),
              peer
            ) do
         {:mark, staller} -> Map.put_new(st.stalling_since, staller, now)
@@ -775,17 +785,18 @@ defmodule Exnode.P2P.BlockDownload do
   # (one ancestor lookup, then parent links), probing presence once per
   # chunk, until `free` blocks are picked: at most as many probes as needed,
   # in chunks the size of what can be picked.
-  defp walk_chunks(_st, _idx, _best, from, to, _free, acc) when from > to, do: acc
+  defp walk_chunks(_st, _idx, _src, from, to, _free, acc) when from > to, do: acc
+  defp walk_chunks(_st, _idx, _src, _from, _to, _free, %{invalid_chain: true} = acc), do: acc
 
-  defp walk_chunks(_st, _idx, _best, _from, _to, free, acc)
+  defp walk_chunks(_st, _idx, _src, _from, _to, free, acc)
        when length(acc.picks) >= free or
               (acc.gated > 0 and
                  (acc.waiting_for != nil or acc.picks != [] or not acc.saw_in_flight)),
        do: acc
 
-  defp walk_chunks(st, idx, best, from, to, free, acc) do
+  defp walk_chunks(st, idx, src, from, to, free, acc) do
     last = min(to, from + free - 1)
-    entries = chunk_entries(idx, best, from, last)
+    entries = chunk_entries(idx, src, from, last)
 
     candidates =
       Enum.reject(entries, &(&1.status == :failed or Map.has_key?(st.in_flight, &1.hash)))
@@ -798,12 +809,16 @@ defmodule Exnode.P2P.BlockDownload do
           length(acc.picks) >= free ->
             {:halt, acc}
 
+          # Core FindNextBlocks: `!pindex->IsValid(BLOCK_VALID_TREE)`, "we
+          # consider the chain that this peer is on invalid": stop. Every
+          # entry above a failed one is failed too, so walking on (as this
+          # did) only cost a full window walk per request, for nothing.
+          e.status == :failed ->
+            {:halt, %{acc | done_prefix: false, invalid_chain: true}}
+
           MapSet.member?(have, e.hash) ->
             # Held: extends the cursor while everything below it is held too.
             {:cont, if(acc.done_prefix, do: %{acc | cursor: e}, else: acc)}
-
-          e.status == :failed ->
-            {:cont, %{acc | done_prefix: false}}
 
           Map.has_key?(st.in_flight, e.hash) ->
             # Core `waitingfor`: the holder of the first block in transit
@@ -839,15 +854,38 @@ defmodule Exnode.P2P.BlockDownload do
         end
       end)
 
-    walk_chunks(st, idx, best, last + 1, to, free, acc)
+    walk_chunks(st, idx, src, last + 1, to, free, acc)
   end
 
-  # Entries at heights from..last on best's chain, ascending.
-  defp chunk_entries(idx, best, from, last) do
+  # What the walk reads its entries from. `HeaderIndex.ancestor/3` is O(1)
+  # only from an entry on the best-header chain; from any other (a peer on
+  # a fork, or on a chain that failed) it follows parent links down from that
+  # entry, so one lookup per chunk made a walk quadratic: a peer with a
+  # failed chain 4,000 headers above a fork held this process for 4 s per
+  # request (Core's GetAncestor has skip pointers). Off that chain the
+  # window's entries are collected once instead: one walk down from the
+  # peer's best, and at most a window of entries.
+  defp walk_source(idx, best, from, to) do
+    if from > to or HeaderIndex.on_best_chain?(idx, best) do
+      {:best, best}
+    else
+      case HeaderIndex.ancestor(idx, best, to) do
+        nil -> {:path, from, {}}
+        top -> {:path, from, idx |> down(top, from, [top]) |> List.to_tuple()}
+      end
+    end
+  end
+
+  # Entries at heights from..last on the source's chain, ascending.
+  defp chunk_entries(idx, {:best, best}, from, last) do
     case HeaderIndex.ancestor(idx, best, last) do
       nil -> []
       top -> down(idx, top, from, [top])
     end
+  end
+
+  defp chunk_entries(_idx, {:path, base, path}, from, last) do
+    for h <- from..last//1, i = h - base, i < tuple_size(path), do: elem(path, i)
   end
 
   defp down(_idx, %{height: h}, from, acc) when h <= from, do: acc

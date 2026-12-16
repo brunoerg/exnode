@@ -120,6 +120,90 @@ defmodule Exnode.P2P.BlockDownloadTest do
     assert BlockDownload.received(bd, self(), other) == false
   end
 
+  # Headers above `from` (an entry of `idx`), `n` of them, salted so they
+  # differ from the main chain's.
+  defp extend(idx, from, n, salt) do
+    {idx, entries} =
+      Enum.reduce(1..n, {idx, [from]}, fn i, {idx, [prev | _] = acc} ->
+        h = from.height + i
+
+        hdr = %Header{
+          version: 1,
+          prev_hash: prev.hash,
+          merkle_root: <<salt::128, h::128>>,
+          time: h,
+          bits: 0x207FFFFF,
+          nonce: salt,
+          hash: :crypto.hash(:sha256, <<salt::32, h::32>>),
+          raw: <<salt::32, h::32>>
+        }
+
+        e = HeaderIndex.make_entry(hdr, prev)
+        {HeaderIndex.insert(idx, e), [e | acc]}
+      end)
+
+    {idx, Enum.reverse(entries)}
+  end
+
+  # The number of have_many calls since the last count (one per chunk walked).
+  defp chunks(acc \\ 0) do
+    receive do
+      {:checked, _} -> chunks(acc + 1)
+    after
+      0 -> acc
+    end
+  end
+
+  # Core FindNextBlocks returns at the first entry that is not
+  # BLOCK_VALID_TREE: the peer is on an invalid chain.
+  test "the walk stops at the first failed entry of the peer's chain" do
+    {idx, entries} = chain(2_000)
+
+    for e <- Enum.drop(entries, 20), do: HeaderIndex.update(idx, %{e | status: :failed})
+
+    bd = start(entries, idx, Enum.to_list(1..19))
+    assert BlockDownload.request(bd, self(), List.last(entries).hash) == []
+    # 1..16 (held), then 17..32, which reaches the failed entry at 20: not
+    # the 64 chunks of the whole 1,024-block window.
+    assert chunks() == 2
+  end
+
+  # The peer's best is on a fork off the best-header chain, where
+  # HeaderIndex.ancestor follows parent links: the window is read from the
+  # fork, once.
+  test "picks along a fork that is not the best-header chain" do
+    {idx, main} = chain(3_000)
+    {idx, fork} = extend(idx, Enum.at(main, 10), 2_000, 7)
+    fork_tip = List.last(fork)
+    refute HeaderIndex.on_best_chain?(idx, fork_tip)
+
+    by_hash = Map.new(Enum.take(main, 10) ++ fork, &{&1.hash, &1.height})
+
+    start_with = fn held ->
+      {:ok, headers} = StubHeaders.start_link(idx)
+      {:ok, chain} = StubChain.start_link({self(), hd(main), MapSet.new(held, & &1.hash)})
+
+      {:ok, bd} =
+        BlockDownload.start_link(
+          headers: headers,
+          chain: chain,
+          params: %{pow_target_spacing: 600}
+        )
+
+      bd
+    end
+
+    # Nothing held: the window's first 16, heights 1..9 shared, then the fork's.
+    picked = BlockDownload.request(start_with.([]), self(), fork_tip.hash)
+    assert Enum.map(picked, &by_hash[&1]) == Enum.to_list(1..16)
+    assert Enum.drop(picked, 10) == Enum.map(Enum.slice(fork, 1, 6), & &1.hash)
+
+    # Held: the shared heights 1..10 and the fork's blocks up to 1,000.
+    bd = start_with.(Enum.take(main, 11) ++ Enum.take(fork, 991))
+    picked = BlockDownload.request(bd, self(), fork_tip.hash)
+    assert Enum.map(picked, &by_hash[&1]) == Enum.to_list(1_001..1_016)
+  end
+
   test "held blocks are never picked, even when most of the window is held" do
     {idx, entries} = chain(1_100)
     bd = start(entries, idx, Enum.to_list(1..1_000))
