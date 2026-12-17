@@ -43,8 +43,8 @@ defmodule Exnode.P2P.Peer.Serving do
         if last <= fork.height do
           []
         else
-          (fork.height + 1)..last
-          |> Enum.map(&HeaderIndex.ancestor(idx, tip, &1))
+          idx
+          |> path_down(HeaderIndex.ancestor(idx, tip, last), fork.height, [])
           |> Enum.reduce_while([], fn e, acc ->
             acc = [decode_header(e.raw) | acc]
             if e.hash == stop, do: {:halt, acc}, else: {:cont, acc}
@@ -150,6 +150,15 @@ defmodule Exnode.P2P.Peer.Serving do
   end
 
   # --- internal helpers -------------------------------------------------------
+
+  # The entries above height `floor` up to `e`, lowest first, by parent
+  # links. Off the best-header chain (the active tip on a fork that is not
+  # the best header) each `HeaderIndex.ancestor/3` walks parent links from
+  # the tip, so one call per header made getheaders quadratic.
+  defp path_down(_idx, %{height: h}, floor, acc) when h <= floor, do: acc
+
+  defp path_down(idx, e, floor, acc),
+    do: path_down(idx, HeaderIndex.prev(idx, e), floor, [e | acc])
 
   defp active_tip_entry(data, idx) do
     tip = ChainState.view_tip(ChainState.view(data.node.chain_state))

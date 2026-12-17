@@ -193,6 +193,40 @@ defmodule Exnode.P2P.PeerServingTest do
     assert_stopped(ref3, :locator_too_large)
   end
 
+  test "getheaders with the active tip off the best-header chain: the active chain", %{
+    n: n,
+    bs: bs
+  } do
+    # A header-only fork from height 100 with more work than the 150-block
+    # chain becomes the best header; the active tip stays at 150.
+    fork = Enum.scan(1..60, Enum.at(bs, 99).header, fn _, prev -> BB.next_header(prev) end)
+    Headers.process_headers(n.headers, fork)
+    wait_until(fn -> Headers.best_header(n.headers).hash == List.last(fork).hash end)
+
+    {_pid, sock, _ref} = peer(n, tip_time(bs))
+    hashes = fn msgs -> for {:headers, hs} <- msgs, h <- hs, do: h.hash end
+    active = for b <- bs, do: b.header.hash
+
+    :ok =
+      FakePeer.send_msgs(
+        sock,
+        {:getheaders, %{locator: [@p.genesis_hash], hash_stop: <<0::256>>}}
+      )
+
+    assert hashes.(before_pong(sock)) == active
+
+    # A fork entry in the locator is skipped; hash_stop ends the answer.
+    loc = [List.last(fork).hash, Enum.at(bs, 49).header.hash]
+
+    :ok =
+      FakePeer.send_msgs(
+        sock,
+        {:getheaders, %{locator: loc, hash_stop: Enum.at(bs, 119).header.hash}}
+      )
+
+    assert hashes.(before_pong(sock)) == Enum.slice(active, 50..119)
+  end
+
   describe "BIP157" do
     test "a filter type other than basic disconnects", %{n: n, bs: bs} do
       {_pid, sock, ref} = peer(n, tip_time(bs))
