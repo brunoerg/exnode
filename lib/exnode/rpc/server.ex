@@ -37,7 +37,8 @@ defmodule Exnode.RPC.Server do
     "getblockfilter" => ~w(blockhash filtertype),
     "setmocktime" => ~w(timestamp),
     "setban" => ~w(subnet command bantime absolute),
-    "disconnectnode" => ~w(address nodeid)
+    "disconnectnode" => ~w(address nodeid),
+    "addconnection" => ~w(address connection_type v2transport)
   }
 
   def child_spec(opts) do

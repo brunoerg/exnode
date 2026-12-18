@@ -26,7 +26,8 @@ defmodule Mix.Tasks.Exnode.Node do
   `--restport <port>` (Esplora REST API).
 
   P2P options: `--no-v2transport` (BIP324 off; on by default, as Core's
-  `-v2transport=1`), `--asmap <file>` (ASN mapping file for peer bucketing
+  `-v2transport=1`), `--noconnect` (Core's `-noconnect`: no outbound
+  connections but those the regtest `addconnection` RPC asks for), `--asmap <file>` (ASN mapping file for peer bucketing
   and selection; relative paths resolve under `<datadir>/<chain>`),
   `--proxy <host[:port]>` (SOCKS5 proxy for all outbound connections, default
   port 9050; enables Tor v3 `.onion` dialing), `--onion <host[:port]>`

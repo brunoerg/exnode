@@ -161,6 +161,21 @@ defmodule Exnode.P2P.Connman do
   def disconnect_node(server, selector),
     do: GenServer.call(server, {:disconnect_node, selector}, 5_000)
 
+  @doc """
+  Opens an outbound connection of `type` (`:outbound_full_relay`,
+  `:block_relay` or `:feeler`) to the `{host, port}` `target`, outside
+  address-book selection: Core `CConnman::AddConnection`, for the regtest
+  `addconnection` RPC. As in Core, the type's own slots
+  (`max_outbound_full_relay`, `max_block_relay`; feelers have none) and the
+  automatic outbound ones it shares with the others (both plus one) must
+  have room: `{:error, :capacity}` if not. A target already connected is
+  not dialled again (Core `OpenNetworkConnection`), and the connection
+  itself is made by the peer process: `:ok` does not mean it succeeded.
+  """
+  def add_connection(server, target, type, v2 \\ false)
+      when type in [:outbound_full_relay, :block_relay, :feeler] and is_boolean(v2),
+      do: GenServer.call(server, {:add_connection, target, type, v2}, 5_000)
+
   @doc "The addresses of `addrs` that are neither discouraged nor banned now, in one call."
   def reject_discouraged(server, addrs),
     do: GenServer.call(server, {:reject_discouraged, addrs}, 5_000)
@@ -375,6 +390,34 @@ defmodule Exnode.P2P.Connman do
 
       nil ->
         {:reply, {:error, :not_found}, st}
+    end
+  end
+
+  def handle_call({:add_connection, target, type, v2}, _from, st) do
+    count = fn t -> Enum.count(st.peers, fn {_, p} -> p.type == t end) end
+    automatic = count.(:outbound_full_relay) + count.(:block_relay) + count.(:feeler)
+
+    type_cap =
+      case type do
+        :outbound_full_relay -> st.max_full
+        :block_relay -> st.max_block
+        :feeler -> nil
+      end
+
+    cond do
+      type_cap != nil and count.(type) >= type_cap ->
+        {:reply, {:error, :capacity}, st}
+
+      # Core semOutbound: max_full + max_block + 1 automatic outbound at once.
+      automatic >= st.max_full + st.max_block + 1 ->
+        {:reply, {:error, :capacity}, st}
+
+      Enum.any?(st.peers, fn {_, p} -> p.target == target end) ->
+        {:reply, :ok, st}
+
+      true ->
+        Logger.info("adding #{type} connection to #{inspect(target)} by RPC")
+        {:reply, :ok, start_outbound(st, target, type, v2)}
     end
   end
 
