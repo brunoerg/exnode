@@ -54,7 +54,8 @@ defmodule Exnode.RPC.Methods do
     "setban" => {Net, :setban},
     "listbanned" => {Net, :listbanned},
     "clearbanned" => {Net, :clearbanned},
-    "disconnectnode" => {Net, :disconnectnode}
+    "disconnectnode" => {Net, :disconnectnode},
+    "addconnection" => {Net, :addconnection}
   }
 
   def known?(m), do: Map.has_key?(@dispatch, m)

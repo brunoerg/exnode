@@ -17,6 +17,7 @@ defmodule Exnode.RPC.Net do
   @rpc_client_node_not_connected -29
   @rpc_client_invalid_ip_or_subnet -30
   @rpc_client_p2p_disabled -31
+  @rpc_client_node_capacity_reached -34
   @rpc_invalid_params -32602
 
   @max_mocktime 0xFFFFFFFF
@@ -365,6 +366,78 @@ defmodule Exnode.RPC.Net do
   defp require_banman(_),
     do:
       {:error, @rpc_client_p2p_disabled, "Error: Peer-to-peer functionality missing or disabled"}
+
+  @connection_types %{
+    "outbound-full-relay" => :outbound_full_relay,
+    "block-relay-only" => :block_relay,
+    "addr-fetch" => :addr_fetch,
+    "feeler" => :feeler
+  }
+
+  # Core: addconnection (rpc/net.cpp), regtest only. Opens an outbound
+  # connection of a given type to an address outside address-book selection
+  # (Connman.add_connection/4), as functional tests and fuzzers do.
+  def addconnection(params, ctx) do
+    address = Methods.arg(params, 0)
+    type_in = Methods.arg(params, 1)
+    v2 = Methods.arg(params, 2)
+
+    with :ok <- require_regtest(ctx, "addconnection"),
+         :ok <- Methods.check_type(address, "string", &is_binary/1),
+         :ok <- Methods.check_type(type_in, "string", &is_binary/1),
+         :ok <- Methods.check_type(v2, "bool", &is_boolean/1),
+         {:ok, type} <- connection_type(type_in),
+         :ok <- check_v2_allowed(v2, ctx),
+         {:ok, connman} <- require_connman(ctx),
+         {:ok, target} <- parse_connection_address(address, ctx) do
+      case Exnode.P2P.Connman.add_connection(connman, target, type, v2) do
+        :ok ->
+          {:ok, obj([{"address", address}, {"connection_type", type_in}])}
+
+        {:error, :capacity} ->
+          {:error, @rpc_client_node_capacity_reached,
+           "Error: Already at capacity for specified connection type."}
+      end
+    end
+  end
+
+  defp require_regtest(%{params: %{network: :regtest}}, _method), do: :ok
+
+  defp require_regtest(_ctx, method),
+    do: {:error, @rpc_misc_error, "#{method} is for regression testing (-regtest mode) only."}
+
+  defp connection_type(type_in) do
+    case Map.fetch(@connection_types, type_in) do
+      # exnode makes no addr-fetch connections (Core -seednode) yet.
+      {:ok, :addr_fetch} ->
+        {:error, @rpc_invalid_parameter, "Error: addr-fetch connections are not supported"}
+
+      {:ok, type} ->
+        {:ok, type}
+
+      :error ->
+        {:error, @rpc_invalid_parameter,
+         "Error: Invalid connection_type #{inspect(type_in)}; expected one of " <>
+           Enum.join(Map.keys(@connection_types) |> Enum.sort(), ", ")}
+    end
+  end
+
+  defp check_v2_allowed(true, ctx) do
+    if (Map.get(ctx, :services, 0) &&& Exnode.P2P.Message.service(:p2p_v2)) != 0,
+      do: :ok,
+      else:
+        {:error, @rpc_invalid_parameter,
+         "Error: Adding v2transport connections requires -v2transport init flag to be set."}
+  end
+
+  defp check_v2_allowed(false, _ctx), do: :ok
+
+  defp parse_connection_address(address, ctx) do
+    case NetAddr.parse_target(address, ctx.params.default_port) do
+      {:ok, target} -> {:ok, target}
+      :error -> {:error, @rpc_invalid_parameter, "Error: Invalid address #{inspect(address)}"}
+    end
+  end
 
   defp require_connman(%{connman: cm}) when cm != nil, do: {:ok, cm}
 

@@ -8,13 +8,14 @@ defmodule Exnode.CLI do
 
   alias Exnode.Chain.Headers
   alias Exnode.Crypto.Hash
-  alias Exnode.P2P.{ASMap, Connman, Peer}
+  alias Exnode.P2P.{ASMap, Connman, NetAddr, Peer}
   alias Exnode.Store.KV
 
   @switches [
     chain: :string,
     datadir: :string,
     connect: :keep,
+    noconnect: :boolean,
     listen: :integer,
     status_file: :string,
     serve_headers: :boolean,
@@ -74,9 +75,12 @@ defmodule Exnode.CLI do
 
     asmap = load_asmap_opt(opts[:asmap], Path.join(datadir, Atom.to_string(chain)))
 
+    if opts[:noconnect] and Keyword.has_key?(opts, :connect),
+      do: fail("--noconnect and --connect cannot be used together")
+
     connect =
       for c <- Keyword.get_values(opts, :connect) do
-        case parse_connect(c, params.default_port) do
+        case NetAddr.parse_target(c, params.default_port) do
           {:ok, target} ->
             target
 
@@ -180,7 +184,12 @@ defmodule Exnode.CLI do
         proxy_randomize: Keyword.get(opts, :proxyrandomize, true),
         asmap: asmap
       ] ++
-        if(connect == [], do: [], else: [connect: connect]) ++
+        cond do
+          # Core -noconnect: no automatic outbound connections (addconnection still works).
+          opts[:noconnect] -> [connect: []]
+          connect == [] -> []
+          true -> [connect: connect]
+        end ++
         if(proxy, do: [proxy: proxy], else: []) ++
         if(onion, do: [onion: onion], else: []) ++
         if(onlynet == [], do: [], else: [onlynet: onlynet]) ++
@@ -335,7 +344,7 @@ defmodule Exnode.CLI do
   defp parse_proxy_opt(nil, _flag), do: nil
 
   defp parse_proxy_opt(s, flag) do
-    case parse_connect(s, 9050) do
+    case NetAddr.parse_target(s, 9050) do
       {:ok, {host, _port} = target} ->
         if Exnode.P2P.NetAddr.onion_host?(host) do
           fail("invalid #{flag} address #{inspect(s)}; proxy host cannot be a .onion address")
@@ -484,29 +493,6 @@ defmodule Exnode.CLI do
       IO.puts(
         "exnode: --bulk-milestone-ibd: existing store at #{chain_dir}; skipping bulk phase and starting node"
       )
-    end
-  end
-
-  defp parse_connect("[" <> rest, default_port) do
-    case String.split(rest, "]", parts: 2) do
-      [host, ""] when host != "" -> {:ok, {host, default_port}}
-      [host, ":" <> p] when host != "" -> parse_port(host, p)
-      _ -> :error
-    end
-  end
-
-  defp parse_connect(s, default_port) do
-    case String.split(s, ":") do
-      [host] when host != "" -> {:ok, {host, default_port}}
-      [host, p] when host != "" -> parse_port(host, p)
-      _ -> :error
-    end
-  end
-
-  defp parse_port(host, p) do
-    case Integer.parse(p) do
-      {port, ""} when port in 1..65_535 -> {:ok, {host, port}}
-      _ -> :error
     end
   end
 

@@ -39,7 +39,9 @@ defmodule Exnode.Node do
     * `:chain`: `:mainnet | :testnet | :testnet4 | :signet | :regtest`
     * `:datadir`: data directory (RocksDB under `<datadir>/<chain>/index`, segments under `<chain>/archive`)
     * `:datadir_cold`: optional second directory for inputs and witness segments
-    * `:connect`: list of `{host, port}`; only these peers (like `-connect`)
+    * `:connect`: list of `{host, port}`; only these peers (like `-connect`).
+      `[]` opens no outbound connections of its own (Core `-noconnect`); the
+      `addconnection` RPC still can
     * `:listen`: port to accept inbound peers on (default: none); `0` binds
       a free port, reported by `listen_port/1`
     * `:max_outbound_full_relay`, `:max_block_relay`, `:max_connections`

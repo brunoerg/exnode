@@ -128,6 +128,34 @@ defmodule Exnode.P2P.NetAddr do
   def onion_host?(_), do: false
 
   @doc """
+  Parses `host[:port]` or `[ipv6]:port` (`--connect`, `addconnection`) into a
+  `{host, port}` target, with `default_port` when none is given. `:error` for
+  an empty host, a bad port, or an unbracketed IPv6 address with a port.
+  """
+  def parse_target("[" <> rest, default_port) do
+    case String.split(rest, "]", parts: 2) do
+      [host, ""] when host != "" -> {:ok, {host, default_port}}
+      [host, ":" <> p] when host != "" -> parse_target_port(host, p)
+      _ -> :error
+    end
+  end
+
+  def parse_target(s, default_port) when is_binary(s) do
+    case String.split(s, ":") do
+      [host] when host != "" -> {:ok, {host, default_port}}
+      [host, p] when host != "" -> parse_target_port(host, p)
+      _ -> :error
+    end
+  end
+
+  defp parse_target_port(host, p) do
+    case Integer.parse(p) do
+      {port, ""} when port in 1..65_535 -> {:ok, {host, port}}
+      _ -> :error
+    end
+  end
+
+  @doc """
   Parses a `{host, port}` target (where `host` is a string, charlist, or IP
   tuple) into `%{net: :ipv4 | :ipv6 | :torv3 | :dns, addr: binary(), port: port}`.
   """
