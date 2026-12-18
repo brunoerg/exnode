@@ -75,7 +75,7 @@ defmodule Exnode.CLI do
 
     asmap = load_asmap_opt(opts[:asmap], Path.join(datadir, Atom.to_string(chain)))
 
-    if opts[:noconnect] and Keyword.has_key?(opts, :connect),
+    if Keyword.get(opts, :noconnect, false) and Keyword.has_key?(opts, :connect),
       do: fail("--noconnect and --connect cannot be used together")
 
     connect =
