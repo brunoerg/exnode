@@ -30,6 +30,11 @@ defmodule Exnode.ScriptEngine do
       local/API error (bad arguments, unsupported flags, unparseable tx, etc.).
       Block validation quarantines the block rather than invalidating headers
       or punishing the peer.
+
+  The engine supplies execution only: callers still select consensus script
+  flags and apply all non-script validation rules. Milestone and assume-valid
+  policy may intentionally skip execution. `:engine` is the option name on
+  `Validation.ScriptExec`; the other entry points above use `:script_engine`.
   """
 
   @type spent_output :: {script_pubkey :: binary(), amount :: integer()}
@@ -134,8 +139,12 @@ defmodule Exnode.ScriptEngine do
 
   @doc """
   Dispatches a range-slice verification to `engine.verify_tx_range_all/5` when
-  the engine implements it, falling back to `engine.verify_tx_all/3` otherwise
-  (correct, but verifies the whole transaction instead of the slice).
+  the engine implements it, falling back to `engine.verify_tx_all/3` otherwise.
+
+  The fallback verifies the whole transaction, not just the requested slice.
+  Normal `Validation.Scripts.chunk_checks/2` therefore coalesces jobs for
+  engines without range support, avoiding one full verification per slice.
+  This helper remains available for explicit range dispatch.
   """
   @spec verify_tx_range_all(
           module(),

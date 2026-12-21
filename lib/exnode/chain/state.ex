@@ -2683,8 +2683,12 @@ defmodule Exnode.Chain.State do
                   scripts = if st.test_skip_scripts, do: false, else: scripts_opt
 
                   opts =
-                    [scripts: scripts, view: view, committed: answers] ++
-                      if(archived, do: [], else: [base_out: spec_out])
+                    [
+                      scripts: scripts,
+                      view: view,
+                      committed: answers,
+                      script_engine: st.script_engine
+                    ] ++ if(archived, do: [], else: [base_out: spec_out])
 
                   tconn = System.monotonic_time(:microsecond)
 
@@ -2852,7 +2856,7 @@ defmodule Exnode.Chain.State do
     case result do
       {:ok, res} ->
         checks = res.checks || []
-        chunks = Scripts.chunk_checks(checks)
+        chunks = Scripts.chunk_checks(checks, engine: st.script_engine)
 
         item = %{
           item

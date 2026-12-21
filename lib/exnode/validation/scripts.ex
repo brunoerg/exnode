@@ -1,7 +1,7 @@
 defmodule Exnode.Validation.Scripts do
   @moduledoc """
   Block script verification. Core v32.1 `CheckInputScripts` / `CScriptCheck`,
-  executed by the kernel (`Exnode.Kernel.verify_tx`).
+  executed by the configured `Exnode.ScriptEngine` (`Exnode.Kernel` by default).
 
   Every non-coinbase tx of a block is checked with the block's flags, one
   kernel NIF call per tx (the kernel shares its precomputed tx data across
@@ -38,11 +38,28 @@ defmodule Exnode.Validation.Scripts do
   transaction with more than `split_threshold` inputs is split into parallel
   input-range slices `{raw_tx, spent, start_idx, count}` so large consolidation
   transactions do not create tail stragglers across script workers.
+
+  `:engine` limits that splitting to engines implementing the optional
+  `verify_tx_range_all/5` callback. Without it, splitting would run the full
+  transaction once per slice, so each oversized check remains a single job.
   """
   def chunk_checks(checks, opts \\ []) do
     target = Keyword.get(opts, :target_inputs, @target_inputs)
     max_txs = Keyword.get(opts, :max_txs, @chunk)
-    split_threshold = Keyword.get(opts, :split_threshold, @split_tx_inputs)
+
+    engine = Keyword.get(opts, :engine, ScriptEngine.default())
+
+    split_threshold =
+      cond do
+        Keyword.has_key?(opts, :split_threshold) ->
+          Keyword.fetch!(opts, :split_threshold)
+
+        Code.ensure_loaded?(engine) and function_exported?(engine, :verify_tx_range_all, 5) ->
+          @split_tx_inputs
+
+        true ->
+          nil
+      end
 
     {chunks, cur, _cur_txs, _cur_ins} =
       Enum.reduce(checks, {[], [], 0, 0}, fn {raw, spent} = item,
@@ -50,7 +67,7 @@ defmodule Exnode.Validation.Scripts do
         nin = length(spent)
 
         cond do
-          nin > split_threshold ->
+          split_threshold != nil and nin > split_threshold ->
             chunks = if cur == [], do: chunks, else: [Enum.reverse(cur) | chunks]
             slices = split_tx_ranges(raw, spent, nin, target)
             {Enum.reverse(slices, chunks), [], 0, 0}
@@ -90,8 +107,8 @@ defmodule Exnode.Validation.Scripts do
   using `engine` (default `Exnode.ScriptEngine.default/0`). Range-sliced jobs
   `{raw_tx, spent, start_idx, count}` (from `chunk_checks/2` splitting large
   transactions) go through `ScriptEngine.verify_tx_range_all/6`, which uses
-  the engine's optional `verify_tx_range_all/5` or falls back to
-  `verify_tx_all/3`.
+  the engine's optional `verify_tx_range_all/5` or falls back to whole-transaction
+  `verify_tx_all/3` for direct range dispatch.
   The first proven failure stops the chunk; a local error is remembered
   but the chunk continues, since a later tx may still prove the block
   invalid (proof outranks a local error). Returns `:ok`, `{:invalid, r}` or
@@ -141,11 +158,12 @@ defmodule Exnode.Validation.Scripts do
   error raises `LocalError`, so a caller's crash containment (quarantine)
   applies instead of a consensus verdict. Runs chunks with
   `Task.async_stream` on the calling node's schedulers; inside a node the
-  chain state uses the shared executor instead.
+  chain state uses the shared executor instead. Large transactions are split
+  into range checks only when `engine` implements the optional range callback.
   """
   def verify_all(checks, flags, engine \\ ScriptEngine.default()) do
     checks
-    |> chunk_checks()
+    |> chunk_checks(engine: engine)
     |> Task.async_stream(&check_chunk(&1, flags, engine),
       max_concurrency: System.schedulers_online(),
       ordered: false,

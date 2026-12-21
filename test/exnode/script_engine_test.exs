@@ -5,7 +5,7 @@ defmodule Exnode.ScriptEngineTest do
   alias Exnode.Chain.{Headers, State}
   alias Exnode.Codec.Block
   alias Exnode.Store.KV
-  alias Exnode.Test.{BlockBuilder, SpendChain}
+  alias Exnode.Test.{BlockBuilder, Node, SpendChain}
   alias Exnode.Validation.{Connect, ScriptExec, Scripts, Signet}
 
   @moduletag :tmp_dir
@@ -196,7 +196,7 @@ defmodule Exnode.ScriptEngineTest do
     end
   end
 
-  test "verify_all/3 splits large txs into range slices: engines with verify_tx_range_all/5 get slices, others fall back to verify_tx_all/3" do
+  test "verify_all/3 uses range slices only when the optional callback is available" do
     :persistent_term.put(FallbackEngine, self())
     :persistent_term.put(RangeEngine, self())
 
@@ -222,11 +222,41 @@ defmodule Exnode.ScriptEngineTest do
                {:verify_tx_range_all, 4, 192, 8, 0}
              ])
 
+    assert [[{^raw, ^spent}]] = Scripts.chunk_checks([{raw, spent}], engine: FallbackEngine)
     assert :ok = Scripts.verify_all([{raw, spent}], 0, FallbackEngine)
 
-    # Fallback: one verify_tx_all per slice, always with the full input list.
-    assert drain_calls() |> Enum.sort() ==
-             Enum.sort(List.duplicate({:verify_tx_all, 4, 200, 0}, 4))
+    assert [{:verify_tx_all, 4, 200, 0}] = drain_calls()
+  end
+
+  test "range fallback preserves failure classification without duplicating work" do
+    raw = <<>>
+    spent = List.duplicate({<<0x51>>, 0}, 200)
+
+    assert {:error, {:consensus, "block-script-verify-flag-failed"}} =
+             Scripts.verify_all([{raw, spent}], 0, RejectAllEngine)
+
+    assert_raise Scripts.LocalError, ~r/engine_unavailable/, fn ->
+      Scripts.verify_all([{raw, spent}], 0, LocalErrorEngine)
+    end
+
+    # Direct explicit range dispatch remains supported, but verifies the whole tx.
+    assert {:error, {0, :invalid}} =
+             ScriptEngine.verify_tx_range_all(RejectAllEngine, raw, spent, 0, 64, 64)
+  end
+
+  test "explicit threshold overrides retain their previous chunking semantics" do
+    raw = <<>>
+    spent = List.duplicate({<<0x51>>, 0}, 4)
+
+    opts = [engine: FallbackEngine, split_threshold: 1, target_inputs: 1]
+
+    assert Scripts.chunk_checks([{raw, spent}], opts) ==
+             for(start <- 0..3, do: [{raw, spent, start, 1}])
+
+    small_spent = Enum.take(spent, 2)
+
+    assert [[{^raw, ^small_spent}]] =
+             Scripts.chunk_checks([{raw, small_spent}], engine: FallbackEngine)
   end
 
   test "ScriptExec routes both block chunks and mempool verify/4 through :engine" do
@@ -270,7 +300,7 @@ defmodule Exnode.ScriptEngineTest do
   end
 
   test "Chain.State and Mempool use the configured :script_engine end-to-end", %{tmp_dir: dir} do
-    {bs, cbs} = SpendChain.build(@p.genesis.header, 113)
+    {bs, _} = SpendChain.build(@p.genesis.header, 113)
 
     # 1. RecordingEngine verifies block spends during Chain.State block connection
     #    and mempool submission.
@@ -304,9 +334,7 @@ defmodule Exnode.ScriptEngineTest do
         id: :mp1
       )
 
-    # Coinbase 14 is unspent and mature at height 113? Wait: 113 - 14 = 99; coinbase 13 was spent
-    # in block 113. Spend coinbase 14 after one more block or spend an output of block 113.
-    # Actually coinbase 1..11 spent in 111, 12 in 112, 13 in 113; output 1 of block 111's tx is unspent!
+    # Block 111's second output stays unspent after blocks 112 and 113.
     b111 = Enum.at(bs, 110)
     many = Enum.at(b111.txs, 1)
     out1 = Enum.at(many.outputs, 1)
@@ -319,7 +347,6 @@ defmodule Exnode.ScriptEngineTest do
 
     assert {:ok, _} = Mempool.accept(mp, tx)
     assert length(drain_calls()) == 1
-    _ = cbs
 
     # 2. RejectAllEngine rejects the first block containing a non-coinbase spend (block 111).
     {:ok, kv2} = KV.open(Path.join(dir, "kv2"))
@@ -347,6 +374,44 @@ defmodule Exnode.ScriptEngineTest do
 
     assert {:error, {:consensus, "block-script-verify-flag-failed"}} =
              State.submit_block(cs2, first_spend)
+  end
+
+  test "application-configured engine drives full Node block and mempool verification", %{
+    tmp_dir: dir
+  } do
+    Application.put_env(:exnode, :script_engine, RecordingEngine)
+
+    node_name = :"ScriptEngineConfiguredNode#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {Exnode.Node,
+       name: node_name,
+       chain: :regtest,
+       datadir: dir,
+       connect: [],
+       max_outbound_full_relay: 0,
+       max_block_relay: 0,
+       snapshots: false,
+       gc_probe: false}
+    )
+
+    n = Exnode.Node.names(node_name)
+    {bs, _} = SpendChain.build(@p.genesis.header, 112)
+    for b <- bs, do: Node.load_chain(n, [b])
+
+    # No explicit script_engine option: this is Node-level config propagation.
+    assert length(drain_calls()) == 2
+    b111 = Enum.at(bs, 110)
+    many = Enum.at(b111.txs, 1)
+    out1 = Enum.at(many.outputs, 1)
+
+    tx =
+      SpendChain.spend([{many.txid, 1, out1.value, out1.script_pubkey}], [
+        {out1.value - 1_000, SpendChain.spk()}
+      ])
+
+    assert {:ok, _} = Mempool.accept(n.mempool, tx)
+    assert length(drain_calls()) == 1
   end
 
   test "Exnode.Node threads :script_engine to ScriptExec, Chain.State, and Mempool", %{
