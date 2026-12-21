@@ -40,6 +40,7 @@ defmodule Exnode.CLI do
     chain_state_heap_mib: :integer,
     decode_budget_mib: :integer,
     max_connections: :integer,
+    peertimeout: :integer,
     rpcport: :integer,
     rpcuser: :string,
     rpcpassword: :string,
@@ -94,6 +95,7 @@ defmodule Exnode.CLI do
     onlynet = parse_onlynet_opts(Keyword.get_values(opts, :onlynet))
     static_bans = parse_ban_opts(Keyword.get_values(opts, :ban))
     bantime = parse_bantime_opt(opts[:bantime])
+    peertimeout = parse_peertimeout_opt(opts[:peertimeout])
     banlist_path = resolve_banlist_path(opts[:banlist], datadir, chain)
 
     proxy_cfg = Exnode.P2P.Socks5.config(proxy: proxy, onion: onion)
@@ -198,6 +200,7 @@ defmodule Exnode.CLI do
         if(banlist_path, do: [banlist_path: banlist_path], else: []) ++
         if(opts[:listen], do: [listen: opts[:listen]], else: []) ++
         if(opts[:max_connections], do: [max_connections: opts[:max_connections]], else: []) ++
+        if(peertimeout, do: [peer_connect_timeout_s: peertimeout], else: []) ++
         case opts[:script_workers] do
           nil -> []
           n when is_integer(n) and n >= 1 -> [script_workers: n]
@@ -387,6 +390,12 @@ defmodule Exnode.CLI do
 
   defp parse_bantime_opt(other),
     do: fail("invalid --bantime #{inspect(other)}; expected integer >= 1 (seconds)")
+
+  defp parse_peertimeout_opt(nil), do: nil
+  defp parse_peertimeout_opt(n) when is_integer(n) and n >= 1, do: n
+
+  defp parse_peertimeout_opt(other),
+    do: fail("invalid --peertimeout #{inspect(other)}; expected integer >= 1 (seconds)")
 
   defp resolve_banlist_path(nil, _datadir, _chain), do: nil
 

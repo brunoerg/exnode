@@ -73,8 +73,8 @@ defmodule Exnode.P2P.Peer do
   alias Exnode.P2P.Peer.Data.{Handshake, Proto}
   alias Exnode.Util.RollingBloom
 
-  # net.cpp m_peer_connect_timeout default (DEFAULT_PEER_CONNECT_TIMEOUT)
-  @handshake_timeout_s 60
+  # net.h DEFAULT_PEER_CONNECT_TIMEOUT
+  @default_connect_timeout_s 60
   # Bound inbound :awaiting_socket so an orphaned Peer cannot leak if Listener crashes mid-handoff.
   @socket_handoff_timeout_ms 10_000
   # net_processing.cpp
@@ -117,6 +117,13 @@ defmodule Exnode.P2P.Peer do
   def start_link(args), do: :gen_statem.start_link(__MODULE__, args, [])
 
   def info(pid), do: :gen_statem.call(pid, :info, 5_000)
+
+  @doc """
+  Seconds a new connection has to finish the version handshake and to send
+  and receive a first message, unless the node's `:peer_connect_timeout_s`
+  says otherwise (Core `-peertimeout`).
+  """
+  def default_connect_timeout_s, do: @default_connect_timeout_s
 
   @doc false
   defdelegate select_txs(raw, ranges, indexes), to: Serving
@@ -1083,7 +1090,7 @@ defmodule Exnode.P2P.Peer do
   end
 
   defp run_tick(state, %Data{} = data) when state in [:awaiting_version, :awaiting_verack] do
-    if now(data) - data.handshake.connected_at > @handshake_timeout_s do
+    if now(data) - data.handshake.connected_at > peer_connect_timeout_s(data) do
       closing(data, :handshake_timeout)
     else
       {:ok, state, data}
@@ -1149,10 +1156,13 @@ defmodule Exnode.P2P.Peer do
       data.conn,
       data.handshake.connected_at,
       t,
-      @handshake_timeout_s,
+      peer_connect_timeout_s(data),
       @timeout_interval_s
     )
   end
+
+  defp peer_connect_timeout_s(%Data{node: node}),
+    do: Map.get(node, :peer_connect_timeout_s, @default_connect_timeout_s)
 
   defp build_info(state, %Data{} = data) do
     v = data.handshake.version || %{}

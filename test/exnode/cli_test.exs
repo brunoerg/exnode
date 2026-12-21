@@ -186,6 +186,25 @@ defmodule Exnode.CLITest do
     assert out4 =~ "not enough file descriptors"
   end
 
+  test "node validates --peertimeout", %{tmp_dir: dir} do
+    {out1, code1} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--peertimeout">>, <<"0">>])|
+      )
+
+    assert code1 == 1
+    assert out1 =~ "invalid --peertimeout"
+
+    # A valid --peertimeout passes validation and reaches the FD check.
+    {out2, code2} =
+      run_cli(
+        ~s|'Elixir.Exnode.CLI':node([<<"--chain">>, <<"regtest">>, <<"--datadir">>, <<"#{dir}">>, <<"--peertimeout">>, <<"3600">>, <<"--max-connections">>, <<"999999">>])|
+      )
+
+    assert code2 == 1
+    assert out2 =~ "not enough file descriptors"
+  end
+
   test "restore reports already-clean stores and rejects unknown chains or missing datadirs", %{
     tmp_dir: dir
   } do
