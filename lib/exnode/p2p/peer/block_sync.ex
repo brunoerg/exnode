@@ -71,6 +71,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
     params = data.p
     bd = data.node[:block_download]
     cs = data.node[:chain_state]
+    script_engine = data.node[:script_engine] || Exnode.ScriptEngine.default()
 
     work = fn ->
       case Block.decode_exact(payload) do
@@ -109,7 +110,7 @@ defmodule Exnode.P2P.Peer.BlockSync do
                 BlockDownload.received(bd, peer, b.header.hash, byte_size(b.raw))
 
             outcome =
-              submit_decoded_block(cs, b, params, ibd, in_flight, peer, idx, prev)
+              submit_decoded_block(cs, b, params, ibd, in_flight, peer, idx, prev, script_engine)
 
             if bd != nil,
               do:
@@ -176,7 +177,17 @@ defmodule Exnode.P2P.Peer.BlockSync do
     ibd = Peer.initial_block_download?(data)
 
     outcome =
-      submit_decoded_block(data.node[:chain_state], b, data.node.params, ibd, requested, self())
+      submit_decoded_block(
+        data.node[:chain_state],
+        b,
+        data.node.params,
+        ibd,
+        requested,
+        self(),
+        nil,
+        nil,
+        data.node[:script_engine] || Exnode.ScriptEngine.default()
+      )
 
     if data.node[:block_download] != nil,
       do:
@@ -190,15 +201,41 @@ defmodule Exnode.P2P.Peer.BlockSync do
     finalize_block_outcome(data, b.header.hash, outcome, rebuilt)
   end
 
-  defp submit_decoded_block(cs, b, params, ibd, requested, peer, idx \\ nil, prev \\ nil)
-  defp submit_decoded_block(nil, _b, _params, _ibd, _requested, _peer, _idx, _prev), do: nil
+  defp submit_decoded_block(cs, b, params, ibd, requested, peer, idx, prev, script_engine)
 
-  defp submit_decoded_block(cs, %Block{} = b, params, ibd, requested, peer, idx, prev) do
+  defp submit_decoded_block(
+         nil,
+         _b,
+         _params,
+         _ibd,
+         _requested,
+         _peer,
+         _idx,
+         _prev,
+         _script_engine
+       ),
+       do: nil
+
+  defp submit_decoded_block(
+         cs,
+         %Block{} = b,
+         params,
+         ibd,
+         requested,
+         peer,
+         idx,
+         prev,
+         script_engine
+       ) do
     case ChainState.precheck_block(cs, b.header, requested) do
       :check ->
         # When `prev != nil`, `CompactBlock.mutated?/2` already verified both
         # the tx merkle root and witness malleation in this worker.
-        checked = ChainState.check_block(b, params, check_merkle: prev == nil)
+        checked =
+          ChainState.check_block(b, params,
+            check_merkle: prev == nil,
+            script_engine: script_engine
+          )
 
         if ibd and prev != nil and idx != nil and is_binary(b.raw) do
           contextual =
