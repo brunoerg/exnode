@@ -2,6 +2,7 @@ defmodule Exnode.ScriptEngineTest do
   use ExUnit.Case, async: false
 
   alias Exnode.{ChainParams, Kernel, Mempool, ScriptEngine}
+  alias Exnode.Mempool.Accept
   alias Exnode.Chain.{Headers, State}
   alias Exnode.Codec.Block
   alias Exnode.Store.KV
@@ -145,6 +146,9 @@ defmodule Exnode.ScriptEngineTest do
   test "application config :script_engine sets the fallback engine" do
     Application.put_env(:exnode, :script_engine, RecordingEngine)
     assert ScriptEngine.default() == RecordingEngine
+
+    Application.put_env(:exnode, :script_engine, nil)
+    assert ScriptEngine.default() == Kernel
   end
 
   defp sample_tx_and_spent do
@@ -194,6 +198,24 @@ defmodule Exnode.ScriptEngineTest do
     assert_raise ArgumentError, ~r/either :verify or :script_engine/, fn ->
       ScriptEngine.verify_fun(verify: fun, script_engine: RecordingEngine)
     end
+
+    assert ScriptEngine.verify_fun(verify: fun, script_engine: nil) == fun
+    assert ScriptEngine.verify_fun(verify: nil, script_engine: nil) == ScriptEngine.verify_fun([])
+  end
+
+  test "Accept normalization consumes verification options and is idempotent" do
+    args = Accept.normalize_args(mode: :single, script_engine: RecordingEngine)
+
+    refute Map.has_key?(args, :script_engine)
+    assert args.verify == Function.capture(RecordingEngine, :verify_tx_all, 3)
+    assert Accept.normalize_args(Map.to_list(args)) == args
+
+    explicit =
+      Accept.normalize_args(mode: :single, verify: fn _, _, _ -> :ok end, script_engine: nil)
+
+    assert explicit.verify.(<<>>, [], 0) == :ok
+    refute Map.has_key?(explicit, :script_engine)
+    assert Accept.normalize_args(Map.to_list(explicit)) == explicit
   end
 
   test "verify_all/3 uses range slices only when the optional callback is available" do
@@ -257,6 +279,14 @@ defmodule Exnode.ScriptEngineTest do
 
     assert [[{^raw, ^small_spent}]] =
              Scripts.chunk_checks([{raw, small_spent}], engine: FallbackEngine)
+
+    Application.put_env(:exnode, :script_engine, RangeEngine)
+    large_spent = List.duplicate(hd(spent), 200)
+    assert four_jobs = Scripts.chunk_checks([{raw, large_spent}], engine: nil)
+    assert length(four_jobs) == 4
+    assert Enum.all?(four_jobs, &match?([{_, _, _, _}], &1))
+
+    assert four_jobs == Scripts.chunk_checks([{raw, large_spent}])
   end
 
   test "ScriptExec routes both block chunks and mempool verify/4 through :engine" do
@@ -482,6 +512,9 @@ defmodule Exnode.ScriptEngineTest do
 
     assert {:error, {:consensus, "block-script-verify-flag-failed"}} =
              Connect.connect_block(a, spend_block, entry, @p, idx, script_engine: RejectAllEngine)
+
+    assert {:ok, _} =
+             Connect.connect_block(a, spend_block, entry, @p, idx, script_engine: nil)
 
     assert {:ok, _} =
              Connect.connect_block(a, spend_block, entry, @p, idx, script_engine: RecordingEngine)

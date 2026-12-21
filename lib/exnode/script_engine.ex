@@ -88,7 +88,7 @@ defmodule Exnode.ScriptEngine do
   """
   @spec default() :: module()
   def default do
-    Application.get_env(:exnode, :script_engine, Exnode.Kernel)
+    Application.get_env(:exnode, :script_engine) || Exnode.Kernel
   end
 
   @doc """
@@ -107,14 +107,11 @@ defmodule Exnode.ScriptEngine do
           verify_result()
   def fold_results({:error, _} = err, _start_idx), do: err
 
-  def fold_results({:ok, results}, start_idx) do
-    results
-    |> Enum.with_index(start_idx)
-    |> Enum.find_value(:ok, fn
-      {:ok, _} -> nil
-      {r, i} -> {:error, {i, r}}
-    end)
-  end
+  def fold_results({:ok, results}, start_idx), do: do_fold_results(results, start_idx)
+
+  defp do_fold_results([], _idx), do: :ok
+  defp do_fold_results([:ok | rest], idx), do: do_fold_results(rest, idx + 1)
+  defp do_fold_results([reason | _], idx), do: {:error, {idx, reason}}
 
   @doc """
   Resolves the mempool script-verifier fun from `opts`: an explicit `:verify`
@@ -127,14 +124,18 @@ defmodule Exnode.ScriptEngine do
   def verify_fun(opts) when is_map(opts), do: verify_fun(Map.to_list(opts))
 
   def verify_fun(opts) when is_list(opts) do
-    if Keyword.has_key?(opts, :verify) and Keyword.has_key?(opts, :script_engine) do
+    verify = Keyword.get(opts, :verify)
+    engine = Keyword.get(opts, :script_engine)
+
+    if verify && engine do
       raise ArgumentError, "pass either :verify or :script_engine, not both"
     end
 
-    Keyword.get_lazy(opts, :verify, fn ->
-      engine = Keyword.get(opts, :script_engine) || default()
-      Function.capture(engine, :verify_tx_all, 3)
-    end)
+    if verify do
+      verify
+    else
+      Function.capture(engine || default(), :verify_tx_all, 3)
+    end
   end
 
   @doc """

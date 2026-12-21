@@ -235,13 +235,12 @@ defmodule Exnode.Mempool.Accept do
         map -> {:single, map}
       end
 
+    verify = Exnode.ScriptEngine.verify_fun(rest)
+    rest = Map.drop(rest, [:verify, :script_engine])
+
     mode
     |> mode_policy()
-    |> Map.merge(%{
-      package_coins: %{},
-      max_feerate: nil,
-      verify: Exnode.ScriptEngine.verify_fun(rest)
-    })
+    |> Map.merge(%{package_coins: %{}, max_feerate: nil, verify: verify})
     |> Map.merge(rest)
   end
 

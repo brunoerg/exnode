@@ -67,7 +67,7 @@ defmodule Exnode.Validation.Connect do
       Keyword.get_lazy(opts, :base_out, fn -> elem(Archive.base_ids(a, block.header.hash), 0) end)
 
     scripts? = Keyword.get(opts, :scripts, true)
-    script_engine = Keyword.get(opts, :script_engine, Exnode.ScriptEngine.default())
+    script_engine = Keyword.get(opts, :script_engine) || Exnode.ScriptEngine.default()
     view = Keyword.get(opts, :view, [])
     # Prefetched committed-state answers (Chain.Prefetch), already checked for the epoch.
     committed = Keyword.get(opts, :committed)

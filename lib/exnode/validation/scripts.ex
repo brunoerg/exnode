@@ -47,7 +47,7 @@ defmodule Exnode.Validation.Scripts do
     target = Keyword.get(opts, :target_inputs, @target_inputs)
     max_txs = Keyword.get(opts, :max_txs, @chunk)
 
-    engine = Keyword.get(opts, :engine, ScriptEngine.default())
+    engine = Keyword.get(opts, :engine) || ScriptEngine.default()
 
     split_threshold =
       cond do
