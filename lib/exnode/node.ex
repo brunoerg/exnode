@@ -45,6 +45,9 @@ defmodule Exnode.Node do
     * `:listen`: port to accept inbound peers on (default: none); `0` binds
       a free port, reported by `listen_port/1`
     * `:max_outbound_full_relay`, `:max_block_relay`, `:max_connections`
+    * `:peer_connect_timeout_s`: seconds a new connection has to finish the
+      version handshake and to send and receive a first message before it is
+      dropped (Core `-peertimeout`, default `Exnode.P2P.Peer.default_connect_timeout_s/0`)
     * `:asmap`: optional `%Exnode.P2P.ASMap{}` or path to an ASMap file
       (relative paths resolve under `<datadir>/<chain>`) for ASN-based IP
       bucketing and peer selection
@@ -416,7 +419,9 @@ defmodule Exnode.Node do
       filter_index: if(Keyword.get(opts, :block_filter_index, false), do: n.filter_index),
       asmap: asmap,
       user_agent: "/exnode:0.1.0/",
-      serve_headers: Keyword.get(opts, :serve_headers, true)
+      serve_headers: Keyword.get(opts, :serve_headers, true),
+      peer_connect_timeout_s:
+        Keyword.get(opts, :peer_connect_timeout_s, Exnode.P2P.Peer.default_connect_timeout_s())
     }
 
     if asmap do

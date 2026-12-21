@@ -16,7 +16,7 @@ defmodule Exnode.P2P.PeerProtocolTest do
     disconnected for misbehaving (Core); a tx from a
     block-relay-only peer disconnects it;
   * timeouts on a mock clock, run by explicit ticks: no handshake within
-    60 s, no pong within 20 min, and the headers-sync deadline: a peer
+    60 s (or the node's `-peertimeout`), no pong within 20 min, and the headers-sync deadline: a peer
     that leaves our best header old past it is disconnected once another
     preferred peer could sync instead;
   * chain-sync eviction (Core ConsiderEviction): an outbound peer whose
@@ -321,6 +321,25 @@ defmodule Exnode.P2P.PeerProtocolTest do
       :ok = Clock.tick(pid)
       assert Process.alive?(pid)
       Clock.advance(clock, 1)
+      :ok = Clock.tick(pid)
+      assert_stopped(ref, :handshake_timeout)
+    end
+
+    test "the node's peer connect timeout (-peertimeout) replaces the 60 s", %{n: n} do
+      {pid, _sock, clock, ref} =
+        connect(n, handshake: false, node: %{peer_connect_timeout_s: 3600})
+
+      wait_until(fn -> peer_data(pid).handshake.connected_at != nil end)
+      Clock.advance(clock, 3600)
+      :ok = Clock.tick(pid)
+      assert Process.alive?(pid)
+      Clock.advance(clock, 1)
+      :ok = Clock.tick(pid)
+      assert_stopped(ref, :handshake_timeout)
+
+      {pid, _sock, clock, ref} = connect(n, handshake: false, node: %{peer_connect_timeout_s: 5})
+      wait_until(fn -> peer_data(pid).handshake.connected_at != nil end)
+      Clock.advance(clock, 6)
       :ok = Clock.tick(pid)
       assert_stopped(ref, :handshake_timeout)
     end
