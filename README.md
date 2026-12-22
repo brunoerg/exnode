@@ -110,6 +110,11 @@ consensus checks with exnode. Dirty scheduling protects ordinary BEAM schedulers
 from long CPU calls; it does not isolate native memory corruption or assertions
 from the VM. libbitcoinkernel is distinct from the libbitcoin project.
 
+The engine is pluggable ([`Exnode.ScriptEngine`](lib/exnode/script_engine.ex)).
+`--script-engine bitcoin-script` runs scripts with the pure-Elixir
+[`bitcoin_script`](lib/exnode/script_engine/bitcoin_script.ex) interpreter
+instead; `--script-engine kernel` is the default.
+
 ### Parallel work, one owner of canonical chain changes
 
 [`Chain.State`](lib/exnode/chain/state.ex) alone mutates the archive and publishes

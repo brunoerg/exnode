@@ -15,6 +15,7 @@ FROM ${BASE_IMAGE} AS toolchain
 
 # snapshot.debian.org serves the archive as it was at this time, so the
 # packages (compiler, CMake, Boost, OpenSSL) do not change between builds.
+# git: Mix fetches bitcoin_script, a Git dependency, at the commit in mix.lock.
 ARG DEBIAN_SNAPSHOT=20261115T000000Z
 RUN rm -f /etc/apt/sources.list.d/debian.sources && \
     printf '%s\n' \
@@ -24,7 +25,7 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources && \
       > /etc/apt/sources.list && \
     apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update && \
     apt-get install -y --no-install-recommends \
-      build-essential ca-certificates cmake libboost-dev liblz4-dev libssl-dev perl pkg-config && \
+      build-essential ca-certificates cmake git libboost-dev liblz4-dev libssl-dev perl pkg-config && \
     rm -rf /var/lib/apt/lists/*
 
 ENV LANG=C.UTF-8

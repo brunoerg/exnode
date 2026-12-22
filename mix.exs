@@ -84,6 +84,15 @@ defmodule Exnode.MixProject do
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
+  defp bitcoin_script_dep(nil) do
+    {:bitcoin_script,
+     git:
+       "https://gitnostr.com/npub19w6s06qgvfy8glfwc5qf5uxvm0staycslfsjj55j8jzhned2spzq8psyzj/bitcoin-script.git",
+     ref: "be335f950827d8bfb9bd466beeeab094cf7771e2"}
+  end
+
+  defp bitcoin_script_dep(path), do: {:bitcoin_script, path: path}
+
   defp deps do
     [
       {:elixir_make, "~> 0.9", runtime: false},
@@ -91,6 +100,10 @@ defmodule Exnode.MixProject do
       {:bandit, "~> 1.5"},
       {:plug, "~> 1.16"},
       {:rocksdb, "~> 3.1"},
+      # Pure-Elixir script engine (Exnode.ScriptEngine.BitcoinScript), an
+      # alternative to libbitcoinkernel. BITCOIN_SCRIPT_PATH builds against a
+      # local checkout instead of the pinned commit.
+      bitcoin_script_dep(System.get_env("BITCOIN_SCRIPT_PATH")),
       {:stream_data, "~> 1.1", only: [:dev, :test]}
     ]
   end
