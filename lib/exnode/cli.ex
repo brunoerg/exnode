@@ -34,6 +34,7 @@ defmodule Exnode.CLI do
     commit_at_tip: :boolean,
     prefetch: :integer,
     script_workers: :integer,
+    script_engine: :string,
     batch_blocks: :integer,
     batch_mib: :integer,
     snapshot_every: :integer,
@@ -205,6 +206,19 @@ defmodule Exnode.CLI do
           nil -> []
           n when is_integer(n) and n >= 1 -> [script_workers: n]
           other -> fail("invalid --script-workers #{inspect(other)}; expected integer >= 1")
+        end ++
+        case opts[:script_engine] do
+          nil ->
+            []
+
+          "kernel" ->
+            [script_engine: Exnode.Kernel]
+
+          "bitcoin-script" ->
+            [script_engine: Exnode.ScriptEngine.BitcoinScript]
+
+          other ->
+            fail("invalid --script-engine #{inspect(other)}; expected kernel or bitcoin-script")
         end
 
     # Under the application supervisor, so SIGTERM (init:stop) shuts the node

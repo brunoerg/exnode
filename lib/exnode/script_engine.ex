@@ -2,10 +2,12 @@ defmodule Exnode.ScriptEngine do
   @moduledoc """
   Behaviour for Bitcoin script verification engines.
 
-  `Exnode.Kernel` (libbitcoinkernel) is the default implementation. Custom
-  implementations (for example a pure-Elixir interpreter or a differential
-  wrapper comparing two engines) can be plugged in via:
+  `Exnode.Kernel` (libbitcoinkernel) is the default implementation.
+  `Exnode.ScriptEngine.BitcoinScript` is a pure-Elixir alternative. Custom
+  implementations (for example a differential wrapper comparing two engines)
+  can be plugged in via:
 
+    * the `--script-engine kernel|bitcoin-script` node option,
     * `Exnode.Node` option `:script_engine` (wires `ScriptExec`, `Chain.State`,
       `Mempool`, `Signet`, and peer `CheckBlock` for that node),
     * explicit `:script_engine` options on `ScriptExec`, `Chain.State`,
