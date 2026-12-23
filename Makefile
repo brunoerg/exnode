@@ -53,7 +53,43 @@ ROCKSDB_EXTRA_LIBS := $(shell \
 	fi)
 CXX ?= c++
 
-all: $(PRIV)/kernel_nif.so $(PRIV)/shadow_validator $(PRIV)/secp_nif.so $(PRIV)/sort_nif.so $(PRIV)/overlay_nif.so $(PRIV)/bitset_nif.so $(PRIV)/fadvise_nif.so $(PRIV)/bulk_ibd_nif.so $(KERNEL_BUNDLED)
+# libbitcoin-system v4.0.10784, for the optional script engine
+# Exnode.ScriptEngine.LibbitcoinSystem. `make libbitcoin` builds the library;
+# its NIF is part of `all` only once that library exists. LIBBITCOIN_SECP:
+#   external  libsecp256k1, from the pinned Core's sources (default)
+#   native    libbitcoin's own secp256k1
+# Each has its own build directory, so switching back does not rebuild.
+LIBBITCOIN_DIR ?= $(CURDIR)/vendor/libbitcoin-system
+LIBBITCOIN_SECP ?= external
+LIBBITCOIN_JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
+LIBBITCOIN_BUILD := $(LIBBITCOIN_DIR)/build-$(LIBBITCOIN_SECP)
+LIBBITCOIN_LIB := $(LIBBITCOIN_BUILD)/libbitcoin-system.a
+LIBBITCOIN_SECP_BUILD := $(LIBBITCOIN_DIR)/build-libsecp256k1
+LIBBITCOIN_SECP_PREFIX := $(LIBBITCOIN_SECP_BUILD)/install
+# The macros are those the library was compiled with (its headers use them).
+ifeq ($(LIBBITCOIN_SECP),external)
+LIBBITCOIN_DEFS := -DNDEBUG
+LIBBITCOIN_LIBS := $(LIBBITCOIN_LIB) $(LIBBITCOIN_SECP_PREFIX)/lib/libsecp256k1.a
+LIBBITCOIN_CMAKE_SECP := -Dwith-secp256k1=OFF -DCMAKE_PREFIX_PATH=$(LIBBITCOIN_SECP_PREFIX)
+else ifeq ($(LIBBITCOIN_SECP),native)
+LIBBITCOIN_DEFS := -DNDEBUG -DWITH_SECP256K1
+LIBBITCOIN_LIBS := $(LIBBITCOIN_LIB)
+LIBBITCOIN_CMAKE_SECP := -Dwith-secp256k1=ON
+else
+$(error LIBBITCOIN_SECP must be external or native, not "$(LIBBITCOIN_SECP)")
+endif
+ifeq ($(UNAME_S),Darwin)
+LIBBITCOIN_EXPORTS := -Wl,-exported_symbol,_nif_init
+else
+LIBBITCOIN_EXPORTS := -Wl,--version-script=native/libbitcoin_nif/exports.map
+endif
+ifneq ($(wildcard $(LIBBITCOIN_LIB)),)
+LIBBITCOIN_NIF := $(PRIV)/libbitcoin_nif.so
+else
+LIBBITCOIN_NIF :=
+endif
+
+all: $(PRIV)/kernel_nif.so $(PRIV)/shadow_validator $(PRIV)/secp_nif.so $(PRIV)/sort_nif.so $(PRIV)/overlay_nif.so $(PRIV)/bitset_nif.so $(PRIV)/fadvise_nif.so $(PRIV)/bulk_ibd_nif.so $(KERNEL_BUNDLED) $(LIBBITCOIN_NIF)
 
 # A regular file (cp -L): no symlinks in the release.
 ifeq ($(BUNDLE_KERNEL),1)
@@ -105,10 +141,36 @@ $(PRIV)/shadow_validator: native/shadow_validator/shadow_validator.c $(KERNEL_IN
 	@mkdir -p $(PRIV)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -std=c11 -D_POSIX_C_SOURCE=200809L -I$(KERNEL_INC) $< -o $@ $(HARDEN_LDFLAGS) -L$(KERNEL_LIB) -lbitcoinkernel -Wl,-rpath,'$(KERNEL_RPATH)'
 
+libbitcoin:
+	@test -d "$(LIBBITCOIN_DIR)/builds/cmake" || { echo "no libbitcoin-system in $(LIBBITCOIN_DIR) (see README)" >&2; exit 1; }
+ifeq ($(LIBBITCOIN_SECP),external)
+	cmake -S $(CORE_DIR)/src/secp256k1 -B $(LIBBITCOIN_SECP_BUILD) \
+	  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+	  -DCMAKE_INSTALL_PREFIX=$(LIBBITCOIN_SECP_PREFIX) -DCMAKE_INSTALL_LIBDIR=lib \
+	  -DSECP256K1_ENABLE_MODULE_RECOVERY=ON -DSECP256K1_BUILD_BENCHMARK=OFF \
+	  -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF
+	cmake --build $(LIBBITCOIN_SECP_BUILD) --target install -j$(LIBBITCOIN_JOBS)
+endif
+	cmake -S $(LIBBITCOIN_DIR)/builds/cmake -B $(LIBBITCOIN_BUILD) \
+	  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+	  -Dwith-tests=OFF -Dwith-console=OFF -Dwith-cuda=OFF $(LIBBITCOIN_CMAKE_SECP)
+	cmake --build $(LIBBITCOIN_BUILD) --target libbitcoin-system -j$(LIBBITCOIN_JOBS)
+
+# Names the secp256k1 of the NIF in priv/native: a switch relinks it.
+$(PRIV)/.libbitcoin-$(LIBBITCOIN_SECP):
+	@mkdir -p $(PRIV)
+	rm -f $(PRIV)/.libbitcoin-external $(PRIV)/.libbitcoin-native
+	touch $@
+
+$(PRIV)/libbitcoin_nif.so: native/libbitcoin_nif/libbitcoin_nif.cpp native/libbitcoin_nif/exports.map $(LIBBITCOIN_LIB) $(PRIV)/.libbitcoin-$(LIBBITCOIN_SECP)
+	$(CXX) $(CFLAGS) $(HARDEN_CFLAGS) $(LIBBITCOIN_DEFS) -fPIC -std=c++20 -I$(ERTS_INCLUDE_DIR) \
+	  -isystem $(LIBBITCOIN_DIR)/include -isystem $(LIBBITCOIN_BUILD)/include $< -o $@ \
+	  $(NIF_SHARED_LDFLAGS) $(HARDEN_LDFLAGS) $(LIBBITCOIN_EXPORTS) $(LIBBITCOIN_LIBS)
+
 compile_flags.txt:
 	printf -- '-std=c11\n-I$(ERTS_INCLUDE_DIR)\n-I$(KERNEL_INC)\n' > $@
 
 clean:
 	rm -rf $(PRIV)
 
-.PHONY: all clean
+.PHONY: all clean libbitcoin

@@ -1,0 +1,2 @@
+/* Keeps the library's C++ and secp256k1 symbols out of the other NIFs' way. */
+{ global: nif_init; local: *; };

@@ -107,6 +107,20 @@ defmodule Exnode.ScriptEngineTest do
     end
   end
 
+  defmodule UnavailableEngine do
+    @moduledoc false
+    @behaviour Exnode.ScriptEngine
+
+    @impl true
+    def available?, do: false
+
+    @impl true
+    def verify_tx(_, _, _), do: raise("not available")
+
+    @impl true
+    def verify_tx_all(_, _, _), do: raise("not available")
+  end
+
   setup do
     prev = Application.get_env(:exnode, :script_engine)
     :persistent_term.put(RecordingEngine, self())
@@ -442,6 +456,25 @@ defmodule Exnode.ScriptEngineTest do
 
     assert {:ok, _} = Mempool.accept(n.mempool, tx)
     assert length(drain_calls()) == 1
+  end
+
+  test "a node refuses to start with an engine this build does not have", %{tmp_dir: dir} do
+    assert ScriptEngine.available?(Kernel)
+    assert ScriptEngine.available?(RecordingEngine)
+    refute ScriptEngine.available?(UnavailableEngine)
+    refute ScriptEngine.available?(NoSuchEngine)
+
+    assert {:error, {{%ArgumentError{message: msg}, _}, _}} =
+             start_supervised(
+               {Exnode.Node,
+                name: :"UnavailableEngineNode#{System.unique_integer([:positive])}",
+                chain: :regtest,
+                datadir: dir,
+                connect: [],
+                script_engine: UnavailableEngine}
+             )
+
+    assert msg =~ "UnavailableEngine is not available in this build"
   end
 
   test "Exnode.Node threads :script_engine to ScriptExec, Chain.State, and Mempool", %{

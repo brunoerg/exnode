@@ -217,8 +217,23 @@ defmodule Exnode.CLI do
           "bitcoin-script" ->
             [script_engine: Exnode.ScriptEngine.BitcoinScript]
 
+          "libbitcoin-system" ->
+            engine = Exnode.ScriptEngine.LibbitcoinSystem
+
+            if not Exnode.ScriptEngine.available?(engine) do
+              fail(
+                "--script-engine libbitcoin-system: this build does not include it; " <>
+                  "run `make libbitcoin` and `mix compile` (README)"
+              )
+            end
+
+            [script_engine: engine]
+
           other ->
-            fail("invalid --script-engine #{inspect(other)}; expected kernel or bitcoin-script")
+            fail(
+              "invalid --script-engine #{inspect(other)}; " <>
+                "expected kernel, bitcoin-script or libbitcoin-system"
+            )
         end
 
     # Under the application supervisor, so SIGTERM (init:stop) shuts the node

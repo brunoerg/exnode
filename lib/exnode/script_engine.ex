@@ -3,11 +3,12 @@ defmodule Exnode.ScriptEngine do
   Behaviour for Bitcoin script verification engines.
 
   `Exnode.Kernel` (libbitcoinkernel) is the default implementation.
-  `Exnode.ScriptEngine.BitcoinScript` is a pure-Elixir alternative. Custom
+  `Exnode.ScriptEngine.BitcoinScript` is a pure-Elixir alternative and
+  `Exnode.ScriptEngine.LibbitcoinSystem` an optional native one. Custom
   implementations (for example a differential wrapper comparing two engines)
   can be plugged in via:
 
-    * the `--script-engine kernel|bitcoin-script` node option,
+    * the `--script-engine kernel|bitcoin-script|libbitcoin-system` node option,
     * `Exnode.Node` option `:script_engine` (wires `ScriptExec`, `Chain.State`,
       `Mempool`, `Signet`, and peer `CheckBlock` for that node),
     * explicit `:script_engine` options on `ScriptExec`, `Chain.State`,
@@ -82,7 +83,23 @@ defmodule Exnode.ScriptEngine do
               count :: non_neg_integer()
             ) :: verify_result()
 
-  @optional_callbacks verify_tx_range_all: 5
+  @doc """
+  Optional: whether the engine can run in this build, for engines with an
+  optional native library. A node does not start with one that cannot.
+  """
+  @callback available?() :: boolean()
+
+  @optional_callbacks verify_tx_range_all: 5, available?: 0
+
+  @doc """
+  Whether `engine` can run: its module loads and its `available?/0`, if
+  implemented, returns true.
+  """
+  @spec available?(module()) :: boolean()
+  def available?(engine) do
+    Code.ensure_loaded?(engine) and
+      (not function_exported?(engine, :available?, 0) or engine.available?())
+  end
 
   @doc """
   Returns the configured default script engine module (application config

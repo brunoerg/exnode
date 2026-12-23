@@ -113,7 +113,10 @@ from the VM. libbitcoinkernel is distinct from the libbitcoin project.
 The engine is pluggable ([`Exnode.ScriptEngine`](lib/exnode/script_engine.ex)).
 `--script-engine bitcoin-script` runs scripts with the pure-Elixir
 [`bitcoin_script`](lib/exnode/script_engine/bitcoin_script.ex) interpreter
-instead; `--script-engine kernel` is the default.
+instead, and `--script-engine libbitcoin-system` runs them with
+[libbitcoin-system](lib/exnode/script_engine/libbitcoin_system.ex), which has to be
+[built first](#libbitcoin-system-script-engine). `--script-engine kernel` is the
+default. libbitcoinkernel is needed to build exnode whichever engine runs.
 
 ### Parallel work, one owner of canonical chain changes
 
@@ -295,6 +298,32 @@ cd ../..
 mix deps.get
 mix compile        # also builds the NIFs (Makefile, via elixir_make)
 ```
+
+### libbitcoin-system script engine
+
+Optional, for `--script-engine libbitcoin-system`. It needs CMake 3.30 and a C++20
+compiler; libbitcoin-system v4.0.10784 is expected in `vendor/libbitcoin-system`
+(or `LIBBITCOIN_DIR`):
+
+```sh
+git clone --depth 1 --branch v4.0.10784 https://github.com/libbitcoin/libbitcoin-system \
+    vendor/libbitcoin-system
+git -C vendor/libbitcoin-system rev-parse HEAD   # a106c14c05617702239ce7c966864e0207ecdd89
+
+make libbitcoin    # builds the library
+mix compile        # builds its NIF, now that the library exists
+mix exnode.node --chain signet --datadir ~/.exnode --script-engine libbitcoin-system
+```
+
+`LIBBITCOIN_SECP` selects the secp256k1 implementation: `external` (default) is
+libsecp256k1 from the vendored Core sources, `native` is libbitcoin's own. Set it
+for both commands, e.g. `export LIBBITCOIN_SECP=native`.
+`LIBBITCOIN_JOBS=<n>` limits the parallel compile jobs.
+
+libbitcoin allocates in `noexcept` code: running out of memory during a script
+check terminates the VM. libbitcoin-system is licensed under the AGPL v3 with an
+additional permission (its `COPYING`), not under exnode's license, and the release
+tarball does not include it.
 
 ## Reproducible release
 

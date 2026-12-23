@@ -11,47 +11,18 @@ defmodule Exnode.ScriptEngine.BitcoinScriptTest do
 
   alias Exnode.Chain.{Headers, State}
   alias Exnode.{ChainParams, Kernel, Mempool}
-  alias Exnode.Codec.Tx
-  alias Exnode.Crypto.Hash
   alias Exnode.ScriptEngine.BitcoinScript, as: Engine
   alias Exnode.Store.KV
-  alias Exnode.Test.{ScriptAsm, SpendChain}
+  alias Exnode.Test.{ScriptVectors, SpendChain}
   alias Exnode.Validation.Scripts
 
   @moduletag :tmp_dir
-  @fixtures Path.expand("../../fixtures/core-v32.1", __DIR__)
   @p ChainParams.get(:regtest)
-
-  defp load(file) do
-    Path.join(@fixtures, file)
-    |> File.read!()
-    |> Jason.decode!()
-    |> Enum.filter(&match?([[_ | _] | _], &1))
-  end
-
-  defp vectors do
-    for file <- ["tx_valid.json", "tx_invalid.json"], [inputs, hex, _flags] <- load(file) do
-      {:ok, tx} = hex |> Base.decode16!(case: :mixed) |> Tx.decode_exact()
-
-      prevouts =
-        Map.new(inputs, fn [hash, idx, spk | rest] ->
-          {{Hash.from_hex(hash), idx &&& 0xFFFFFFFF}, {ScriptAsm.parse(spk), List.first(rest, 0)}}
-        end)
-
-      {tx.raw, Enum.map(tx.inputs, &Map.fetch!(prevouts, {&1.prev_hash, &1.prev_index}))}
-    end
-  end
-
-  defp flag_subsets do
-    Enum.reduce(Map.values(Kernel.flags()), [0], fn bit, acc ->
-      acc ++ Enum.map(acc, &(&1 ||| bit))
-    end)
-  end
 
   @tag timeout: 600_000
   test "agrees with the kernel on every Core tx vector under every flag subset" do
-    vectors = vectors()
-    subsets = flag_subsets()
+    vectors = ScriptVectors.tx_vectors()
+    subsets = ScriptVectors.flag_subsets()
     assert length(subsets) == 128
 
     diffs =
