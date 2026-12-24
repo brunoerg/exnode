@@ -17,6 +17,12 @@ env:
   # Pinned Bitcoin Core (see README "Building").
   CORE_TAG: v32.1
   CORE_COMMIT: f0de87f040621468b956f01f526a43a010310501
+  # Pinned libbitcoin-system, for the optional script engine.
+  LIBBITCOIN_TAG: v4.0.10784
+  LIBBITCOIN_COMMIT: a106c14c05617702239ce7c966864e0207ecdd89
+  # Pinned bitcoin-core/qa-assets, for script_assets_test.json.
+  QA_ASSETS_COMMIT: 22adc08439021242d172f4d0a845e29829eadef1
+  SCRIPT_ASSETS_SHA256: cd789a58ec45916e1721cdd14e82ca4c93100959f1cef4e229b22e3bf539f095
   TLA_VERSION: v1.7.4
   TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 
@@ -110,6 +116,31 @@ jobs:
                 -DBUILD_TESTS=OFF -DENABLE_WALLET=OFF -DENABLE_IPC=OFF
           cmake --build build --target bitcoind bitcoin-cli -j"$(nproc)"
 
+      # Both secp256k1 variants of the optional libbitcoin-system engine.
+      - name: Cache libbitcoin-system build
+        id: libbitcoin-cache
+        uses: actions/cache@v4
+        with:
+          path: vendor/libbitcoin-system
+          key: libbitcoin-${{ runner.os }}-ubuntu-24.04-${{ env.LIBBITCOIN_COMMIT }}-${{ env.CORE_COMMIT }}-v1
+
+      - name: Build libbitcoin-system
+        if: steps.libbitcoin-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$LIBBITCOIN_TAG" \
+            https://github.com/libbitcoin/libbitcoin-system vendor/libbitcoin-system
+          test "$(git -C vendor/libbitcoin-system rev-parse HEAD)" = "$LIBBITCOIN_COMMIT"
+          make libbitcoin LIBBITCOIN_SECP=external
+          make libbitcoin LIBBITCOIN_SECP=native
+
+      - name: Download script_assets_test.json
+        run: |
+          mkdir -p .cache/unit_test_data
+          curl -fsSL -o .cache/unit_test_data/script_assets_test.json \
+            "https://raw.githubusercontent.com/bitcoin-core/qa-assets/${QA_ASSETS_COMMIT}/unit_test_data/script_assets_test.json"
+          echo "${SCRIPT_ASSETS_SHA256}  .cache/unit_test_data/script_assets_test.json" | sha256sum -c -
+          echo "DIR_UNIT_TEST_DATA=$PWD/.cache/unit_test_data" >> "$GITHUB_ENV"
+
       - name: Cache Mix deps and build
         uses: actions/cache@v4
         with:
@@ -155,6 +186,10 @@ jobs:
             -c native/sort_nif/sort_nif.c -o /tmp/exnode-asan/sort_nif.o
           cc $SAN_FLAGS -fPIC -D_DEFAULT_SOURCE -I"$ERTS_INC" \
             -c native/overlay_nif/overlay_nif.c -o /tmp/exnode-asan/overlay_nif.o
+          c++ ${SAN_FLAGS/-std=c11/-std=c++20} -fPIC -DNDEBUG -I"$ERTS_INC" \
+            -isystem vendor/libbitcoin-system/include \
+            -isystem vendor/libbitcoin-system/build-external/include \
+            -c native/libbitcoin_nif/libbitcoin_nif.cpp -o /tmp/exnode-asan/libbitcoin_nif.o
           rm -rf /tmp/exnode-asan
 
       - name: Verify bitcoind is present for :interop tests
@@ -164,7 +199,20 @@ jobs:
 
       # Exclude :bench tests (e.g. orphan_fanout_test spins up 124+ TCP connections
       # and can exhaust RAM on standard runners).
+      # A skipped engine test would hide a NIF that was not built.
+      - name: Verify the libbitcoin-system NIF is present
+        run: |
+          mix run --no-start -e ':external = Exnode.ScriptEngine.LibbitcoinSystem.secp256k1_backend()'
+
       - run: mix test --warnings-as-errors --exclude bench
+
+      - name: Test the libbitcoin-system engine with its native secp256k1
+        env:
+          LIBBITCOIN_SECP: native
+        run: |
+          mix compile
+          mix run --no-start -e ':native = Exnode.ScriptEngine.LibbitcoinSystem.secp256k1_backend()'
+          mix test --warnings-as-errors test/exnode/script_engine/libbitcoin_system_test.exs
 
   test-macos:
     name: Build and test (macOS)

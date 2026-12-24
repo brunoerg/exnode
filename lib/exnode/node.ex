@@ -381,6 +381,11 @@ defmodule Exnode.Node do
     reachable_nets = Exnode.P2P.Socks5.reachable_nets(proxies, onlynet)
     script_engine = Keyword.get(opts, :script_engine) || Exnode.ScriptEngine.default()
 
+    if not Exnode.ScriptEngine.available?(script_engine) do
+      raise ArgumentError,
+            "script engine #{inspect(script_engine)} is not available in this build"
+    end
+
     node = %{
       params: params,
       clock: clock,
