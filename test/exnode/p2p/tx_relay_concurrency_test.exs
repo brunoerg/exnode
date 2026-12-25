@@ -463,6 +463,227 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
     assert_receive :pkg_submitted, 1_000
   end
 
+  # Regression: a tx a peer sent was forgotten when the mempool gave no verdict
+  # on it ("tip-changed": a block connected while its scripts ran; "mempool
+  # busy"), though the peer had done nothing wrong and would not send it again.
+  describe "a relayed tx the mempool gave no verdict on" do
+    defmodule NoVerdictMempool do
+      use GenServer
+
+      # `mode`: :accept, :tip_changed (async), :busy (sync), :crashed (async)
+      # or :low_fee (async; its 1p1c package then gets "tip-changed" until
+      # the mode is :accept).
+      def start_link({test_pid, mode}), do: GenServer.start_link(__MODULE__, {test_pid, mode})
+      def init({tp, mode}), do: {:ok, %{tp: tp, mode: mode}}
+      def mode(pid, mode), do: GenServer.call(pid, {:mode, mode})
+
+      def handle_call({:mode, mode}, _from, st), do: {:reply, :ok, %{st | mode: mode}}
+      def handle_call({:has, _, _}, _from, st), do: {:reply, false, st}
+      def handle_call({:has_many, _, _}, _from, st), do: {:reply, MapSet.new(), st}
+      def handle_call({:extract_best, _, _}, _from, st), do: {:reply, {[], []}, st}
+
+      def handle_call({:accept_async, tx, reply_to, tag, _args}, _from, st) do
+        send(st.tp, {:accept, tx.txid, st.mode})
+
+        case st.mode do
+          :busy ->
+            {:reply, {:error, no_verdict("mempool busy")}, st}
+
+          mode ->
+            result =
+              case mode do
+                :accept -> {:ok, %{txid: tx.txid}}
+                :tip_changed -> {:error, no_verdict("tip-changed")}
+                :crashed -> {:error, no_verdict("script-check-crashed")}
+                :low_fee -> {:error, no_verdict("min relay fee not met")}
+              end
+
+            send(reply_to, {tag, result})
+            {:reply, :ok, st}
+        end
+      end
+
+      def handle_cast({:submit_package_async, txs, reply_to, tag}, st) do
+        state = if st.mode == :accept, do: :ok, else: {:reconsiderable, "tip-changed", ""}
+        send(st.tp, {:package, Enum.map(txs, & &1.txid), state})
+        send(reply_to, {tag, %{state: state, txs: %{}}})
+        {:noreply, st}
+      end
+
+      defp no_verdict(reason), do: %{result: :reconsiderable, reason: reason}
+    end
+
+    setup ctx do
+      {:ok, mp} = NoVerdictMempool.start_link({self(), ctx.mode})
+      {:ok, relay} = TxRelay.start_link(mempool: mp, async_mempool: true, tick_ms: nil)
+      # The test process is the peer: it gets :tx_done and :novel_tx.
+      connect(relay, self())
+      {:ok, mp: mp, relay: relay, tx: spend({<<1::256>>, 0, 50_000})}
+    end
+
+    defp connect(relay, peer) do
+      info = %{wtxid_relay: true, preferred: false, relay_txs: true, inbound: true}
+      TxRelay.connected(relay, peer, info)
+      _ = :sys.get_state(relay)
+    end
+
+    # The mempool's verdicts reach the relay before the state is read: both
+    # processes have handled everything sent to them so far.
+    defp settle(mp, relay) do
+      for _ <- 1..2, do: {:sys.get_state(relay), :sys.get_state(mp)}
+      :sys.get_state(relay)
+    end
+
+    defp pass(mp, relay) do
+      Exnode.Clock.tick([relay])
+      settle(mp, relay)
+    end
+
+    @tag mode: :tip_changed
+    test "is accepted once the mempool has applied the block, without a tick", ctx do
+      %{mp: mp, relay: relay, tx: %{txid: txid} = tx} = ctx
+      ref = make_ref()
+      TxRelay.submit_tx(relay, self(), ref, tx)
+      assert_receive {:accept, ^txid, :tip_changed}, 1_000
+      settle(mp, relay)
+      # The peer's credit is held: it cannot queue more than its cap.
+      refute_received {:tx_done, ^ref}
+
+      NoVerdictMempool.mode(mp, :accept)
+      send(relay, {:mempool_block, :connected, [], <<1::256>>})
+
+      assert_receive {:accept, ^txid, :accept}, 1_000
+      assert_receive :novel_tx, 1_000
+      assert_receive {:tx_done, ^ref}, 1_000
+      # Once accepted it is not tried again.
+      pass(mp, relay)
+      refute_received {:accept, ^txid, _}
+    end
+
+    @tag mode: :tip_changed
+    test "is not submitted again when the block confirmed it", ctx do
+      %{mp: mp, relay: relay, tx: %{txid: txid} = tx} = ctx
+      ref = make_ref()
+      TxRelay.submit_tx(relay, self(), ref, tx)
+      assert_receive {:accept, ^txid, :tip_changed}, 1_000
+      settle(mp, relay)
+
+      block_tx = %{txid: tx.txid, wtxid: tx.wtxid, prevouts: []}
+      send(relay, {:mempool_block, :connected, [block_tx], <<1::256>>})
+      assert_receive {:tx_done, ^ref}, 1_000
+      refute_received {:accept, ^txid, _}
+    end
+
+    @tag mode: :busy
+    test "waits for a busy mempool in order, one call a pass", ctx do
+      %{mp: mp, relay: relay} = ctx
+      txs = for i <- 1..3, do: spend({<<2::256>>, i, 50_000})
+      txids = Enum.map(txs, & &1.txid)
+      for tx <- txs, do: TxRelay.submit_tx(relay, self(), make_ref(), tx)
+      for txid <- txids, do: assert_receive({:accept, ^txid, :busy}, 1_000)
+      settle(mp, relay)
+
+      # A full mempool is asked about the first one only.
+      first = hd(txids)
+
+      for _ <- 1..2 do
+        pass(mp, relay)
+        assert_received {:accept, ^first, :busy}
+        refute_received {:accept, _, _}
+      end
+
+      refute_received {:tx_done, _}
+
+      NoVerdictMempool.mode(mp, :accept)
+      pass(mp, relay)
+      assert for(_ <- txs, do: assert_receive({:accept, _, :accept}, 1_000) |> elem(1)) == txids
+      for _ <- txs, do: assert_receive({:tx_done, _}, 1_000)
+    end
+
+    for mode <- [:tip_changed, :busy] do
+      @tag mode: mode
+      test "is given up after a bounded number of passes, releasing the peer (#{mode})", ctx do
+        %{mp: mp, relay: relay, mode: mode} = ctx
+        refs = for _ <- 1..2, do: make_ref()
+
+        for {ref, i} <- Enum.with_index(refs),
+            do: TxRelay.submit_tx(relay, self(), ref, spend({<<3::256>>, i, 50_000}))
+
+        settle(mp, relay)
+        for _ <- 1..19, do: pass(mp, relay)
+        refute_received {:tx_done, _}
+        pass(mp, relay)
+        for ref <- refs, do: assert_receive({:tx_done, ^ref}, 1_000)
+
+        flush_accepts()
+        pass(mp, relay)
+        refute_received {:accept, _, ^mode}
+      end
+    end
+
+    @tag mode: :busy
+    test "is dropped when its peer disconnects", %{mp: mp, relay: relay, tx: tx} do
+      peer = spawn(fn -> Process.sleep(:infinity) end)
+      connect(relay, peer)
+      TxRelay.submit_tx(relay, peer, make_ref(), tx)
+      settle(mp, relay)
+      flush_accepts()
+
+      Process.exit(peer, :kill)
+      wait_until(fn -> not Map.has_key?(:sys.get_state(relay).peers, peer) end)
+      pass(mp, relay)
+      refute_received {:accept, _, _}
+    end
+
+    @tag mode: :crashed
+    test "is not tried again when its script check crashed", ctx do
+      %{mp: mp, relay: relay, tx: tx} = ctx
+      ref = make_ref()
+      TxRelay.submit_tx(relay, self(), ref, tx)
+      assert_receive {:tx_done, ^ref}, 1_000
+      flush_accepts()
+      pass(mp, relay)
+      refute_received {:accept, _, _}
+    end
+
+    @tag mode: :low_fee
+    test "is tried again with its child when the 1p1c package got none", ctx do
+      %{mp: mp, relay: relay, tx: parent} = ctx
+      child = spend({parent.txid, 0, 48_000})
+
+      :sys.replace_state(relay, fn st ->
+        alias Exnode.P2P.TxRelay.Orphanage
+
+        Orphanage.from_state(st)
+        |> Orphanage.store(child, self_peer(st))
+        |> Orphanage.into_state(st)
+      end)
+
+      ref = make_ref()
+      TxRelay.submit_tx(relay, self(), ref, parent)
+      txids = [parent.txid, child.txid]
+      assert_receive {:package, ^txids, {:reconsiderable, _, _}}, 1_000
+      settle(mp, relay)
+      refute_received {:tx_done, ^ref}
+
+      NoVerdictMempool.mode(mp, :accept)
+      pass(mp, relay)
+      assert_receive {:package, ^txids, :ok}, 1_000
+      assert_receive {:tx_done, ^ref}, 1_000
+      assert TxRelay.orphans(relay) == []
+    end
+
+    defp self_peer(st), do: st.peers |> Map.keys() |> hd()
+
+    defp flush_accepts do
+      receive do
+        {:accept, _, _} -> flush_accepts()
+      after
+        0 -> :ok
+      end
+    end
+  end
+
   test "orphan_work_step stops and yields on transient Mempool busy without looping the work queue" do
     defmodule BusyOrphanMempool do
       use GenServer

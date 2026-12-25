@@ -19,6 +19,12 @@ defmodule Exnode.P2P.TxRelay do
     in the orphanage from the same peer is tried as a 1p1c package
     (`Find1P1CPackage`). Other rejections go in the recent-rejects filter
     (wtxid; also txid for non-standard inputs with a witness).
+  * The mempool may give no verdict on a tx: it is full of pending checks, or
+    a block connected meanwhile. Core has no such case (it validates under
+    `cs_main`), and the peer will not send the tx again, so a `submit_tx/4` tx
+    is kept and submitted again after the next block update and on ticks, up to
+    `@max_tx_passes` times. The peer's credit stays held, which
+    bounds the waiting txs per peer; they go when the peer disconnects.
   * Recent rejects reset on every tip change. Recently confirmed txs are
     remembered until a disconnect.
 
@@ -67,6 +73,11 @@ defmodule Exnode.P2P.TxRelay do
   @max_orphan_in_flight 4
 
   @transient ["mempool busy", "tip-changed", "script-check-crashed"]
+  # Those worth submitting again: a tx that crashed its script check would
+  # likely crash it again.
+  @no_verdict ["mempool busy", "tip-changed"]
+  # Passes over `tx_retry` before a tx is given up (2 s of ticks).
+  @max_tx_passes 20
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
 
@@ -153,6 +164,8 @@ defmodule Exnode.P2P.TxRelay do
       monitors: %{},
       # ref => pending async mempool acceptance/package/orphan job
       pending_jobs: %{},
+      # received txs the mempool gave no verdict on, newest first
+      tx_retry: [],
       orphan_in_flight: MapSet.new(),
       orphan_recheck: MapSet.new(),
       ann: %{},
@@ -207,6 +220,7 @@ defmodule Exnode.P2P.TxRelay do
     |> process_inv_backlog(now)
     |> trickle(now)
     |> maybe_update_feefilter(now, force_check?)
+    |> retry_txs()
     |> schedule_orphan_work()
   end
 
@@ -446,6 +460,7 @@ defmodule Exnode.P2P.TxRelay do
       |> put_orphanage(orph)
       |> put_tracker(rt)
       |> add_children_to_work_set(Enum.map(txs, & &1.txid))
+      |> retry_txs()
 
     {:noreply, st}
   end
@@ -527,7 +542,12 @@ defmodule Exnode.P2P.TxRelay do
     rt = RequestTracker.drop_peer(RequestTracker.from_state(st), peer)
 
     st =
-      %{st | peers: Map.delete(st.peers, peer), monitors: Map.delete(st.monitors, peer)}
+      %{
+        st
+        | peers: Map.delete(st.peers, peer),
+          monitors: Map.delete(st.monitors, peer),
+          tx_retry: Enum.reject(st.tx_retry, &(&1.peer == peer))
+      }
       |> put_orphanage(orph)
       |> put_tracker(rt)
 
@@ -662,50 +682,76 @@ defmodule Exnode.P2P.TxRelay do
         rt |> RequestTracker.complete(peer, tx.txid) |> RequestTracker.complete(peer, tx.wtxid)
       end)
 
+    submit_received_tx(st, %{peer: peer, tx: tx, caller: caller, passes: 0})
+  end
+
+  defp submit_received_tx(st, %{peer: peer, tx: tx, caller: caller} = job) do
     cond do
       already_have?(st, {:wtxid, tx.wtxid}, false) ->
         finish_tx_caller(caller)
         st
 
       f_has?(st.reconsiderable, tx.wtxid) ->
-        try_1p1c(st, tx, peer, caller)
+        try_1p1c(st, tx, peer, caller, job.passes)
 
       true ->
-        process_tx(st, peer, tx, true, caller)
+        process_tx(st, job)
     end
   end
 
-  defp process_tx(%{async_mempool: true} = st, peer, tx, first_time, caller) do
+  # One pass over the txs waiting for a verdict, oldest first. A full mempool
+  # ends it (its refusal is synchronous, so the tx is back in `tx_retry`): the
+  # others would only be refused too. They are charged the pass all the same,
+  # so none holds its peer's credit for longer than `@max_tx_passes`.
+  defp retry_txs(%{tx_retry: []} = st), do: st
+
+  defp retry_txs(%{tx_retry: jobs} = st),
+    do: retry_txs(%{st | tx_retry: []}, Enum.reverse(jobs))
+
+  defp retry_txs(st, []), do: st
+
+  defp retry_txs(st, [job | rest]) do
+    case submit_received_tx(st, job) do
+      %{tx_retry: []} = st -> retry_txs(st, rest)
+      st -> Enum.reduce(rest, st, &retry_later(&2, &1))
+    end
+  end
+
+  # Only for `submit_tx/4`, whose held credit bounds the waiting txs; a
+  # `received_tx/3` caller is blocked and gets its answer now.
+  defp retry_later(st, %{passes: passes} = job) do
+    if match?({:notify, _, _}, job.caller) and passes < @max_tx_passes and
+         Map.has_key?(st.peers, job.peer) do
+      %{st | tx_retry: [%{job | passes: passes + 1} | st.tx_retry]}
+    else
+      finish_tx_caller(job.caller)
+      st
+    end
+  end
+
+  defp process_tx(%{async_mempool: true} = st, %{tx: tx} = job) do
     ref = make_ref()
 
     case Mempool.accept_async(st.mempool, tx, self(), {:tx_verdict, ref}) do
-      :ok ->
-        job = %{peer: peer, tx: tx, first_time: first_time, caller: caller}
-        %{st | pending_jobs: Map.put(st.pending_jobs, ref, job)}
-
-      {:error, e} ->
-        handle_verdict(
-          st,
-          %{peer: peer, tx: tx, first_time: first_time, caller: caller},
-          {:error, e}
-        )
+      :ok -> %{st | pending_jobs: Map.put(st.pending_jobs, ref, job)}
+      {:error, e} -> handle_verdict(st, job, {:error, e})
     end
   end
 
-  defp process_tx(st, peer, tx, first_time, caller) do
-    result = Mempool.accept(st.mempool, tx)
-    handle_verdict(st, %{peer: peer, tx: tx, first_time: first_time, caller: caller}, result)
-  end
+  defp process_tx(st, job), do: handle_verdict(st, job, Mempool.accept(st.mempool, job.tx))
 
-  defp handle_verdict(st, %{peer: peer, tx: tx, first_time: first_time, caller: caller}, result) do
+  defp handle_verdict(st, %{peer: peer, tx: tx, caller: caller} = job, result) do
     case result do
       {:ok, _res} ->
         if is_pid(peer), do: send(peer, :novel_tx)
         finish_tx_caller(caller)
         accepted(st, tx, peer)
 
+      {:error, %{result: :reconsiderable, reason: reason}} when reason in @no_verdict ->
+        retry_later(st, job)
+
       {:error, e} ->
-        rejected(st, tx, e, peer, first_time, caller)
+        rejected(st, tx, e, peer, true, caller)
     end
   end
 
@@ -921,7 +967,7 @@ defmodule Exnode.P2P.TxRelay do
           |> update_orphanage(&Orphanage.drop(&1, [tx.wtxid]))
 
         if first_time do
-          try_1p1c(st, tx, peer, caller)
+          try_1p1c(st, tx, peer, caller, 0)
         else
           finish_tx_caller(caller)
           st
@@ -972,7 +1018,7 @@ defmodule Exnode.P2P.TxRelay do
     |> update_tracker(&RequestTracker.delete_hashes(&1, [tx.txid, tx.wtxid]))
   end
 
-  defp try_1p1c(st, parent, peer, caller) do
+  defp try_1p1c(st, parent, peer, caller, passes) do
     child =
       st
       |> Orphanage.from_state()
@@ -991,40 +1037,38 @@ defmodule Exnode.P2P.TxRelay do
         st
 
       child ->
+        job = %{peer: peer, parent: parent, child: child, caller: caller, passes: passes}
+
         if st.async_mempool do
           ref = make_ref()
           Mempool.submit_package_async(st.mempool, [parent, child], self(), {:pkg_verdict, ref})
-          job = %{peer: peer, parent: parent, child: child, caller: caller}
           %{st | pending_jobs: Map.put(st.pending_jobs, ref, job)}
         else
-          res = Mempool.submit_package(st.mempool, [parent, child])
-
-          handle_package_verdict(
-            st,
-            %{peer: peer, parent: parent, child: child, caller: caller},
-            res
-          )
+          handle_package_verdict(st, job, Mempool.submit_package(st.mempool, [parent, child]))
         end
     end
   end
 
-  defp handle_package_verdict(
-         st,
-         %{peer: peer, parent: parent, child: child, caller: caller},
-         res
-       ) do
-    finish_tx_caller(caller)
+  defp handle_package_verdict(st, %{parent: parent, child: child} = job, res) do
+    %{peer: peer, caller: caller, passes: passes} = job
 
     case res.state do
       :ok ->
+        finish_tx_caller(caller)
         st = update_orphanage(st, &Orphanage.drop(&1, [child.wtxid]))
         st = accepted(st, parent, peer)
         accepted(st, child, peer)
 
+      # The child is still an orphan: the parent finds it again.
+      {:reconsiderable, reason, _} when reason in @no_verdict ->
+        retry_later(st, %{peer: peer, tx: parent, caller: caller, passes: passes})
+
       {:reconsiderable, reason, _} when reason in @transient ->
+        finish_tx_caller(caller)
         st
 
       _ ->
+        finish_tx_caller(caller)
         st = %{st | reconsiderable: f_insert(st.reconsiderable, package_hash([parent, child]))}
 
         st
