@@ -133,11 +133,22 @@ jobs:
           make libbitcoin LIBBITCOIN_SECP=external
           make libbitcoin LIBBITCOIN_SECP=native
 
+      - name: Cache script_assets_test.json
+        id: script-assets-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/unit_test_data/script_assets_test.json
+          key: script-assets-${{ env.SCRIPT_ASSETS_SHA256 }}
+
       - name: Download script_assets_test.json
+        if: steps.script-assets-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p .cache/unit_test_data
-          curl -fsSL -o .cache/unit_test_data/script_assets_test.json \
+          curl -fsSL --retry 5 -o .cache/unit_test_data/script_assets_test.json \
             "https://raw.githubusercontent.com/bitcoin-core/qa-assets/${QA_ASSETS_COMMIT}/unit_test_data/script_assets_test.json"
+
+      - name: Verify script_assets_test.json checksum
+        run: |
           echo "${SCRIPT_ASSETS_SHA256}  .cache/unit_test_data/script_assets_test.json" | sha256sum -c -
           echo "DIR_UNIT_TEST_DATA=$PWD/.cache/unit_test_data" >> "$GITHUB_ENV"
 
