@@ -6,7 +6,9 @@ defmodule Exnode.Properties.ReorgCoinModelTest do
   (double-spend pairs). The chain is switched back and forth repeatedly
   (each time the other branch is made longer), with a small commit batch so
   reorgs span committed and uncommitted blocks, with a mid-sequence kill -9
-  (restart replay), and with prefetch on and off.
+  (restart replay), and with prefetch on and off. The fork depth, the branch
+  lengths, the coins each block spends, the commit batch and the moment of
+  the crash are random.
 
   After every transition, every outpoint ever created is resolved through
   the archive and compared with a simple independent model of the selected
@@ -73,24 +75,23 @@ defmodule Exnode.Properties.ReorgCoinModelTest do
   # Reverse of connect: txs in reverse order; per tx, remove its outputs,
   # then restore the outputs its inputs spent (in-block chains included).
   defp model_disconnect(model, block) do
-    block.txs
-    |> Enum.reverse()
-    |> Enum.with_index()
-    |> Enum.reduce(model, fn {tx, rpos}, m ->
-      m =
-        Enum.reduce(Enum.with_index(tx.outputs), m, fn {_, v}, m ->
-          %{m | active: MapSet.delete(m.active, {tx.txid, v})}
-        end)
+    [coinbase | txs] = block.txs
 
-      # rpos 0 is the coinbase (last in reverse order).
-      if rpos == 0 do
-        m
-      else
-        Enum.reduce(tx.inputs, m, fn i, m ->
-          %{m | active: MapSet.put(m.active, {i.prev_hash, i.prev_index})}
-        end)
-      end
-    end)
+    model =
+      txs
+      |> Enum.reverse()
+      |> Enum.reduce(model, fn tx, m ->
+        restored = for i <- tx.inputs, do: {i.prev_hash, i.prev_index}
+        m = model_remove_outputs(m, tx)
+        %{m | active: MapSet.union(m.active, MapSet.new(restored))}
+      end)
+
+    model_remove_outputs(model, coinbase)
+  end
+
+  defp model_remove_outputs(model, tx) do
+    ops = for {_, v} <- Enum.with_index(tx.outputs), do: {tx.txid, v}
+    %{model | active: MapSet.difference(model.active, MapSet.new(ops))}
   end
 
   defp assert_model(cs, model, all_ops, label) do
@@ -121,6 +122,9 @@ defmodule Exnode.Properties.ReorgCoinModelTest do
 
   # --- chain building --------------------------------------------------------
 
+  # Regtest halves every 150 blocks; long branches cross the first halving.
+  defp subsidy(height), do: div(50 * @coin, 2 ** div(height, 150))
+
   # A block spending `spends` = [{txid, vout, value}] into fresh OP_TRUE
   # outputs (splitting value), plus the coinbase. `tag` makes branches differ.
   # With >= 2 spends, the first spend's output is spent again in-block.
@@ -147,40 +151,44 @@ defmodule Exnode.Properties.ReorgCoinModelTest do
           txs
       end
 
-    cb =
-      BB.coinbase_with(height, 50 * @coin, outputs: [{50 * @coin, @op_true}, {0, <<0x6A, tag>>}])
+    subsidy = subsidy(height)
+    cb = BB.coinbase_with(height, subsidy, outputs: [{subsidy, @op_true}, {0, <<0x6A, tag>>}])
 
     BB.build(prev, [cb | txs])
   end
 
-  # Builds `n` blocks on `prev` from `height + 1`, spending out of `pool`
-  # (a list of {txid, vout, value}, mature coins plus coins created earlier
-  # in this same branch). Returns {blocks, pool'}.
-  defp branch(prev, height, n, pool, tag, spend_frac) do
-    Enum.map_reduce(1..n, {prev, pool}, fn i, {prev, pool} ->
-      h = height + i
-      # A bounded number of spends per block (block weight).
-      {spend, pool} = Enum.split(pool, min(max(div(length(pool) * spend_frac, 100), 0), 8))
+  # Builds `n` blocks on `prev` from `height + 1`, each spending up to 8 random
+  # coins (block weight) of `pool`: a list of {txid, vout, value}, mature coins
+  # plus coins created earlier in this same branch. The first block always
+  # spends the head of `pool`, so two branches built from one pool conflict.
+  # Returns {blocks, pool'}.
+  defp branch(prev, height, n, pool, tag) do
+    {blocks, {_, pool}} =
+      Enum.map_reduce(1..n, {prev, pool}, fn i, {prev, pool} ->
+        {spend, pool} =
+          if i == 1,
+            do: Enum.split(pool, Enum.random(1..8)),
+            else: pool |> Enum.shuffle() |> Enum.split(Enum.random(0..8))
 
-      b = spend_block(prev, h, spend, tag)
+        b = spend_block(prev, height + i, spend, tag)
 
-      spent_here =
-        MapSet.new(for tx <- tl(b.txs), i <- tx.inputs, do: {i.prev_hash, i.prev_index})
+        spent_here =
+          MapSet.new(for tx <- tl(b.txs), i <- tx.inputs, do: {i.prev_hash, i.prev_index})
 
-      # Non-coinbase outputs not already spent in this block (coinbases are
-      # immature within the branch).
-      created =
-        for tx <- tl(b.txs),
-            {o, v} <- Enum.with_index(tx.outputs),
-            spendable?(o.script_pubkey),
-            o.value > 0,
-            not MapSet.member?(spent_here, {tx.txid, v}) do
-          {tx.txid, v, o.value}
-        end
+        # Non-coinbase outputs not already spent in this block (coinbases are
+        # immature within the branch), large enough to be split again.
+        created =
+          for tx <- tl(b.txs),
+              {o, v} <- Enum.with_index(tx.outputs),
+              o.value > 10_000,
+              not MapSet.member?(spent_here, {tx.txid, v}) do
+            {tx.txid, v, o.value}
+          end
 
-      {b, {b.header, pool ++ created}}
-    end)
-    |> then(fn {blocks, {_, pool}} -> {blocks, pool} end)
+        {b, {b.header, pool ++ created}}
+      end)
+
+    {blocks, pool}
   end
 
   # --- the node --------------------------------------------------------------
@@ -212,121 +220,112 @@ defmodule Exnode.Properties.ReorgCoinModelTest do
   end
 
   property "repeated branch switching with double spends matches the model", %{tmp_dir: dir} do
-    check all(seed <- integer(1..10_000), max_runs: 12) do
-      :rand.seed(:exsss, {seed, seed, seed})
-      run = Path.join(dir, "run-#{seed}")
-      # Small batch: reorgs span commit boundaries. Prefetch toggled by parity.
-      prefetch = rem(seed, 2) * 4
-      node = start(run, "n", batch_blocks: 5, prefetch_depth: prefetch, cache_bytes: 2_000)
+    # Base chain: 130 empty-ish blocks (coinbases mature after 100).
+    {base, _} =
+      Enum.map_reduce(1..130, @p.genesis.header, fn h, prev ->
+        b = BB.build(prev, [BB.coinbase(h, 50 * @coin)], time: prev.time + 1)
+        {b, b.header}
+      end)
 
-      # Base chain: 130 empty-ish blocks (coinbases mature after 100).
-      {base, _} =
-        Enum.map_reduce(1..130, @p.genesis.header, fn h, prev ->
-          b = BB.build(prev, [BB.coinbase(h, 50 * @coin)], time: prev.time + 1)
-          {b, b.header}
-        end)
-
+    check all(
+            seed <- integer(1..1_000_000),
+            fork_height <- integer(110..129),
+            # Small batch: reorgs span commit boundaries.
+            batch <- integer(1..12),
+            prefetch <- member_of([0, 4]),
+            crash_after <- integer(1..5),
+            max_runs: 12
+          ) do
+      # Drives the branch lengths and the coins spent.
+      :rand.seed(:exsss, seed)
+      # A fresh directory every time: a repeated draw (or a shrink step) must
+      # not open the database of an earlier run.
+      run = Path.join(dir, "run-#{System.unique_integer([:positive])}")
+      opts = [batch_blocks: batch, prefetch_depth: prefetch, cache_bytes: 2_000]
+      node = start(run, "n", opts)
       for b <- base, do: {:ok, _} = State.submit_block(node.cs, b)
 
-      # The model tracks the selected branch's spendable set. The fork is at
-      # height 120: the base chain's blocks 121..130 are disconnected as soon
-      # as a branch activates, so the model starts at the fork (base 1..120).
-      fork_header = Enum.at(base, 119).header
-      fork_height = 120
+      # The model tracks the selected branch's spendable set. The base chain's
+      # blocks above the fork are disconnected as soon as a branch activates,
+      # so the model starts at the fork.
+      below_fork = Enum.take(base, fork_height)
+      {model, _} = apply_branch(%{active: MapSet.new(), info: %{}}, below_fork, 1)
 
-      model =
-        Enum.reduce(
-          Enum.with_index(Enum.take(base, 120), 1),
-          %{active: MapSet.new(), info: %{}},
-          fn {b, h}, m ->
-            model_connect(m, b, h)
-          end
-        )
+      # Mature coins at the first block above the fork; both branches spend
+      # from this same pool.
+      pool = for b <- Enum.take(base, fork_height - 99), do: {hd(b.txs).txid, 0, 50 * @coin}
+      new_branch = %{blocks: [], pool: pool}
 
-      # Mature coins at the fork: coinbases 1..20.
-      pool0 = for b <- Enum.take(base, 20), do: {hd(b.txs).txid, 0, 50 * @coin}
+      # A, B, A, B, A: each round extends one branch past the other (at first,
+      # past the base chain) and switches to it, reconnecting its archived
+      # blocks. `old` is the branch being left.
+      {node, _model, _ops, abandoned, active} =
+        Enum.reduce(1..5, {node, model, ops_of(base), new_branch, new_branch}, fn
+          round, {node, model, ops, next, old} ->
+            tag = rem(round, 2)
+            label = "round #{round}"
+            tip = List.last(next.blocks) || List.last(below_fork)
+            height = fork_height + length(next.blocks)
+            to_beat = if round == 1, do: 130, else: fork_height + length(old.blocks)
+            n = to_beat - height + Enum.random(1..6)
 
-      all_ops =
-        for b <- base, tx <- b.txs, v <- 0..(length(tx.outputs) - 1), do: {tx.txid, v}
+            {ext, pool} = branch(tip.header, height, n, next.pool, tag)
+            next = %{blocks: next.blocks ++ ext, pool: pool}
+            ops = ops ++ ops_of(ext)
 
-      # Branch A: 15 blocks from the fork. Branch B: same fork, different
-      # spends of (largely) the same pool.
-      {a_blocks, a_pool} = branch(fork_header, fork_height, 15, pool0, 1, 60)
-      {b_blocks, b_pool} = branch(fork_header, fork_height, 15, pool0, 2, 70)
+            activate(node, next.blocks)
+            model = switch_model(model, old.blocks, next.blocks, fork_height + 1)
+            assert_model(node.cs, model, ops, label)
 
-      all_ops = all_ops ++ ops_of(a_blocks) ++ ops_of(b_blocks)
+            node =
+              if round == crash_after do
+                # kill -9, restart, replay from pending.
+                node = crash_and_restart(node, run, opts)
+                assert State.tip(node.cs).hash == List.last(next.blocks).header.hash
+                assert_model(node.cs, model, ops, label <> ", after restart")
+                node
+              else
+                node
+              end
 
-      # Activate A.
-      activate(node, a_blocks)
+            {node, model, ops, old, next}
+        end)
 
-      {model_a, _} =
-        apply_branch(%{active: model.active, info: model.info}, a_blocks, fork_height + 1)
+      # The branches really double-spend each other.
+      assert not MapSet.disjoint?(spent(abandoned.blocks), spent(active.blocks))
 
-      assert_model(node.cs, model_a, all_ops, "seed #{seed}: A active")
-
-      # Switch to B (longer): reorg 15 blocks, spanning commits.
-      b_long =
-        b_blocks ++
-          elem(branch(List.last(b_blocks).header, fork_height + 15, 2, b_pool, 2, 50), 0)
-
-      activate(node, b_long)
-      model_b = switch_model(model_a, a_blocks, b_long, fork_height + 1)
-      all_ops = all_ops ++ ops_of(Enum.drop(b_long, 15))
-      assert_model(node.cs, model_b, all_ops, "seed #{seed}: B active")
-
-      # Switch back to A extended (archived reconnect + new blocks).
-      {a_ext, _a_pool2} = branch(List.last(a_blocks).header, fork_height + 15, 4, a_pool, 1, 50)
-      a_long = a_blocks ++ a_ext
-      activate(node, a_long)
-      model_a2 = switch_model(model_b, b_long, a_long, fork_height + 1)
-      all_ops = all_ops ++ ops_of(a_ext)
-      assert_model(node.cs, model_a2, all_ops, "seed #{seed}: A' active")
-
-      # Crash mid-life: kill -9, restart, replay from pending.
-      Process.unlink(node.cs)
-      Process.exit(node.cs, :kill)
-      GenServer.stop(node.hs)
-      KV.close(node.kv)
-      node = start(run, "n", batch_blocks: 5, prefetch_depth: prefetch, cache_bytes: 2_000)
-      assert State.tip(node.cs).hash == List.last(a_long).header.hash
-      assert_model(node.cs, model_a2, all_ops, "seed #{seed}: A' after restart")
-
-      # Switch to B extended past A' (archived + new).
-      {b_ext, _} = branch(List.last(b_long).header, fork_height + 17, 4, [], 2, 0)
-      b_long2 = b_long ++ b_ext
-      activate(node, b_long2)
-      model_b2 = switch_model(model_a2, a_long, b_long2, fork_height + 1)
-      all_ops = all_ops ++ ops_of(b_ext)
-      assert_model(node.cs, model_b2, all_ops, "seed #{seed}: B' active after crash")
-
-      # And back to A once more (reconnect of twice-archived branch).
-      {a_ext2, _} = branch(List.last(a_long).header, fork_height + 19, 3, [], 1, 0)
-      a_long2 = a_long ++ a_ext2
-      activate(node, a_long2)
-      model_a3 = switch_model(model_b2, b_long2, a_long2, fork_height + 1)
-      assert_model(node.cs, model_a3, all_ops ++ ops_of(a_ext2), "seed #{seed}: A'' active")
-
-      # Every active block above the fork reconstructs byte-exactly, and the
-      # abandoned branches' blocks are not on the chain.
+      # Every active block reconstructs byte-exactly, and the abandoned
+      # branch's blocks are not on the chain.
       State.with_archive(node.cs, fn a ->
-        active = Enum.take(base, 120) ++ a_long2
-
-        for {b, h} <- Enum.with_index(active, 1) do
-          assert Archive.read_block(a, Archive.id_at(a, h)) == b.raw,
-                 "seed #{seed}: block #{h} bytes"
+        for {b, h} <- Enum.with_index(below_fork ++ active.blocks, 1) do
+          assert Archive.read_block(a, Archive.id_at(a, h)) == b.raw, "block #{h} bytes"
         end
 
-        for b <- Enum.take(b_long2, 3) do
+        for b <- abandoned.blocks do
           id = Archive.block_id(a, b.header.hash)
-
-          assert id == nil or not Archive.on_chain?(a, id),
-                 "seed #{seed}: abandoned branch block on chain"
+          assert id == nil or not Archive.on_chain?(a, id), "abandoned branch block on chain"
         end
       end)
 
       stop(node)
     end
   end
+
+  defp crash_and_restart(node, run, opts) do
+    ref = Process.monitor(node.cs)
+    Process.unlink(node.cs)
+    Process.exit(node.cs, :kill)
+    assert_receive {:DOWN, ^ref, _, _, _}, 5_000
+    GenServer.stop(node.hs)
+    KV.close(node.kv)
+    start(run, "n", opts)
+  end
+
+  defp spent(blocks),
+    do:
+      MapSet.new(
+        for b <- blocks, tx <- tl(b.txs), i <- tx.inputs, do: {i.prev_hash, i.prev_index}
+      )
 
   defp ops_of(blocks),
     do: for(b <- blocks, tx <- b.txs, v <- 0..(length(tx.outputs) - 1), do: {tx.txid, v})

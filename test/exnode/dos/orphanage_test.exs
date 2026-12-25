@@ -162,22 +162,37 @@ defmodule Exnode.DoS.OrphanageTest do
       }
     end)
 
-    {us_acc, :ok} = :timer.tc(fn -> TxRelay.received_tx(r, peer(r), unrelated) end)
+    sender = peer(r)
+    # Collect the setup's garbage now, not in the middle of a measurement.
+    :erlang.garbage_collect(r)
+    accepted = reductions(r, fn -> :ok = TxRelay.received_tx(r, sender, unrelated) end)
 
     # First send puts `parent` in the reconsiderable filter; resends go to try_1p1c.
     :ok = TxRelay.received_tx(r, attacker, parent)
 
-    {us_re, _} =
-      :timer.tc(fn -> for _ <- 1..10, do: :ok = TxRelay.received_tx(r, attacker, parent) end)
+    resent =
+      reductions(r, fn ->
+        for _ <- 1..10, do: :ok = TxRelay.received_tx(r, attacker, parent)
+      end)
 
     IO.puts(
-      "orphan lookup, 1000 orphans x 400 inputs: one accepted tx #{div(us_acc, 1000)} ms in TxRelay; one resent ~#{byte_size(parent.raw)}-byte reconsiderable tx #{div(us_re, 10_000)} ms"
+      "orphan lookup, 1000 orphans x 400 inputs: one accepted tx #{accepted} reductions in TxRelay; 10 resent ~#{byte_size(parent.raw)}-byte reconsiderable txs #{resent}"
     )
 
     assert length(TxRelay.orphans(r)) == 1_000
-    # Was 24-58 ms with the full scan.
-    assert us_acc < 5_000
-    assert us_re < 10 * 5_000
+    # Work done, not time, so a slow machine cannot fail this. Looking at every
+    # orphan input costs at least one reduction each (measured: 1.2M per scan).
+    inputs = 1_000 * 400
+    assert accepted < inputs
+    assert resent < inputs
+  end
+
+  # The reductions `pid` spends while `fun` runs.
+  defp reductions(pid, fun) do
+    {:reductions, before} = Process.info(pid, :reductions)
+    fun.()
+    {:reductions, now} = Process.info(pid, :reductions)
+    now - before
   end
 
   test "the parent index stays in step with the orphanage" do
