@@ -16,7 +16,6 @@ defmodule Exnode.Functional.TxRequestTest do
 
     # Inbound: not preferred, so the request waits (Core NONPREF_PEER_TX_DELAY).
     deliver(peer, {:inv, [%{type: :tx, hash: hash}]})
-    sync(peer)
 
     rpc!(net.a, "setmocktime", [@t0 + 1])
     tick(net)

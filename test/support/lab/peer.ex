@@ -5,9 +5,10 @@ defmodule Exnode.Lab.Peer do
   from its chain (`Exnode.Lab.Chain`). Misbehaviour is an option
   (`:withhold`), not a hand-written loop.
 
-  What the node sent is kept in order, with a cursor: `Exnode.Lab.assert_sent/3`
+  What the node sent is kept in order, with a cursor: `Exnode.Lab.assert_sent/2`
   moves it past the message it found, `Exnode.Lab.refute_sent/2` looks at
-  everything after it. Waiting is on events, never by polling.
+  everything after it. Nothing here waits: a scenario's steps end with
+  everything idle (`Exnode.Lab.settle/1`), so what is not in yet is not coming.
   """
   use GenServer, restart: :temporary
 
@@ -18,39 +19,34 @@ defmodule Exnode.Lab.Peer do
   @magic Exnode.ChainParams.get(:regtest).magic
   @max_announced Message.max_headers_results()
 
-  defstruct [:pid, :name]
+  defstruct [:pid, :name, :lab]
 
   # --- API (scenarios use the functions of Exnode.Lab) -------------------------
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
-  @doc "Waits for the handshake to complete."
-  def await_ready(peer, timeout), do: call(peer, {:wait, :ready, timeout})
+  @doc "Whether the handshake is complete."
+  def ready?(peer), do: call(peer, :ready?)
 
   @doc "Sends `msgs` (one or a list) in one write."
   def deliver(peer, msgs), do: call(peer, {:deliver, List.wrap(msgs)})
 
-  @doc "Waits for a message for which `fun` is true; the cursor moves past it."
-  def await_message(peer, fun, timeout), do: call(peer, {:wait, {:message, fun}, timeout})
-
   @doc """
-  Pings the node and returns, once the pong is in, the messages after the
-  cursor that came before it. `:take` moves the cursor past them, `:keep`
-  leaves it.
+  The first message after the cursor for which `fun` is true; the cursor moves
+  past it. `{:error, unread}`: none, and the cursor stays.
   """
-  def barrier(peer, mode, timeout) when mode in [:take, :keep] do
-    nonce = System.unique_integer([:positive])
-    call(peer, {:barrier, nonce, mode, timeout})
-  end
+  def find(peer, fun), do: call(peer, {:find, fun})
 
-  @doc "Waits for the connection to end. `{:ok, reason}`: the node's reason."
-  def await_disconnect(peer, timeout), do: call(peer, {:wait, :disconnect, timeout})
+  @doc "The messages after the cursor, which moves past them."
+  def take(peer), do: call(peer, :take)
 
-  @doc "Sends `{ref, hash}` to the caller for each of `hashes` served, now or later."
-  def subscribe_served(peer, hashes, ref),
-    do: call(peer, {:subscribe_served, MapSet.new(hashes), ref})
+  @doc "Hashes of the blocks it sent when asked."
+  def served(peer), do: call(peer, :served)
 
-  defp call(%__MODULE__{pid: pid}, request), do: GenServer.call(pid, request, :infinity)
+  @doc "The node's reason for ending the connection, nil while it is open."
+  def ended(peer), do: call(peer, :ended)
+
+  defp call(%__MODULE__{pid: pid}, request), do: GenServer.call(pid, request)
 
   # --- Server ------------------------------------------------------------------
 
@@ -72,8 +68,6 @@ defmodule Exnode.Lab.Peer do
       # Messages after the cursor, newest first.
       inbox: [],
       served: MapSet.new(),
-      subscribers: [],
-      waiters: [],
       node_ref: nil,
       ready: false,
       # nil | :unknown (closed before we could watch the node's side) | reason
@@ -89,21 +83,21 @@ defmodule Exnode.Lab.Peer do
   @impl true
   def handle_call({:deliver, msgs}, _from, st), do: {:reply, :ok, push(st, msgs)}
 
-  def handle_call({:wait, what, timeout}, from, st), do: {:noreply, wait(st, what, timeout, from)}
-
-  def handle_call({:barrier, nonce, mode, timeout}, from, st) do
-    st = push(st, [{:ping, nonce}])
-    {:noreply, wait(st, {:barrier, nonce, mode}, timeout, from)}
+  def handle_call({:find, fun}, _from, st) do
+    case Enum.split_while(Enum.reverse(st.inbox), &(not fun.(&1))) do
+      {_, [msg | rest]} -> {:reply, {:ok, msg}, %{st | inbox: Enum.reverse(rest)}}
+      {unread, []} -> {:reply, {:error, unread}, st}
+    end
   end
 
-  def handle_call({:subscribe_served, hashes, ref}, {pid, _}, st) do
-    for hash <- MapSet.intersection(hashes, st.served), do: send(pid, {ref, hash})
-    {:reply, :ok, %{st | subscribers: [{pid, ref, hashes} | st.subscribers]}}
-  end
+  def handle_call(:take, _from, st), do: {:reply, Enum.reverse(st.inbox), %{st | inbox: []}}
+  def handle_call(:ready?, _from, st), do: {:reply, st.ready, st}
+  def handle_call(:served, _from, st), do: {:reply, st.served, st}
+  def handle_call(:ended, _from, st), do: {:reply, st.ended, st}
 
   @impl true
   def handle_info({:tcp, sock, data}, %{sock: sock} = st),
-    do: {:noreply, %{st | buf: st.buf <> data} |> read() |> settle_waiters()}
+    do: {:noreply, read(%{st | buf: st.buf <> data})}
 
   # The node's reason follows in its :DOWN message, if we watch it.
   def handle_info({closed, sock}, %{sock: sock} = st) when closed == :tcp_closed,
@@ -114,12 +108,6 @@ defmodule Exnode.Lab.Peer do
   def handle_info({:DOWN, ref, :process, _, reason}, %{node_ref: ref} = st) do
     reason = with {:shutdown, why} <- reason, do: why
     {:noreply, ended(st, reason)}
-  end
-
-  def handle_info({:wait_timeout, ref}, st) do
-    {expired, waiters} = Enum.split_with(st.waiters, &(&1.ref == ref))
-    for w <- expired, do: GenServer.reply(w.from, {:error, :timeout, seen(st)})
-    {:noreply, %{st | waiters: waiters}}
   end
 
   # --- Protocol ----------------------------------------------------------------
@@ -173,18 +161,10 @@ defmodule Exnode.Lab.Peer do
           do: block
 
     st = push(st, Enum.map(blocks, &{:block, &1.raw}))
-    Enum.reduce(blocks, st, &served(&2, &1.header.hash))
+    %{st | served: Enum.into(blocks, st.served, & &1.header.hash)}
   end
 
   defp react(st, _msg), do: st
-
-  defp served(st, hash) do
-    for {pid, ref, hashes} <- st.subscribers,
-        MapSet.member?(hashes, hash),
-        do: send(pid, {ref, hash})
-
-    %{st | served: MapSet.put(st.served, hash)}
-  end
 
   defp push(st, []), do: st
 
@@ -197,59 +177,6 @@ defmodule Exnode.Lab.Peer do
 
   defp ended(st, reason) do
     Timeline.add(st.timeline, st.name, {:disconnected, reason})
-    settle_waiters(%{st | ended: reason})
+    %{st | ended: reason}
   end
-
-  # --- Waiting -----------------------------------------------------------------
-
-  defp wait(st, what, timeout, from) do
-    ref = make_ref()
-    timer = Process.send_after(self(), {:wait_timeout, ref}, timeout)
-    waiter = %{ref: ref, what: what, from: from, timer: timer}
-    settle_waiters(%{st | waiters: st.waiters ++ [waiter]})
-  end
-
-  defp settle_waiters(st) do
-    Enum.reduce(st.waiters, %{st | waiters: []}, fn w, st ->
-      case check(w.what, st) do
-        {:done, reply, st} ->
-          Process.cancel_timer(w.timer)
-          GenServer.reply(w.from, reply)
-          st
-
-        :wait ->
-          %{st | waiters: st.waiters ++ [w]}
-      end
-    end)
-  end
-
-  defp check(:ready, %{ready: true} = st), do: {:done, :ok, st}
-
-  defp check(:disconnect, %{ended: reason} = st) when reason != nil,
-    do: {:done, {:ok, reason}, st}
-
-  defp check({:message, fun}, st) do
-    case Enum.split_while(Enum.reverse(st.inbox), &(not fun.(&1))) do
-      {_, [msg | rest]} -> {:done, {:ok, msg}, %{st | inbox: Enum.reverse(rest)}}
-      {_, []} -> check_ended(st)
-    end
-  end
-
-  defp check({:barrier, nonce, mode}, st) do
-    case Enum.split_while(Enum.reverse(st.inbox), &(&1 != {:pong, nonce})) do
-      {before, [_pong | rest]} ->
-        inbox = if mode == :take, do: rest, else: before ++ rest
-        {:done, {:ok, before}, %{st | inbox: Enum.reverse(inbox)}}
-
-      {_, []} ->
-        check_ended(st)
-    end
-  end
-
-  defp check(_, st), do: check_ended(st)
-
-  defp check_ended(%{ended: nil}), do: :wait
-  defp check_ended(st), do: {:done, {:error, {:disconnected, st.ended}, seen(st)}, st}
-
-  defp seen(st), do: st.inbox |> Enum.reverse() |> Enum.map(&Timeline.describe/1)
 end

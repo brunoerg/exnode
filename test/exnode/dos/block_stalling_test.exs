@@ -24,7 +24,7 @@ defmodule Exnode.DoS.BlockStallingTest do
     assert_sent(bad, {:getdata, [%{hash: ^hash} | _]})
 
     good = peer(net.a, name: "good", chain: chain)
-    await_served([bad, good], Chain.slice(chain, 2..@window))
+    assert_served([bad, good], Chain.slice(chain, 2..@window))
     assert rpc!(net.a, "getblockcount") == 0
     refute_sent(good, {:getdata, [%{hash: ^hash} | _]})
 
