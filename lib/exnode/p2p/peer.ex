@@ -829,7 +829,7 @@ defmodule Exnode.P2P.Peer do
     do: wrap_ready(state, HeadersHandler.process_headers_message(data, headers))
 
   defp handle_msg({:ready, _} = state, {:getheaders, gh}, data) do
-    if Map.get(data.node, :serve_headers, true) and not initial_block_download?(data),
+    if Map.get(data.node, :serve_headers, true),
       do: wrap_ready(state, Serving.serve_getheaders(data, gh)),
       else: {:ok, state, data}
   end

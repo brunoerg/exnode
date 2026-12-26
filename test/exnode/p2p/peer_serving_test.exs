@@ -10,7 +10,9 @@ defmodule Exnode.P2P.PeerServingTest do
   * getblocktxn: the txs of a recent block, the whole block when it is
     10 or more deep, nothing for an unknown block, misbehaviour for an
     index past the block's txs;
-  * getheaders with a locator over 101 entries disconnects;
+  * getheaders with a locator over 101 entries disconnects; during IBD it is
+    answered like any other, but with an empty headers message while the
+    active chain has less than the minimum chain work;
   * BIP157: a filter type other than basic, a start above the stop
     height, or too wide a range disconnects; a range the index has not
     reached gets no answer; getcfheaders from height 0 has an all-zero
@@ -44,14 +46,17 @@ defmodule Exnode.P2P.PeerServingTest do
 
   # A peer the node dialed, serving with `services` (default NETWORK |
   # WITNESS | COMPACT_FILTERS), its clock just after `tip_time` (not in IBD).
-  defp peer(n, tip_time, services \\ 9 ||| Message.service(:compact_filters)) do
+  defp peer(n, tip_time, services \\ 9 ||| Message.service(:compact_filters), opts \\ []) do
     clock = Clock.new()
     Clock.set(clock, tip_time + 10)
 
     {pid, sock, ref} =
-      FakePeer.connect_from(n,
-        node: %{clock: clock, tick_ms: nil, filter_index: n.filter_index, services: services},
-        monitor: true
+      FakePeer.connect_from(
+        n,
+        [
+          node: %{clock: clock, tick_ms: nil, filter_index: n.filter_index, services: services},
+          monitor: true
+        ] ++ opts
       )
 
     wait_until(fn -> match?({{:ready, _}, _}, :sys.get_state(pid)) end)
@@ -191,6 +196,28 @@ defmodule Exnode.P2P.PeerServingTest do
 
     :ok = :gen_tcp.send(sock3, Frame.encode(@p.magic, "getblocks", pl))
     assert_stopped(ref3, :locator_too_large)
+  end
+
+  test "getheaders is answered during IBD", %{n: n, bs: bs} do
+    {_pid, sock, _ref} = peer(n, tip_time(bs) + 48 * 3600)
+    req = {:getheaders, %{locator: [@p.genesis_hash], hash_stop: <<0::256>>}}
+    :ok = FakePeer.send_msgs(sock, req)
+
+    assert [hs] = for({:headers, hs} <- before_pong(sock), do: hs)
+    assert Enum.map(hs, & &1.hash) == Enum.map(bs, & &1.header.hash)
+  end
+
+  test "getheaders below the minimum chain work: an empty headers message", %{n: n, bs: bs} do
+    work = Headers.best_header(n.headers).chain_work
+    req = {:getheaders, %{locator: [@p.genesis_hash], hash_stop: <<0::256>>}}
+
+    for {min_work, count} <- [{work + 1, 0}, {work, length(bs)}] do
+      params = %{@p | minimum_chain_work: min_work}
+      {_pid, sock, _ref} = peer(n, tip_time(bs), 9, params: params)
+      :ok = FakePeer.send_msgs(sock, req)
+      assert [hs] = for({:headers, hs} <- before_pong(sock), do: hs)
+      assert length(hs) == count
+    end
   end
 
   test "getheaders with the active tip off the best-header chain: the active chain", %{
