@@ -446,7 +446,7 @@ defmodule Exnode.P2P.Connman do
 
   @impl true
   def handle_info(:tick, st) do
-    Process.send_after(self(), :tick, @tick_ms)
+    Clock.schedule_tick(st.clock, @tick_ms)
     {:noreply, tick(st)}
   end
 

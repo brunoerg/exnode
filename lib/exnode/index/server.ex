@@ -8,6 +8,7 @@ defmodule Exnode.Index.Server do
   require Logger
 
   alias Exnode.Chain.State, as: ChainState
+  alias Exnode.Clock
   alias Exnode.Index.Follower
   alias Exnode.Node.Runtime
   alias Exnode.Store.{Guard, KV, Snapshot}
@@ -47,6 +48,7 @@ defmodule Exnode.Index.Server do
       store_dir: store_dir,
       snapshots: snapshots?,
       chain_state: Keyword.fetch!(opts, :chain_state),
+      clock: Keyword.get(opts, :clock),
       waiters: [],
       dirty_since_snap: false,
       last_snap_ms: System.monotonic_time(:millisecond)
@@ -95,6 +97,18 @@ defmodule Exnode.Index.Server do
       %{st | dirty_since_snap: false, last_snap_ms: now}
     else
       st
+    end
+  end
+
+  @doc "Queues the pass after one that ended with `result`: at once if there is more to do."
+  def schedule_next(_st, :more, _ms), do: send(self(), :tick)
+  def schedule_next(st, _result, ms), do: Clock.schedule_tick(st.clock, ms)
+
+  @doc "Runs `pass` (`st -> {result, st}`) until nothing is left, for `Exnode.Clock.tick/2`."
+  def run_all(st, pass) do
+    case pass.(st) do
+      {:more, st} -> run_all(st, pass)
+      {_done, st} -> st
     end
   end
 

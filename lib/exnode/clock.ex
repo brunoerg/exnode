@@ -24,17 +24,38 @@ defmodule Exnode.Clock do
     `{Exnode.Clock, :tick, from, ref}` by running its tick and calling
     `ticked/1`.
 
+  A clock made with `manual_ticks: true` stops the components' own timers for
+  periodic work (`schedule_tick/3`): it runs only on `tick/2`, so a test
+  decides when, and a node with nothing to do stays idle.
+
   A `nil` clock is the system clock.
   """
 
-  defstruct [:ref]
+  defstruct [:ref, manual_ticks: false]
 
-  @type t :: %__MODULE__{ref: :atomics.atomics_ref()} | nil
+  @type t :: %__MODULE__{ref: :atomics.atomics_ref(), manual_ticks: boolean()} | nil
 
   # Slot 1: the mock unix time in seconds (0: none). Slot 2: the frozen
   # monotonic time in milliseconds, when slot 3 is 1.
-  @doc "A clock on the system time."
-  def new, do: %__MODULE__{ref: :atomics.new(3, signed: true)}
+  @doc "A clock on the system time. `manual_ticks: true`: see the moduledoc."
+  def new(opts \\ []),
+    do: %__MODULE__{
+      ref: :atomics.new(3, signed: true),
+      manual_ticks: Keyword.get(opts, :manual_ticks, false)
+    }
+
+  @doc "Whether periodic work runs only on `tick/2`."
+  def manual_ticks?(%__MODULE__{manual_ticks: manual}), do: manual
+  def manual_ticks?(nil), do: false
+
+  @doc """
+  Sends `msg` to the caller in `ms` milliseconds of real time, for its next
+  periodic work; does nothing on a clock with manual ticks.
+  """
+  def schedule_tick(clock, ms, msg \\ :tick) do
+    if not manual_ticks?(clock), do: Process.send_after(self(), msg, ms)
+    :ok
+  end
 
   @doc "Unix seconds: the mock time if one is set."
   def now(nil), do: System.os_time(:second)
