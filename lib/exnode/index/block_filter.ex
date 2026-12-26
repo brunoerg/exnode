@@ -18,7 +18,7 @@ defmodule Exnode.Index.BlockFilter do
   """
   use GenServer
 
-  alias Exnode.{Archive, BlockFilter, StorageError}
+  alias Exnode.{Archive, BlockFilter, Clock, StorageError}
   alias Exnode.Index.{Follower, Server}
   alias Exnode.Node.Runtime
   alias Exnode.Store.KV
@@ -94,6 +94,21 @@ defmodule Exnode.Index.BlockFilter do
 
   @impl true
   def handle_info(:tick, st) do
+    {result, st} = pass(st)
+    Server.schedule_next(st, result, @tick_ms)
+    {:noreply, st}
+  end
+
+  def handle_info({Clock, :tick, from, ref}, st) do
+    st = Server.run_all(st, &pass/1)
+    Clock.ticked({from, ref})
+    {:noreply, st}
+  end
+
+  def handle_info({:EXIT, _pid, reason}, st), do: Server.handle_exit(reason, st)
+
+  # Indexes up to the chain state's tip, or one batch of it (`:more`).
+  defp pass(st) do
     tip_before = Follower.tip(st.kv, @cf)
 
     result =
@@ -121,11 +136,8 @@ defmodule Exnode.Index.BlockFilter do
         lookup(st.kv, h) != :not_found and GenServer.reply(from, :ok) == :ok
       end)
 
-    Process.send_after(self(), :tick, if(result == :more, do: 0, else: @tick_ms))
-    {:noreply, %{st | waiters: waiters}}
+    {result, %{st | waiters: waiters}}
   end
-
-  def handle_info({:EXIT, _pid, reason}, st), do: Server.handle_exit(reason, st)
 
   @impl true
   def terminate(reason, st), do: Server.terminate_store("filter index", @cf, reason, st)
