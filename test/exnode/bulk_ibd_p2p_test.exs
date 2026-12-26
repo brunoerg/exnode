@@ -13,7 +13,7 @@ defmodule Exnode.BulkIBD.P2PTest do
   """
   use Exnode.NodeCase
 
-  alias Exnode.{Archive, BulkIBD, ChainParams, Clock, Node}
+  alias Exnode.{Archive, BulkIBD, ChainParams, Node}
   alias Exnode.BulkIBD.P2P, as: BulkP2P
   alias Exnode.Chain.{Headers, Provenance, State}
   alias Exnode.Replay.Seed
@@ -23,10 +23,6 @@ defmodule Exnode.BulkIBD.P2PTest do
 
   defp start_seeder(datadir, chain, blocks) do
     tip = List.last(blocks)
-    clock = Clock.new()
-    # Set seeder clock near tip timestamp so seeder exits IBD and answers `getheaders`.
-    Clock.set(clock, tip.header.time + 60)
-
     name = :"BulkSeeder_#{System.unique_integer([:positive])}"
 
     {:ok, _sup} =
@@ -36,7 +32,6 @@ defmodule Exnode.BulkIBD.P2PTest do
         datadir: datadir,
         connect: [],
         listen: 0,
-        clock: clock,
         assume_valid: "0",
         snapshots: false
       )
@@ -52,7 +47,7 @@ defmodule Exnode.BulkIBD.P2PTest do
 
     wait_until(fn -> State.tip(n.chain_state).hash == tip.header.hash end, 20_000)
     :ok = State.commit_now(n.chain_state)
-    {name, Node.listen_port(name), clock}
+    {name, Node.listen_port(name)}
   end
 
   defp build_segwit_chain(genesis_header, count) do
@@ -140,7 +135,7 @@ defmodule Exnode.BulkIBD.P2PTest do
     tip130 = List.last(blocks)
 
     seeder_data = Path.join(dir, "seeder")
-    {seeder_name, seeder_port, _sclock} = start_seeder(seeder_data, :regtest, blocks)
+    {seeder_name, seeder_port} = start_seeder(seeder_data, :regtest, blocks)
 
     client_data = Path.join(dir, "client")
     client_chain_dir = Path.join(client_data, "regtest")
@@ -266,7 +261,7 @@ defmodule Exnode.BulkIBD.P2PTest do
     tip120 = List.last(blocks)
 
     seeder_data = Path.join(dir, "sw_seeder")
-    {seeder_name, seeder_port, _sclock} = start_seeder(seeder_data, :regtest, blocks)
+    {seeder_name, seeder_port} = start_seeder(seeder_data, :regtest, blocks)
 
     client_data = Path.join(dir, "sw_client")
     client_chain_dir = Path.join(client_data, "regtest")
