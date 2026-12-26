@@ -714,7 +714,7 @@ defmodule Exnode.P2P.Peer do
       do: Registry.unregister(data.node.local_nonces, data.handshake.local_nonce)
 
     view = data.node[:chain_state] && ChainState.view(data.node.chain_state)
-    announced = if view, do: ChainState.view_tip(view).hash, else: nil
+    announced = if view, do: Serving.served_tip(view).hash, else: nil
 
     proto = %Proto{
       next_ping_at: t,
