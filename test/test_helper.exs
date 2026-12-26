@@ -13,3 +13,4 @@ exclude =
 Mix.ensure_application!(:inets)
 
 ExUnit.start(exclude: exclude)
+Exnode.Lab.Coverage.start()

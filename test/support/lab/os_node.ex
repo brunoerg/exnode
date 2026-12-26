@@ -26,7 +26,7 @@ defmodule Exnode.Lab.OsNode do
 
   @doc """
   Starts the OS process. `opts`: `:connect` (`[{host, port}]`), `:v2`
-  (default true), `:args` (more arguments, as given).
+  (default true), `:filters` (default false), `:args` (more arguments, as given).
   """
   def launch(pid, opts), do: GenServer.call(pid, {:launch, opts})
 
@@ -139,6 +139,7 @@ defmodule Exnode.Lab.OsNode do
       "-fixedseeds=0",
       "-discover=0",
       "-listenonion=0",
+      "-natpmp=0",
       "-debug=net",
       "-debug=mempool",
       "-printtoconsole=1"
@@ -148,6 +149,7 @@ defmodule Exnode.Lab.OsNode do
         targets -> for {host, port} <- targets, do: "-connect=#{host}:#{port}"
       end ++
       if(Keyword.get(opts, :v2, true), do: [], else: ["-v2transport=0"]) ++
+      if(opts[:filters], do: ["-blockfilterindex=1", "-peerblockfilters=1"], else: []) ++
       Keyword.get(opts, :args, [])
   end
 
@@ -179,6 +181,7 @@ defmodule Exnode.Lab.OsNode do
             Enum.flat_map(targets, fn {host, port} -> ["--connect", "#{host}:#{port}"] end)
         end ++
         if(Keyword.get(opts, :v2, true), do: [], else: ["--no-v2transport"]) ++
+        if(opts[:filters], do: ["--peerblockfilters"], else: []) ++
         Keyword.get(opts, :args, [])
     )
   end
