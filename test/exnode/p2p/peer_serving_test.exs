@@ -16,7 +16,9 @@ defmodule Exnode.P2P.PeerServingTest do
   * BIP157: a filter type other than basic, a start above the stop
     height, or too wide a range disconnects; a range the index has not
     reached gets no answer; getcfheaders from height 0 has an all-zero
-    previous header.
+    previous header;
+  * getheaders without a locator gets the header of the stop block alone, or
+    no answer; mempool and the bloom filter messages (BIP37) disconnect.
   """
   use Exnode.NodeCase
   import Bitwise
@@ -329,6 +331,36 @@ defmodule Exnode.P2P.PeerServingTest do
       {151, hashes} = Exnode.Codec.CompactSize.decode(rest)
       assert prev == <<0::256>>
       assert byte_size(hashes) == 151 * 32
+    end
+  end
+
+  test "getheaders without a locator: the header of the stop block, if on the active chain", %{
+    n: n,
+    bs: bs
+  } do
+    # Known, but off the active chain.
+    fork = BB.next_header(Enum.at(bs, 99).header)
+    Headers.process_headers(n.headers, [fork])
+    {_pid, sock, _ref} = peer(n, tip_time(bs))
+
+    for {stop, answer} <- [
+          {Enum.at(bs, 49).header.hash, [[Enum.at(bs, 49).header.hash]]},
+          {@p.genesis_hash, [[@p.genesis_hash]]},
+          {fork.hash, []},
+          {<<1::256>>, []},
+          {<<0::256>>, []}
+        ] do
+      :ok = FakePeer.send_msgs(sock, {:getheaders, %{locator: [], hash_stop: stop}})
+      got = for {:headers, hs} <- before_pong(sock), do: Enum.map(hs, & &1.hash)
+      assert got == answer
+    end
+  end
+
+  test "BIP37 messages disconnect: NODE_BLOOM is not offered", %{n: n, bs: bs} do
+    for cmd <- ~w(mempool filterload filteradd filterclear) do
+      {_pid, sock, ref} = peer(n, tip_time(bs))
+      :ok = :gen_tcp.send(sock, Frame.encode(@p.magic, cmd, <<>>))
+      assert_stopped(ref, :bloom_not_offered)
     end
   end
 end
