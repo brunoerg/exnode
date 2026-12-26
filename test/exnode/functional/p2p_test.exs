@@ -40,9 +40,7 @@ defmodule Exnode.Functional.P2PTest do
     assert_sent(peer, {:headers, []})
   end
 
-  matrix "getheaders without a locator: the header of the stop block", [:a],
-    # It answers with the headers from the first block on.
-    differs: "was not sent {:headers, [%{hash: ^hash}]}" do
+  matrix "getheaders without a locator: the header of the stop block", [:a] do
     chain = synced(net, 4)
     peer = peer(net.a)
     hash = Chain.at(chain, 3).header.hash
@@ -180,12 +178,12 @@ defmodule Exnode.Functional.P2PTest do
     assert_disconnected(peer)
   end
 
-  matrix "a peer asking for the mempool, not offered (NODE_BLOOM), is dropped", [:a],
-    # It ignores the message.
-    differs: "is still connected" do
-    peer = peer(net.a)
-    deliver(peer, :mempool)
-    assert_disconnected(peer)
+  matrix "a peer asking for the mempool or setting a bloom filter is dropped: not offered", [:a] do
+    for msg <- [:mempool, :filterload] do
+      peer = peer(net.a)
+      deliver(peer, msg)
+      assert_disconnected(peer)
+    end
   end
 
   scenario "a tx paying less than a peer's feefilter is not announced to it",
