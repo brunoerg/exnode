@@ -11,7 +11,7 @@ defmodule Exnode.Chain.CommitCadenceTest do
   """
   use ExUnit.Case, async: true
 
-  alias Exnode.Archive
+  alias Exnode.{Archive, Clock}
   alias Exnode.ChainParams
   alias Exnode.Chain.{Headers, State}
   alias Exnode.Codec.Block
@@ -118,6 +118,17 @@ defmodule Exnode.Chain.CommitCadenceTest do
 
   test "a tip with as much work as the best header is committed at once", %{tmp_dir: dir} do
     cs = equal_branches(dir, batch_ms: 3_600_000)
+    assert committed(cs) == 100
+  end
+
+  test "the batch's age is by the node's clock", %{tmp_dir: dir} do
+    clock = Clock.new(manual_ticks: true)
+    Clock.advance(clock, 0)
+    cs = equal_branches(dir, clock: clock, batch_ms: 5_000, commit_at_tip: false)
+    Clock.tick(cs)
+    assert committed(cs) == 99
+    Clock.advance(clock, 5)
+    Clock.tick(cs)
     assert committed(cs) == 100
   end
 

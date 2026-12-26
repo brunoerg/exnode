@@ -204,9 +204,11 @@ defmodule Exnode.Lab do
     ExUnit.Callbacks.on_exit(fn -> Timeline.stop(timeline) end)
 
     # Nodes and peers: what `settle/1` waits for.
+    id = make_ref()
+
     lab =
       ExUnit.Callbacks.start_supervised!(
-        Supervisor.child_spec({DynamicSupervisor, strategy: :one_for_one}, id: make_ref())
+        Supervisor.child_spec({DynamicSupervisor, strategy: :one_for_one}, id: id)
       )
 
     shared = %{lab: lab, clock: clock, timeline: timeline, real_time: real_time}
@@ -221,10 +223,10 @@ defmodule Exnode.Lab do
 
       net = nodes |> Map.merge(shared) |> Map.put(:nodes, Map.values(nodes))
       settle(net)
-      before = processes(nodes)
+      Process.put({__MODULE__, lab}, processes(nodes))
       fun.(net)
       settle(net)
-      final_checks(nodes, before, timeline, opts)
+      final_checks(nodes, Process.get({__MODULE__, lab}), timeline, opts)
     catch
       kind, reason ->
         path = Path.join(ctx.tmp_dir, "timeline.log")
@@ -237,6 +239,8 @@ defmodule Exnode.Lab do
     after
       # Before the nodes stop: they log, and the table goes with this process.
       Timeline.stop(timeline)
+      # Now and not with the test, which may have many nets (Exnode.Lab.Random).
+      ExUnit.Callbacks.stop_supervised(id)
     end
   end
 
@@ -246,6 +250,7 @@ defmodule Exnode.Lab do
   end
 
   defp start_node(%{kind: :exnode} = node, opts) do
+    node = Map.put(node, :opts, opts)
     {v2, opts} = Keyword.pop(opts, :v2, true)
     {connect, opts} = Keyword.pop(opts, :connect, [])
     {filters, opts} = Keyword.pop(opts, :filters, false)
@@ -357,6 +362,33 @@ defmodule Exnode.Lab do
         advance(net, seconds: 1)
         await(net, what, fun, seconds - 1, deadline)
     end
+  end
+
+  @doc """
+  Stops a node in order and starts it again on the same data. Returns the net
+  with the new node, which listens elsewhere: the old `net` is of no use then.
+  """
+  def restart(net, label) do
+    net = restart_node(net, label, net[label])
+    settle(net)
+    net
+  end
+
+  defp restart_node(net, label, %{kind: :exnode} = node) do
+    :ok = DynamicSupervisor.terminate_child(net.lab, Process.whereis(node.name))
+    new = start_node(node, node.opts)
+    # The restart is meant: the final check is not to take it for a crash.
+    known = Process.get({__MODULE__, net.lab})
+    Process.put({__MODULE__, net.lab}, Map.merge(known, processes(%{label => new})))
+    others = Enum.reject(net.nodes, &(&1.label == label))
+    %{net | label => new, nodes: others ++ [new]}
+  end
+
+  defp restart_node(net, label, node) do
+    code = stop(node)
+    if code != 0, do: ExUnit.Assertions.flunk("#{label} exited with #{code}")
+    start(node)
+    net
   end
 
   # --- Nodes that are OS processes ---------------------------------------------
