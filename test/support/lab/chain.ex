@@ -8,31 +8,48 @@ defmodule Exnode.Lab.Chain do
       a = Chain.mine(base, 1)
       b = base |> Chain.fork(8, "b") |> Chain.mine(4)
 
-  The same calls build the same blocks, byte for byte.
+  The same calls build the same blocks, byte for byte. Coinbases pay to
+  P2WSH(OP_TRUE), which anyone can spend (`Exnode.Test.Coins`).
   """
   alias Exnode.ChainParams
   alias Exnode.Codec.{Block, Header}
-  alias Exnode.Test.{BlockBuilder, ScriptAsm}
+  alias Exnode.Test.{BlockBuilder, Coins, ScriptAsm}
   alias Exnode.Validation.Connect
 
   @params ChainParams.get(:regtest)
   @max_headers Exnode.P2P.Message.max_headers_results()
 
-  defstruct height: 0, blocks: %{}, heights: %{}, branch: ""
+  defstruct height: 0, blocks: %{}, heights: %{}, branch: "", time: nil
 
   @type t :: %__MODULE__{
           height: non_neg_integer(),
           blocks: %{pos_integer() => Block.t()},
           heights: %{binary() => pos_integer()},
-          branch: String.t()
+          branch: String.t(),
+          time: non_neg_integer() | nil
         }
 
-  @doc "The chain holding only the genesis block."
-  def new, do: %__MODULE__{}
+  @doc """
+  The chain holding only the genesis block. `time:` is the unix time of its
+  first block (default: a second after genesis). Nodes on a chain whose tip is
+  over a day old are in IBD: they announce no blocks and relay no txs.
+  """
+  def new(opts \\ []), do: %__MODULE__{time: opts[:time]}
+
+  @doc "A new chain that takes a node out of IBD: its first block is an hour old."
+  def recent, do: new(time: System.os_time(:second) - 3600)
 
   @doc "`count` more blocks, each one second after its parent and holding only a coinbase."
   def mine(%__MODULE__{} = chain, count \\ 1) when count >= 0,
-    do: Enum.reduce(1..count//1, chain, fn _, chain -> mine_one(chain) end)
+    do: Enum.reduce(1..count//1, chain, fn _, chain -> mine_one(chain, []) end)
+
+  @doc "One more block, holding `txs` (whose fees nobody claims)."
+  def mine_txs(%__MODULE__{} = chain, txs), do: mine_one(chain, txs)
+
+  @doc "The coinbase output of the block at `height`, spendable 100 blocks later."
+  def coin(%__MODULE__{} = chain, height), do: chain |> at(height) |> coinbase() |> Coins.coin()
+
+  defp coinbase(block), do: hd(block.txs)
 
   @doc """
   The chain cut back to `height`, to mine another branch from there.
@@ -87,7 +104,7 @@ defmodule Exnode.Lab.Chain do
     for h <- (from + 1)..last//1, do: at(chain, h).header
   end
 
-  defp mine_one(%__MODULE__{} = chain) do
+  defp mine_one(%__MODULE__{} = chain, txs) do
     height = chain.height + 1
     %Header{} = prev = tip(chain)
 
@@ -95,10 +112,20 @@ defmodule Exnode.Lab.Chain do
     script_sig =
       ScriptAsm.parse("#{height}") <> <<byte_size(chain.branch)>> <> chain.branch
 
-    coinbase =
-      BlockBuilder.coinbase_with(height, Connect.subsidy(height, @params), script_sig: script_sig)
+    coinbase = fn more_outputs, witness ->
+      BlockBuilder.coinbase_with(height, 0,
+        script_sig: script_sig,
+        outputs: [{Connect.subsidy(height, @params), Coins.p2wsh()} | more_outputs],
+        witness: witness
+      )
+    end
 
-    block = BlockBuilder.build(prev, [coinbase])
+    opts = if height == 1 and chain.time, do: [time: chain.time], else: []
+
+    block =
+      if txs == [],
+        do: BlockBuilder.build(prev, [coinbase.([], [])], opts),
+        else: BlockBuilder.build_segwit(prev, coinbase, txs, opts)
 
     %{
       chain

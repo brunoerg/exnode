@@ -2,7 +2,7 @@ defmodule Exnode.Lab.Peer do
   @moduledoc """
   A scripted P2P peer: a process that dials a node, completes the handshake
   and then behaves. It answers pings, and serves `getheaders` and `getdata`
-  from its chain (`Exnode.Lab.Chain`). Misbehaviour is an option
+  from its chain (`Exnode.Lab.Chain`) and txs. Misbehaviour is an option
   (`:withhold`), not a hand-written loop.
 
   What the node sent is kept in order, with a cursor: `Exnode.Lab.assert_sent/2`
@@ -14,12 +14,12 @@ defmodule Exnode.Lab.Peer do
 
   alias Exnode.Lab.{Chain, Timeline}
   alias Exnode.P2P.{Connman, Frame, Message}
-  alias Exnode.Test.FakePeer
+  alias Exnode.Test.{Coins, FakePeer}
 
   @magic Exnode.ChainParams.get(:regtest).magic
   @max_announced Message.max_headers_results()
 
-  defstruct [:pid, :name, :lab]
+  defstruct [:pid, :name, :lab, :real_time]
 
   # --- API (scenarios use the functions of Exnode.Lab) -------------------------
 
@@ -63,6 +63,7 @@ defmodule Exnode.Lab.Peer do
       name: Keyword.fetch!(opts, :name),
       timeline: Keyword.fetch!(opts, :timeline),
       chain: Keyword.get(opts, :chain),
+      txs: opts |> Keyword.get(:txs, []) |> Map.new(&{&1.txid, &1}),
       withhold: opts |> Keyword.get(:withhold, []) |> MapSet.new(& &1.header.hash),
       buf: <<>>,
       # Messages after the cursor, newest first.
@@ -134,11 +135,12 @@ defmodule Exnode.Lab.Peer do
 
   defp react(st, :verack) do
     # Inbound for the node, which registers the connection before it speaks:
-    # its process is found by our port.
+    # its process, if in this VM, is found by our port.
     pid =
-      Enum.find_value(Connman.peers(st.node.n.connman), fn {pid, info} ->
-        match?({_, port} when port == st.local_port, info.target) && pid
-      end)
+      st.node[:n] &&
+        Enum.find_value(Connman.peers(st.node.n.connman), fn {pid, info} ->
+          match?({_, port} when port == st.local_port, info.target) && pid
+        end)
 
     st = %{st | ready: true, node_ref: pid && Process.monitor(pid)}
 
@@ -153,14 +155,17 @@ defmodule Exnode.Lab.Peer do
   defp react(%{chain: %Chain{} = chain} = st, {:getheaders, %{locator: loc, hash_stop: stop}}),
     do: push(st, [{:headers, Chain.headers_after(chain, loc, stop)}])
 
-  defp react(%{chain: %Chain{} = chain} = st, {:getdata, items}) do
+  defp react(st, {:getdata, items}) do
+    txs = for %{type: :tx, hash: hash} <- items, tx = st.txs[hash], do: {:tx, Coins.raw(tx)}
+
     blocks =
       for %{type: :block, hash: hash} <- items,
+          chain = st.chain,
           not MapSet.member?(st.withhold, hash),
           block = Chain.block(chain, hash),
           do: block
 
-    st = push(st, Enum.map(blocks, &{:block, &1.raw}))
+    st = push(st, txs ++ Enum.map(blocks, &{:block, &1.raw}))
     %{st | served: Enum.into(blocks, st.served, & &1.header.hash)}
   end
 

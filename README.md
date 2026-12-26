@@ -424,7 +424,10 @@ example tests; they check state transitions and recovery as well as happy paths.
 Functional tests are written as scenarios on
 [`Exnode.Lab`](test/support/lab.ex): whole nodes, scripted peers and a clock the
 test owns, observed through P2P and RPC only. Each step returns once the nodes
-are idle, so scenarios neither sleep nor poll. A failed scenario leaves a
+are idle, so scenarios neither sleep nor poll. A node can also be bitcoind or
+exnode as an OS process; such a net runs on real time, and checks wait. A
+`matrix` runs one scenario with exnode and bitcoind in every role, bitcoind in
+all of them included, which tests the scenario itself. A failed scenario leaves a
 `timeline.log` of every message, RPC call, clock move and log event in its
 `tmp` directory.
 
