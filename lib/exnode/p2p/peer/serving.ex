@@ -12,11 +12,14 @@ defmodule Exnode.P2P.Peer.Serving do
   alias Exnode.P2P.{BlockServing, CompactBlock, Message, Peer, TxRelay}
   alias Exnode.P2P.Peer.Data
   alias Exnode.P2P.Peer.Data.Proto
+  alias Exnode.Validation.AssumeValid
 
   @max_cmpctblock_depth 5
   @max_blocktxn_depth 10
   @max_blocks_to_announce 8
   @node_network_limited_min_blocks 288
+  # Core STALE_RELAY_AGE_LIMIT.
+  @stale_relay_age_limit_s 30 * 24 * 60 * 60
   @getdata_tx_per_pass 1_000
 
   @doc """
@@ -85,7 +88,7 @@ defmodule Exnode.P2P.Peer.Serving do
       {:ok, hash, indexes} ->
         tip_h = ChainState.view_tip(ChainState.view(data.node.chain_state)).height
 
-        case active_block(data, hash) do
+        case servable_block(data, hash) do
           :notfound ->
             {:ok, data}
 
@@ -177,21 +180,33 @@ defmodule Exnode.P2P.Peer.Serving do
     HeaderIndex.lookup(idx, tip.hash)
   end
 
-  defp active_block_ref(data, hash) do
+  # A block a peer may have: one of the active chain or, for a while, one that
+  # was (Core BlockRequestAllowed). The peer may ask for blocks of the branch it
+  # was told of after a reorg here, and asks nobody else while it waits.
+  defp block_ref(data, hash) do
     reader = ChainState.view_reader(ChainState.view(data.node.chain_state))
+    idx = Headers.index(data.node.headers)
 
     with id when id != nil <- Archive.block_id(reader, hash),
-         true <- Archive.on_chain?(reader, id),
+         e when e != nil <- HeaderIndex.lookup(idx, hash),
+         true <- Archive.on_chain?(reader, id) or recent_stale?(idx, e, data.p),
          true <- not Archive.witness_pruned?(reader, id) do
-      e = HeaderIndex.lookup(Headers.index(data.node.headers), hash)
       {:ok, reader, id, e.height}
     else
       _ -> :notfound
     end
   end
 
-  defp active_block(data, hash) do
-    with {:ok, reader, id, height} <- active_block_ref(data, hash),
+  # Archived, so once connected and valid, unless it was invalidated since.
+  defp recent_stale?(idx, e, p) do
+    best = HeaderIndex.best(idx)
+
+    e.status != :failed and best.time - e.time < @stale_relay_age_limit_s and
+      AssumeValid.proof_equivalent_time(best, e, best, p) < @stale_relay_age_limit_s
+  end
+
+  defp servable_block(data, hash) do
+    with {:ok, reader, id, height} <- block_ref(data, hash),
          {:ok, {:block, raw}} <-
            cached_block(data, reader, id, hash, :witness, near_tip?(data, height)) do
       {:ok, height, raw}
@@ -270,7 +285,7 @@ defmodule Exnode.P2P.Peer.Serving do
     tip_h = ChainState.view_tip(ChainState.view(data.node.chain_state)).height
     limited = Bitwise.band(data.node.services, Message.service(:network)) == 0
 
-    case active_block_ref(data, item.hash) do
+    case block_ref(data, item.hash) do
       :notfound ->
         {:ok, Peer.push(data, {:notfound, [item]})}
 
@@ -319,7 +334,7 @@ defmodule Exnode.P2P.Peer.Serving do
         data
 
       proto.hb_requested and new != nil and length(new) == 1 ->
-        with {:ok, reader, id, _} <- active_block_ref(data, tip.hash),
+        with {:ok, reader, id, _} <- block_ref(data, tip.hash),
              {:ok, msg} <- cached_block(data, reader, id, tip.hash, :compact, true) do
           Peer.push(data, msg)
         else
