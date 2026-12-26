@@ -970,6 +970,12 @@ defmodule Exnode.P2P.Peer do
     end
   end
 
+  # Core disconnects a peer that uses BIP37 where NODE_BLOOM is not offered,
+  # and exnode never offers it.
+  defp handle_msg({:ready, _}, msg, data)
+       when msg in [:mempool, :filterload, :filteradd, :filterclear],
+       do: {:stop, {:shutdown, :bloom_not_offered}, data}
+
   defp handle_msg({:ready, _} = state, _msg, data), do: {:ok, state, data}
 
   # --- Handshake helpers -----------------------------------------------------
