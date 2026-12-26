@@ -47,6 +47,7 @@ defmodule Exnode.Chain.State do
     View
   }
 
+  alias Exnode.Clock
   alias Exnode.Codec.Block
   alias Exnode.Consensus.Pow
   alias Exnode.Crypto.Hash
@@ -93,6 +94,7 @@ defmodule Exnode.Chain.State do
     :monitor,
     :availability,
     :last_failure,
+    :clock,
     :mempool,
     :mempool_activity,
     :reorg_work,
@@ -555,6 +557,7 @@ defmodule Exnode.Chain.State do
       archive_prep: Keyword.get(opts, :archive_prep, true),
       listeners: Keyword.get(opts, :listeners, []),
       availability: :ets.new(:block_availability, [:set, :private]),
+      clock: Keyword.get(opts, :clock),
       mempool: Keyword.get(opts, :mempool),
       mempool_activity: Keyword.get(opts, :mempool_activity),
       gc_probe: gc_probe,
@@ -570,7 +573,7 @@ defmodule Exnode.Chain.State do
       |> maybe_commit()
       |> publish()
 
-    Process.send_after(self(), :commit_tick, @batch_ms)
+    Clock.schedule_tick(st.clock, @batch_ms, :commit_tick)
     {:ok, st, {:continue, :shadow_catch_up}}
   end
 
@@ -1415,8 +1418,14 @@ defmodule Exnode.Chain.State do
     do: {:noreply, elem(handle_down(st, mref, down), 1)}
 
   defp do_handle_info(:commit_tick, st) do
-    Process.send_after(self(), :commit_tick, @batch_ms)
+    Clock.schedule_tick(st.clock, @batch_ms, :commit_tick)
     {:noreply, st |> maybe_commit() |> flush_round()}
+  end
+
+  defp do_handle_info({Clock, :tick, from, ref}, st) do
+    st = st |> maybe_commit() |> flush_round()
+    Clock.ticked({from, ref})
+    {:noreply, st}
   end
 
   defp do_handle_info({:EXIT, _pid, reason}, st) do

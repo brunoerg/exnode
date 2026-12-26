@@ -2,8 +2,6 @@ defmodule Exnode.Test.Node do
   @moduledoc """
   Test helper: a whole exnode node (`Exnode.Node`) under the test's supervisor.
   """
-  import ExUnit.Callbacks, only: [start_supervised!: 1]
-
   @doc """
   Starts a regtest node in `dir` under the test supervisor (stopped when
   the test ends). Returns `%{name: prefix, n: Exnode.Node.names(prefix),
@@ -22,8 +20,11 @@ defmodule Exnode.Test.Node do
   given (`:clock`): `Exnode.Clock.advance/2` it, then `Exnode.Node.tick/1`
   the node's name, instead of sleeping. The child id is the name, so
   several nodes can run in one test (`stop_supervised(node.name)`).
+
+  With `under: pid` it is started under that DynamicSupervisor instead.
   """
   def start(dir, opts \\ []) do
+    {under, opts} = Keyword.pop(opts, :under)
     name = Keyword.get_lazy(opts, :name, fn -> unique_name() end)
 
     clock = Keyword.get_lazy(opts, :clock, &Exnode.Clock.new/0)
@@ -42,7 +43,11 @@ defmodule Exnode.Test.Node do
       )
       |> Keyword.merge(name: name, clock: clock)
 
-    start_supervised!(Supervisor.child_spec({Exnode.Node, opts}, id: name))
+    spec = Supervisor.child_spec({Exnode.Node, opts}, id: name)
+
+    if under,
+      do: {:ok, _} = DynamicSupervisor.start_child(under, spec),
+      else: ExUnit.Callbacks.start_supervised!(spec)
 
     %{
       name: name,

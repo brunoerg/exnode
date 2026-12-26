@@ -2,6 +2,9 @@ defmodule Exnode.Functional.LabTest do
   @moduledoc "The functional test framework itself (`Exnode.Lab`), above all that it fails when it should."
   use Exnode.Lab
 
+  require Logger
+
+  alias Exnode.Chain.State, as: ChainState
   alias Exnode.Lab.Timeline
 
   @regtest Exnode.ChainParams.get(:regtest)
@@ -48,6 +51,54 @@ defmodule Exnode.Functional.LabTest do
     assert_tip(net.a, longer)
   end
 
+  # An hour after genesis: out of IBD, when blocks are announced.
+  @t0 @regtest.genesis.header.time + 3600
+
+  scenario "blocks travel from node to node, and only when the clock is ticked",
+    nodes: [a: :exnode, b: :exnode, c: :exnode],
+    time: @t0 do
+    for {from, to} <- [{net.b, net.a}, {net.c, net.b}] do
+      rpc!(from, "addconnection", ["127.0.0.1:#{to.port}", "outbound-full-relay", false])
+    end
+
+    chain = Chain.mine(Chain.new(), 3)
+    peer(net.a, chain: chain)
+    assert_tip(net.c, Chain.new())
+
+    advance(net, seconds: 5)
+    for node <- net.nodes, do: assert_tip(node, chain)
+  end
+
+  scenario "with manual ticks an idle net stays idle, however long it takes", @one_node do
+    peer = peer(net.a)
+
+    pids = Exnode.Lab.Idle.members(net.lab)
+    for pid <- pids, do: :erlang.trace(pid, true, [:receive])
+    # Real time, longer than the nodes' own P2P timers.
+    Process.sleep(1_200)
+    for pid <- pids, do: :erlang.trace(pid, false, [:receive])
+    assert received() == []
+    refute_sent(peer, {:getdata, _})
+  end
+
+  # The traced messages, but for OTP's: idle supervisors hibernate on a timer
+  # and after a `receive` timeout (traced as `:timeout`).
+  defp received do
+    receive do
+      {:trace, _, :receive, :timeout} ->
+        received()
+
+      {:trace, _, :receive, {:timeout, timer, tag}}
+      when is_reference(timer) and is_reference(tag) ->
+        received()
+
+      {:trace, pid, :receive, msg} ->
+        [{pid, msg} | received()]
+    after
+      0 -> []
+    end
+  end
+
   scenario "RPC errors are returned by rpc/3 and fail the test in rpc!/3", @one_node do
     assert {:error, -8, "Block height out of range"} = rpc(net.a, "getblockhash", [1])
 
@@ -58,19 +109,19 @@ defmodule Exnode.Functional.LabTest do
 
   scenario "assert_sent and refute_sent: order, cursor and failures", @one_node do
     peer = peer(net.a, name: "p")
-    sync(peer)
-
-    # sync/1 leaves the cursor, assert_sent/2 moves it past what it found.
     assert_sent(peer, :verack)
     refute_sent(peer, {:version, _})
     deliver(peer, [{:ping, 1}, {:ping, 2}])
     assert_sent(peer, {:pong, nonce} when nonce > 1)
 
-    error = assert_raise(ExUnit.AssertionError, fn -> assert_sent(peer, {:pong, 1}, 50) end)
-    assert error.message =~ "p waited for {:pong, 1}: :timeout"
+    error = assert_raise(ExUnit.AssertionError, fn -> assert_sent(peer, {:pong, 1}) end)
+    assert error.message =~ "p was not sent {:pong, 1}"
 
     deliver(peer, {:ping, 3})
-    assert_raise ExUnit.AssertionError, ~r/sent p pong 3/, fn -> refute_sent(peer, {:pong, 3}) end
+
+    assert_raise ExUnit.AssertionError, ~r/p was sent pong 3/, fn ->
+      refute_sent(peer, {:pong, 3})
+    end
   end
 
   scenario "a disconnection: its reason, and no silent pass afterwards", @one_node do
@@ -121,10 +172,18 @@ defmodule Exnode.Functional.LabTest do
     end
 
     test "when an error was logged", ctx do
-      require Logger
       {message, timeline} = failure(ctx, fn _net -> Logger.error("something broke") end)
       assert message =~ "errors were logged:\n  something broke"
       assert timeline =~ "[error] something broke"
+    end
+
+    test "when a node logged an error, under the node's name", ctx do
+      {message, _} =
+        failure(ctx, fn net ->
+          ChainState.with_archive(net.a.n.chain_state, fn _ -> Logger.error("disk on fire") end)
+        end)
+
+      assert message =~ "a: disk on fire"
     end
 
     test "when a node process restarted", ctx do

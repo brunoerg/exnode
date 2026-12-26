@@ -7,14 +7,19 @@ defmodule Exnode.Lab.Timeline do
   """
 
   @max_term 200
+  @levels [:emergency, :alert, :critical, :error, :warning, :notice, :info, :debug]
 
-  defstruct [:table, :clock, :handler, :started]
+  defstruct [:table, :clock, :handler, :started, nodes: %{}]
 
-  @doc "A new timeline, attached to the VM's log events until `stop/1`."
-  def start(clock) do
+  @doc """
+  A new timeline, attached to the VM's log events until `stop/1`. `nodes` maps
+  the registered names of the nodes' supervisors to their labels.
+  """
+  def start(clock, nodes \\ %{}) do
     timeline = %__MODULE__{
       table: :ets.new(__MODULE__, [:ordered_set, :public, write_concurrency: true]),
       clock: clock,
+      nodes: nodes,
       handler: :"#{__MODULE__}.#{System.unique_integer([:positive])}",
       started: System.monotonic_time(:microsecond)
     }
@@ -41,9 +46,9 @@ defmodule Exnode.Lab.Timeline do
   def errors(timeline),
     do:
       for(
-        {:log, {level, text}} <- events(timeline),
-        :logger.compare_levels(level, :error) != :lt,
-        do: text
+        {source, {level, text}} when is_binary(text) <- events(timeline),
+        level in @levels and :logger.compare_levels(level, :error) != :lt,
+        do: if(source == :log, do: text, else: "#{source}: #{text}")
       )
 
   @doc "Writes the timeline to `path`, one line per event, under `title`."
@@ -61,7 +66,17 @@ defmodule Exnode.Lab.Timeline do
   @doc false
   def log(%{level: level} = event, %{config: %{timeline: timeline}}) do
     text = :logger_formatter.format(event, %{template: [:msg], single_line: true})
-    add(timeline, :log, {level, IO.chardata_to_string(text)})
+    add(timeline, node_of(self(), timeline.nodes), {level, IO.chardata_to_string(text)})
+  end
+
+  # The handler runs in the process that logs: its node is the supervisor it
+  # descends from.
+  defp node_of(pid, nodes) do
+    case Process.info(pid, [:registered_name, :parent]) do
+      [registered_name: name, parent: _] when is_map_key(nodes, name) -> nodes[name]
+      [registered_name: _, parent: parent] when is_pid(parent) -> node_of(parent, nodes)
+      _ -> :log
+    end
   end
 
   defp next_seq, do: System.unique_integer([:monotonic])

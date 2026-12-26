@@ -184,7 +184,7 @@ defmodule Exnode.P2P.BanMan do
       banlist_path: banlist_path
     }
 
-    Process.send_after(self(), :tick, @tick_ms)
+    Clock.schedule_tick(clock, @tick_ms)
     {:ok, st}
   end
 
@@ -294,7 +294,7 @@ defmodule Exnode.P2P.BanMan do
 
   @impl true
   def handle_info(:tick, st) do
-    Process.send_after(self(), :tick, @tick_ms)
+    Clock.schedule_tick(st.clock, @tick_ms)
     {:noreply, maybe_flush_discouraged(st)}
   end
 

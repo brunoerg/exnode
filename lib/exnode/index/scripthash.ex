@@ -23,7 +23,7 @@ defmodule Exnode.Index.Scripthash do
   use GenServer
   require Logger
 
-  alias Exnode.{Archive, StorageError}
+  alias Exnode.{Archive, Clock, StorageError}
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Index.{Follower, Server}
   alias Exnode.Node.Runtime
@@ -317,6 +317,21 @@ defmodule Exnode.Index.Scripthash do
 
   @impl true
   def handle_info(:tick, st) do
+    {result, st} = pass(st)
+    Server.schedule_next(st, result, @tick_ms)
+    {:noreply, st}
+  end
+
+  def handle_info({Clock, :tick, from, ref}, st) do
+    st = Server.run_all(st, &pass/1)
+    Clock.ticked({from, ref})
+    {:noreply, st}
+  end
+
+  def handle_info({:EXIT, _pid, reason}, st), do: Server.handle_exit(reason, st)
+
+  # Indexes up to the chain state's tip, or one batch of it (`:more`).
+  defp pass(st) do
     tip_before = Follower.tip(st.kv, @cf)
 
     {result, backfilled?} =
@@ -350,11 +365,8 @@ defmodule Exnode.Index.Scripthash do
         indexed?(st, h) and GenServer.reply(from, :ok) == :ok
       end)
 
-    Process.send_after(self(), :tick, if(result == :more, do: 0, else: @tick_ms))
-    {:noreply, take_work(%{st | waiters: waiters})}
+    {result, take_work(%{st | waiters: waiters})}
   end
-
-  def handle_info({:EXIT, _pid, reason}, st), do: Server.handle_exit(reason, st)
 
   @impl true
   def terminate(reason, st) do

@@ -176,7 +176,7 @@ defmodule Exnode.P2P.TxRelay do
       requested: %{},
       waiting: %{},
       in_flight: %{},
-      tick_ms: Keyword.get(opts, :tick_ms, @tick_ms),
+      tick_ms: if(opts[:manual_ticks], do: nil, else: Keyword.get(opts, :tick_ms, @tick_ms)),
       rejects: new_filter(),
       reconsiderable: new_filter(),
       confirmed: new_filter(),
