@@ -21,8 +21,8 @@ defmodule Exnode.Chain.State do
   batch reaches `@batch_blocks` blocks or `@batch_bytes` (options
   `:batch_blocks` / `:batch_bytes`), when the oldest is `@batch_ms` old
   (`@batch_ms_behind` while the tip is at least `@near_tip_blocks` behind
-  the best header, option `:near_tip_blocks`), when the tip reaches the best
-  header, before any disconnect or rejection, and on shutdown. A block's
+  the best header, option `:near_tip_blocks`), when no header has more work
+  than the tip, before any disconnect or rejection, and on shutdown. A block's
   `pending` copy is deleted in the same KV batch that commits it, so a crash
   loses nothing that cannot be reconnected from `pending`.
 
@@ -1014,9 +1014,10 @@ defmodule Exnode.Chain.State do
   defp maybe_commit(st) do
     {n, bytes} = Archive.batch_size(st.a)
     age = System.monotonic_time(:millisecond) - (Archive.batch_since(st.a) || 0)
-    best = HeaderIndex.best(Headers.index(st.headers))
+    idx = Headers.index(st.headers)
+    best = HeaderIndex.best(idx)
     tip = Archive.tip(st.a)
-    caught_up = st.commit_at_tip and best.hash == tip.hash
+    caught_up = st.commit_at_tip and no_more_work?(idx, best, tip)
 
     max_age =
       if best.height - tip.height >= st.near_tip_blocks,
@@ -1033,6 +1034,16 @@ defmodule Exnode.Chain.State do
       true ->
         st
     end
+  end
+
+  # By work, not by hash: of two branches with the same work the best header can
+  # be on the other one, and then no block is to come that would complete the
+  # batch.
+  defp no_more_work?(_idx, %{hash: hash}, %{hash: hash}), do: true
+
+  defp no_more_work?(idx, best, tip) do
+    entry = HeaderIndex.lookup(idx, tip.hash)
+    entry != nil and best.chain_work <= entry.chain_work
   end
 
   defp unhold(st, hash) do
