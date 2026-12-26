@@ -8,4 +8,8 @@ exclude =
     [:interop]
   end
 
+# The tests' HTTP client (:httpc). Mix drops OTP applications the project does
+# not list from the code path, unless something was compiled first.
+Mix.ensure_application!(:inets)
+
 ExUnit.start(exclude: exclude)
