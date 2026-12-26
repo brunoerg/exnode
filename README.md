@@ -423,7 +423,8 @@ example tests; they check state transitions and recovery as well as happy paths.
 
 Functional tests are written as scenarios on
 [`Exnode.Lab`](test/support/lab.ex): whole nodes, scripted peers and a clock the
-test owns, observed through P2P and RPC only. A failed scenario leaves a
+test owns, observed through P2P and RPC only. Each step returns once the nodes
+are idle, so scenarios neither sleep nor poll. A failed scenario leaves a
 `timeline.log` of every message, RPC call, clock move and log event in its
 `tmp` directory.
 
