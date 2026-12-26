@@ -12,8 +12,9 @@ defmodule Exnode.Lab.Peer do
   """
   use GenServer, restart: :temporary
 
-  alias Exnode.Lab.{Chain, Timeline}
-  alias Exnode.P2P.{Connman, Frame, Message}
+  alias Exnode.Codec.CompactSize
+  alias Exnode.Lab.{Chain, Coverage, Timeline}
+  alias Exnode.P2P.{CompactBlock, Connman, Frame, Message}
   alias Exnode.Test.{Coins, FakePeer}
 
   @magic Exnode.ChainParams.get(:regtest).magic
@@ -30,6 +31,9 @@ defmodule Exnode.Lab.Peer do
 
   @doc "Sends `msgs` (one or a list) in one write."
   def deliver(peer, msgs), do: call(peer, {:deliver, List.wrap(msgs)})
+
+  @doc "From now on it has `chain`, whose blocks after its last one it announces."
+  def announce(peer, chain), do: call(peer, {:announce, chain})
 
   @doc """
   The first message after the cursor for which `fun` is true; the cursor moves
@@ -63,7 +67,11 @@ defmodule Exnode.Lab.Peer do
       name: Keyword.fetch!(opts, :name),
       timeline: Keyword.fetch!(opts, :timeline),
       chain: Keyword.get(opts, :chain),
-      txs: opts |> Keyword.get(:txs, []) |> Map.new(&{&1.txid, &1}),
+      txs:
+        opts
+        |> Keyword.get(:txs, [])
+        |> Enum.flat_map(&[{&1.txid, &1}, {&1.wtxid, &1}])
+        |> Map.new(),
       withhold: opts |> Keyword.get(:withhold, []) |> MapSet.new(& &1.header.hash),
       buf: <<>>,
       # Messages after the cursor, newest first.
@@ -76,13 +84,22 @@ defmodule Exnode.Lab.Peer do
     }
 
     version = FakePeer.version(Keyword.get(opts, :version, %{}))
-    st = push(st, [{:version, version}, :verack])
-    :ok = :inet.setopts(sock, active: true, nodelay: true)
-    {:ok, st}
+    st = push(st, [{:version, version}] ++ Keyword.get(opts, :features, []) ++ [:verack])
+
+    case :inet.setopts(sock, active: true, nodelay: true) do
+      :ok -> {:ok, st}
+      # Closed by the node already.
+      {:error, _} -> {:ok, ended(st, :unknown)}
+    end
   end
 
   @impl true
   def handle_call({:deliver, msgs}, _from, st), do: {:reply, :ok, push(st, msgs)}
+
+  def handle_call({:announce, chain}, _from, st) do
+    locator = if st.chain, do: [Chain.tip(st.chain).hash], else: []
+    {:reply, :ok, announce_headers(%{st | chain: chain}, locator)}
+  end
 
   def handle_call({:find, fun}, _from, st) do
     case Enum.split_while(Enum.reverse(st.inbox), &(not fun.(&1))) do
@@ -116,13 +133,9 @@ defmodule Exnode.Lab.Peer do
   defp read(st) do
     case Frame.decode(@magic, st.buf) do
       {:ok, cmd, payload, rest} ->
-        msg =
-          case Message.decode(cmd, payload) do
-            {:ok, msg} -> msg
-            _ -> {:undecoded, {cmd, payload}}
-          end
-
+        msg = decode(cmd, payload)
         Timeline.add(st.timeline, st.name, {:received, msg})
+        Coverage.add(st.node.kind, {:from_node, command(msg)})
         read(react(%{st | buf: rest, inbox: [msg | st.inbox]}, msg))
 
       :more ->
@@ -144,10 +157,7 @@ defmodule Exnode.Lab.Peer do
 
     st = %{st | ready: true, node_ref: pid && Process.monitor(pid)}
 
-    case st.chain && Chain.headers_after(st.chain, []) do
-      headers when headers in [nil, []] -> st
-      headers -> push(st, [{:headers, Enum.take(headers, @max_announced)}])
-    end
+    if st.chain, do: announce_headers(st, []), else: st
   end
 
   defp react(st, {:ping, nonce}) when nonce != nil, do: push(st, [{:pong, nonce}])
@@ -156,29 +166,81 @@ defmodule Exnode.Lab.Peer do
     do: push(st, [{:headers, Chain.headers_after(chain, loc, stop)}])
 
   defp react(st, {:getdata, items}) do
-    txs = for %{type: :tx, hash: hash} <- items, tx = st.txs[hash], do: {:tx, Coins.raw(tx)}
+    txs =
+      for %{type: type, hash: hash} <- items,
+          type in [:tx, :wtx],
+          tx = st.txs[hash],
+          do: {:tx, Coins.raw(tx)}
 
     blocks =
-      for %{type: :block, hash: hash} <- items,
+      for %{type: type, hash: hash} <- items,
+          type in [:block, :cmpct_block],
           chain = st.chain,
           not MapSet.member?(st.withhold, hash),
           block = Chain.block(chain, hash),
-          do: block
+          do: {type, block}
 
-    st = push(st, txs ++ Enum.map(blocks, &{:block, &1.raw}))
-    %{st | served: Enum.into(blocks, st.served, & &1.header.hash)}
+    st = push(st, txs ++ Enum.map(blocks, &block_msg/1))
+    %{st | served: Enum.into(blocks, st.served, fn {_, block} -> block.header.hash end)}
   end
 
   defp react(st, _msg), do: st
+
+  defp announce_headers(st, locator) do
+    case Chain.headers_after(st.chain, locator) do
+      [] -> st
+      headers -> push(st, [{:headers, Enum.take(headers, @max_announced)}])
+    end
+  end
+
+  defp block_msg({:block, block}), do: {:block, block.raw}
+
+  defp block_msg({:cmpct_block, block}),
+    do: {:cmpctblock, block |> CompactBlock.from_block(0) |> CompactBlock.encode()}
+
+  # What only a client gets, so that the node cannot decode it.
+  defp decode("cfilter", <<type, hash::binary-size(32), rest::binary>>) do
+    {filter, ""} = CompactSize.decode_bytes(rest)
+    {:cfilter, %{filter_type: type, block_hash: hash, filter: filter}}
+  end
+
+  defp decode("cfheaders", <<type, stop::binary-size(32), prev::binary-size(32), rest::binary>>),
+    do:
+      {:cfheaders,
+       %{filter_type: type, stop_hash: stop, prev_header: prev, filter_hashes: take_hashes(rest)}}
+
+  defp decode("cfcheckpt", <<type, stop::binary-size(32), rest::binary>>),
+    do: {:cfcheckpt, %{filter_type: type, stop_hash: stop, headers: take_hashes(rest)}}
+
+  defp decode(cmd, payload) do
+    case Message.decode(cmd, payload) do
+      {:ok, msg} -> msg
+      _ -> {:undecoded, {cmd, payload}}
+    end
+  end
+
+  defp take_hashes(bin) do
+    {count, rest} = CompactSize.decode(bin)
+    ^count = div(byte_size(rest), 32)
+    for <<hash::binary-size(32) <- rest>>, do: hash
+  end
 
   defp push(st, []), do: st
 
   defp push(st, msgs) do
     # A send failing because the node closed the connection shows as its end.
     _ = FakePeer.send_msgs(st.sock, msgs, @magic)
-    for msg <- msgs, do: Timeline.add(st.timeline, st.name, {:sent, msg})
+
+    for msg <- msgs do
+      Timeline.add(st.timeline, st.name, {:sent, msg})
+      Coverage.add(st.node.kind, {:to_node, command(msg)})
+    end
+
     st
   end
+
+  defp command(msg) when is_atom(msg), do: msg
+  defp command(msg), do: elem(msg, 0)
 
   defp ended(st, reason) do
     Timeline.add(st.timeline, st.name, {:disconnected, reason})
