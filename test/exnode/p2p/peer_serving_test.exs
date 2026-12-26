@@ -13,10 +13,13 @@ defmodule Exnode.P2P.PeerServingTest do
   * getheaders with a locator over 101 entries disconnects; during IBD it is
     answered like any other, but with an empty headers message while the
     active chain has less than the minimum chain work;
+  * a block is announced, and in headers, only once getdata can serve it;
   * BIP157: a filter type other than basic, a start above the stop
     height, or too wide a range disconnects; a range the index has not
     reached gets no answer; getcfheaders from height 0 has an all-zero
-    previous header.
+    previous header;
+  * getheaders without a locator gets the header of the stop block alone, or
+    no answer; mempool and the bloom filter messages (BIP37) disconnect.
   """
   use Exnode.NodeCase
   import Bitwise
@@ -254,6 +257,49 @@ defmodule Exnode.P2P.PeerServingTest do
     assert hashes.(before_pong(sock)) == Enum.slice(active, 50..119)
   end
 
+  test "a block is announced, and in headers, once it is committed: getdata has it then", %{
+    tmp_dir: dir,
+    bs: bs
+  } do
+    # The active tip gets ahead of the committed one, as it does while a commit
+    # is written to a slow disk.
+    %{n: n} = TestNode.start(Path.join(dir, "held"), commit_at_tip: false)
+    {before, [last]} = Enum.split(bs, 149)
+    TestNode.load_chain(n, before)
+    State.commit_now(n.chain_state)
+    {pid, sock, _ref} = peer(n, tip_time(bs))
+
+    TestNode.load_chain(n, [last])
+    assert State.view_tip(State.view(n.chain_state)).height == 150
+    assert State.view_committed(State.view(n.chain_state)) == 149
+
+    hash = last.header.hash
+    loc = [Enum.at(bs, 147).header.hash]
+    getheaders = {:getheaders, %{locator: loc, hash_stop: <<0::256>>}}
+
+    announced? = fn msgs ->
+      Enum.any?(msgs, &match?({:inv, [%{type: :block, hash: ^hash}]}, &1))
+    end
+
+    Clock.tick(pid)
+    :ok = FakePeer.send_msgs(sock, getheaders)
+    msgs = before_pong(sock)
+    refute announced?.(msgs)
+    assert [[h149]] = for({:headers, hs} <- msgs, do: hs)
+    assert h149.hash == Enum.at(bs, 148).header.hash
+
+    State.commit_now(n.chain_state)
+    Clock.tick(pid)
+    :ok = FakePeer.send_msgs(sock, getheaders)
+    msgs = before_pong(sock)
+    assert announced?.(msgs)
+    assert [[_, %{hash: ^hash}]] = for({:headers, hs} <- msgs, do: hs)
+
+    :ok = FakePeer.send_msgs(sock, {:getdata, [%{type: :block, witness: true, hash: hash}]})
+    assert [{:block, raw}] = for({:block, _} = m <- before_pong(sock), do: m)
+    assert raw == last.raw
+  end
+
   describe "BIP157" do
     test "a filter type other than basic disconnects", %{n: n, bs: bs} do
       {_pid, sock, ref} = peer(n, tip_time(bs))
@@ -329,6 +375,36 @@ defmodule Exnode.P2P.PeerServingTest do
       {151, hashes} = Exnode.Codec.CompactSize.decode(rest)
       assert prev == <<0::256>>
       assert byte_size(hashes) == 151 * 32
+    end
+  end
+
+  test "getheaders without a locator: the header of the stop block, if on the active chain", %{
+    n: n,
+    bs: bs
+  } do
+    # Known, but off the active chain.
+    fork = BB.next_header(Enum.at(bs, 99).header)
+    Headers.process_headers(n.headers, [fork])
+    {_pid, sock, _ref} = peer(n, tip_time(bs))
+
+    for {stop, answer} <- [
+          {Enum.at(bs, 49).header.hash, [[Enum.at(bs, 49).header.hash]]},
+          {@p.genesis_hash, [[@p.genesis_hash]]},
+          {fork.hash, []},
+          {<<1::256>>, []},
+          {<<0::256>>, []}
+        ] do
+      :ok = FakePeer.send_msgs(sock, {:getheaders, %{locator: [], hash_stop: stop}})
+      got = for {:headers, hs} <- before_pong(sock), do: Enum.map(hs, & &1.hash)
+      assert got == answer
+    end
+  end
+
+  test "BIP37 messages disconnect: NODE_BLOOM is not offered", %{n: n, bs: bs} do
+    for cmd <- ~w(mempool filterload filteradd filterclear) do
+      {_pid, sock, ref} = peer(n, tip_time(bs))
+      :ok = :gen_tcp.send(sock, Frame.encode(@p.magic, cmd, <<>>))
+      assert_stopped(ref, :bloom_not_offered)
     end
   end
 end

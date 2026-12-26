@@ -28,7 +28,8 @@ defmodule Exnode.Test.Bitcoind do
         "-debug=net",
         "-dnsseed=0",
         "-fixedseeds=0",
-        "-discover=0"
+        "-discover=0",
+        "-natpmp=0"
       ] ++ extra
 
     {_, 0} = System.cmd(Path.join(@bin, "bitcoind"), args, stderr_to_stdout: true)

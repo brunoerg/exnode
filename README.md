@@ -427,7 +427,10 @@ test owns, observed through P2P and RPC only. Each step returns once the nodes
 are idle, so scenarios neither sleep nor poll. A node can also be bitcoind or
 exnode as an OS process; such a net runs on real time, and checks wait. A
 `matrix` runs one scenario with exnode and bitcoind in every role, bitcoind in
-all of them included, which tests the scenario itself. A failed scenario leaves a
+all of them included, which tests the scenario itself. Its option `differs` marks
+a known difference from Core, and fails once the difference is gone.
+`LAB_COVERAGE=1 mix test test/exnode/functional` lists the RPC methods and P2P
+messages no scenario exercises. A failed scenario leaves a
 `timeline.log` of every message, RPC call, clock move and log event in its
 `tmp` directory.
 

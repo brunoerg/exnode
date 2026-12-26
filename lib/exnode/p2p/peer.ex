@@ -714,7 +714,7 @@ defmodule Exnode.P2P.Peer do
       do: Registry.unregister(data.node.local_nonces, data.handshake.local_nonce)
 
     view = data.node[:chain_state] && ChainState.view(data.node.chain_state)
-    announced = if view, do: ChainState.view_tip(view).hash, else: nil
+    announced = if view, do: Serving.served_tip(view).hash, else: nil
 
     proto = %Proto{
       next_ping_at: t,
@@ -969,6 +969,12 @@ defmodule Exnode.P2P.Peer do
       {:ok, state, data}
     end
   end
+
+  # Core disconnects a peer that uses BIP37 where NODE_BLOOM is not offered,
+  # and exnode never offers it.
+  defp handle_msg({:ready, _}, msg, data)
+       when msg in [:mempool, :filterload, :filteradd, :filterclear],
+       do: {:stop, {:shutdown, :bloom_not_offered}, data}
 
   defp handle_msg({:ready, _} = state, _msg, data), do: {:ok, state, data}
 

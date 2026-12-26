@@ -23,6 +23,10 @@ defmodule Exnode.P2P.Peer.Serving do
   Core `ProcessMessage` `GETHEADERS`. Answered during IBD too; an active
   chain below the minimum chain work gets an empty headers message: the peer
   would abort a sync from it, and silence would look like a stall.
+
+  Without a locator it asks for the header of the `hash_stop` block alone, and
+  gets no answer if that is not on the active chain. (Core also gives the
+  header of a recent stale block; as with getdata, exnode does not.)
   """
   def serve_getheaders(%Data{} = data, %{locator: loc, hash_stop: stop}) do
     if length(loc) > Message.max_locator_sz() do
@@ -32,11 +36,13 @@ defmodule Exnode.P2P.Peer.Serving do
       tip = active_tip_entry(data, idx)
 
       headers =
-        if tip.chain_work < data.p.minimum_chain_work,
-          do: [],
-          else: active_headers_after(idx, tip, loc, stop)
+        cond do
+          tip.chain_work < data.p.minimum_chain_work -> []
+          loc == [] -> active_header(idx, tip, stop)
+          true -> active_headers_after(idx, tip, loc, stop)
+        end
 
-      {:ok, Peer.push(data, {:headers, headers})}
+      {:ok, if(headers, do: Peer.push(data, {:headers, headers}), else: data)}
     end
   end
 
@@ -113,10 +119,17 @@ defmodule Exnode.P2P.Peer.Serving do
     end)
   end
 
+  @doc """
+  The tip peers are told about: the committed one. getdata reads the committed
+  archive, and a peer told of a block it then cannot get (notfound) does not
+  ask again. The active tip is ahead of it until its commit is on disk.
+  """
+  def served_tip(view), do: view |> ChainState.view_reader() |> Archive.tip()
+
   @doc "Core `SendMessages` block announcements."
   def maybe_announce_blocks(%Data{proto: %Proto{} = proto} = data) do
     view = data.node[:chain_state] && ChainState.view(data.node.chain_state)
-    tip = view && ChainState.view_tip(view)
+    tip = view && served_tip(view)
 
     cond do
       tip == nil or tip.hash == proto.announced ->
@@ -135,17 +148,22 @@ defmodule Exnode.P2P.Peer.Serving do
 
   # --- internal helpers -------------------------------------------------------
 
+  defp on_active?(idx, tip, e),
+    do: e.height <= tip.height and HeaderIndex.ancestor(idx, tip, e.height).hash == e.hash
+
+  # `[header]` of the block `hash` of the active chain, or nil.
+  defp active_header(idx, tip, hash) do
+    e = HeaderIndex.lookup(idx, hash)
+    if e && on_active?(idx, tip, e), do: [decode_header(e.raw)]
+  end
+
   # The active chain's headers after the locator's fork point, up to `stop`
   # or the message limit.
   defp active_headers_after(idx, tip, loc, stop) do
-    on_active = fn e ->
-      e.height <= tip.height and HeaderIndex.ancestor(idx, tip, e.height).hash == e.hash
-    end
-
     fork =
       Enum.find_value(loc, fn h ->
         e = HeaderIndex.lookup(idx, h)
-        e && on_active.(e) && e
+        e && on_active?(idx, tip, e) && e
       end) || HeaderIndex.ancestor(idx, tip, 0)
 
     last = min(tip.height, fork.height + Message.max_headers_results())
@@ -173,7 +191,7 @@ defmodule Exnode.P2P.Peer.Serving do
     do: path_down(idx, HeaderIndex.prev(idx, e), floor, [e | acc])
 
   defp active_tip_entry(data, idx) do
-    tip = ChainState.view_tip(ChainState.view(data.node.chain_state))
+    tip = served_tip(ChainState.view(data.node.chain_state))
     HeaderIndex.lookup(idx, tip.hash)
   end
 

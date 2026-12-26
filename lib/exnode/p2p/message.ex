@@ -60,6 +60,8 @@ defmodule Exnode.P2P.Message do
   }
 
   @empty ~w(verack sendheaders wtxidrelay sendaddrv2 getaddr mempool)
+  # BIP37: only their arrival matters, exnode does not offer it.
+  @bloom ~w(filterload filteradd filterclear)
 
   # --- decode ---------------------------------------------------------------
 
@@ -98,7 +100,7 @@ defmodule Exnode.P2P.Message do
       }}}
   end
 
-  defp do_decode(cmd, _) when cmd in @empty, do: {:ok, String.to_atom(cmd)}
+  defp do_decode(cmd, _) when cmd in @empty or cmd in @bloom, do: {:ok, String.to_atom(cmd)}
 
   defp do_decode("ping", <<nonce::little-64, _::binary>>), do: {:ok, {:ping, nonce}}
   # Pre-BIP31 pings carry no nonce; Core ignores those.
