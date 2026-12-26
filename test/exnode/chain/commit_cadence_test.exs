@@ -7,6 +7,7 @@ defmodule Exnode.Chain.CommitCadenceTest do
   commit voids the prefetched answers in flight, and a short timer on slow
   blocks left prefetch nothing to use. The threshold does not follow
   `batch_blocks`: a large batch must not start the short timer early.
+  With no more work to come the batch is committed at once.
   """
   use ExUnit.Case, async: true
 
@@ -89,5 +90,63 @@ defmodule Exnode.Chain.CommitCadenceTest do
     # Block 51: 99 behind.
     assert {:ok, :connected} = State.submit_block(cs, Enum.at(bs, 50))
     assert committed(cs) == 51
+  end
+
+  # Blocks 1..99 and two branches of the same work above: the best header is on
+  # one (its headers came first), the tip on the other (its blocks did).
+  defp equal_branches(dir, opts) do
+    bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+
+    {:ok, cs} =
+      State.start_link(
+        [params: @p, headers: hs, kv: kv, hot: Path.join(dir, "hot"), prefetch_depth: 0] ++ opts
+      )
+
+    {base, [ours | _]} = Enum.split(bs, 99)
+    for b <- base, do: State.submit_block(cs, b)
+    State.commit_now(cs)
+    theirs = BB.next_header(List.last(base).header)
+    {:ok, _} = Headers.process_headers(hs, [theirs])
+    {:ok, _} = Headers.process_headers(hs, [ours.header])
+    assert Headers.best_header(hs).hash == theirs.hash
+    assert {:ok, :connected} = State.submit_block(cs, ours)
+    assert State.tip(cs).hash == ours.header.hash
+    cs
+  end
+
+  test "a tip with as much work as the best header is committed at once", %{tmp_dir: dir} do
+    cs = equal_branches(dir, batch_ms: 3_600_000)
+    assert committed(cs) == 100
+  end
+
+  test "a reorg is committed once it has more work than the branch it left", %{tmp_dir: dir} do
+    bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+
+    {:ok, cs} =
+      State.start_link(
+        params: @p,
+        headers: hs,
+        kv: kv,
+        hot: Path.join(dir, "hot"),
+        batch_ms: 3_600_000,
+        prefetch_depth: 0
+      )
+
+    # The tip is at 101, two blocks above the fork, on a branch of its own.
+    {base, branch} = Enum.split(bs, 99)
+    one = BB.build(List.last(base).header, [BB.coinbase(100, 5_000_000_000)])
+    two = BB.build(one.header, [BB.coinbase(101, 5_000_000_000)])
+    for b <- base ++ [one, two], do: State.submit_block(cs, b)
+    assert committed(cs) == 101
+
+    # The other branch is known to go on to 150, but only its first blocks come.
+    {:ok, _} = Headers.process_headers(hs, Enum.map(branch, & &1.header))
+    for b <- Enum.take(branch, 3), do: State.submit_block(cs, b, requested: true)
+    assert State.tip(cs).hash == Enum.at(branch, 2).header.hash
+    assert committed(cs) == 102
   end
 end
