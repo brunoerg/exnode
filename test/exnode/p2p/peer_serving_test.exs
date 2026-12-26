@@ -4,7 +4,8 @@ defmodule Exnode.P2P.PeerServingTest do
   `ProcessGetBlockTxn`, GETHEADERS, `PrepareBlockFilterRequest`), over a
   socket, against a node holding the 150-block regtest chain:
 
-  * getdata for a block we do not have, or one off the active chain: notfound;
+  * getdata for a block we do not have, or one that was never connected: notfound;
+    a block a reorg left is served for 30 days, by time and by work;
   * a NODE_NETWORK_LIMITED node serves its last 288 (+2) blocks and
     disconnects a peer asking below them;
   * getblocktxn: the txs of a recent block, the whole block when it is
@@ -96,8 +97,14 @@ defmodule Exnode.P2P.PeerServingTest do
   defp block_item(hash), do: %{type: :block, witness: true, hash: hash}
   defp tip_time(bs), do: List.last(bs).header.time
 
+  # Unlike `TestNode.load_chain/2` for a branch too, whose first blocks are only stored.
+  defp submit(n, blocks) do
+    for b <- blocks, do: {:ok, _} = State.submit_block(n.chain_state, b)
+    State.commit_now(n.chain_state)
+  end
+
   describe "getdata" do
-    test "a block we do not have, or one off the active chain: notfound", %{n: n, bs: bs} do
+    test "a block we do not have, or one that was never connected: notfound", %{n: n, bs: bs} do
       # A competing 150 (equal work: stored, not active).
       fork = BB.build(Enum.at(bs, 148).header, [BB.coinbase(150, 25 * @coin, <<0x52>>)])
       {:ok, _} = State.submit_block(n.chain_state, fork)
@@ -107,6 +114,70 @@ defmodule Exnode.P2P.PeerServingTest do
         :ok = FakePeer.send_msgs(sock, {:getdata, [block_item(hash)]})
         assert {:notfound, [%{hash: ^hash}]} = List.last(before_pong(sock))
       end
+    end
+
+    test "a block that a reorg left: served for 30 days", %{n: n, bs: bs} do
+      stale = List.last(bs)
+
+      mine = fn prev, height, opts ->
+        BB.build(prev, [BB.coinbase(height, 25 * @coin, <<0x52>>)], opts)
+      end
+
+      b150 = mine.(Enum.at(bs, 148).header, 150, [])
+      b151 = mine.(b150.header, 151, [])
+      submit(n, [b150, b151])
+      assert State.tip(n.chain_state).hash == b151.header.hash
+
+      get = fn sock ->
+        items = [
+          block_item(stale.header.hash),
+          %{block_item(stale.header.hash) | type: :cmpct_block}
+        ]
+
+        :ok = FakePeer.send_msgs(sock, {:getdata, items})
+
+        for {kind, _} = msg <- before_pong(sock),
+            kind in [:block, :cmpctblock, :notfound],
+            do: msg
+      end
+
+      {_pid, sock, _ref} = peer(n, b151.header.time)
+      raw = stale.raw
+      assert [{:block, ^raw}, {:cmpctblock, _}] = get.(sock)
+
+      # A minute less than 30 days before the best header, then 30 days.
+      limit = 30 * 86_400
+      b152 = mine.(b151.header, 152, time: stale.header.time + limit - 60)
+      submit(n, [b152])
+      {_pid, sock, _ref} = peer(n, b152.header.time)
+      assert [{:block, ^raw}, {:cmpctblock, _}] = get.(sock)
+
+      b153 = mine.(b152.header, 153, time: stale.header.time + limit)
+      submit(n, [b153])
+      {_pid, sock, _ref} = peer(n, b153.header.time)
+      assert [{:notfound, _}, {:notfound, _}] = get.(sock)
+    end
+
+    test "a block that a reorg left, with 30 days of work since: notfound", %{n: n, bs: bs} do
+      stale = List.last(bs)
+      prev = Enum.at(bs, 148).header
+      b150 = BB.build(prev, [BB.coinbase(150, 25 * @coin, <<0x52>>)])
+      b151 = BB.build(b150.header, [BB.coinbase(151, 25 * @coin)])
+      submit(n, [b150, b151])
+
+      # One block is 10 minutes of work: 4,319 more than the stale one, then 4,320.
+      headers = Enum.scan(1..4_319, b151.header, fn _, h -> BB.next_header(h) end)
+      {below, [last]} = Enum.split(headers, 4_318)
+      Headers.process_headers(n.headers, below)
+      wait_until(fn -> Headers.best_header(n.headers).hash == List.last(below).hash end)
+      {_pid, sock, _ref} = peer(n, b151.header.time)
+      :ok = FakePeer.send_msgs(sock, {:getdata, [block_item(stale.header.hash)]})
+      assert {:block, _} = List.last(before_pong(sock))
+
+      Headers.process_headers(n.headers, [last])
+      wait_until(fn -> Headers.best_header(n.headers).hash == last.hash end)
+      :ok = FakePeer.send_msgs(sock, {:getdata, [block_item(stale.header.hash)]})
+      assert {:notfound, _} = List.last(before_pong(sock))
     end
 
     test "NODE_NETWORK_LIMITED: the last 288 (+2) blocks are served, older ones disconnect",

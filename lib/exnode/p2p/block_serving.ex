@@ -15,8 +15,8 @@ defmodule Exnode.P2P.BlockServing do
   delay block propagation. Near-tip keys are few, so this bounds them too.
 
   Only serialized binaries are retained, never decoded transactions or
-  archive views. Peers check active-chain membership, pruning and serving
-  depth on every request, including cache hits. The five recent compact
+  archive views. Peers check that the block may be served (active chain or
+  recently stale), pruning and serving depth on every request, including cache hits. The five recent compact
   responses have reserved slots: cheap historical requests cannot evict
   them and force repeated SipHash passes over near-tip blocks.
   """
