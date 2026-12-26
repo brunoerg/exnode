@@ -39,6 +39,15 @@ defmodule Exnode.Test.Coins do
     |> finalize()
   end
 
+  @doc "`coins` into one P2WSH(OP_TRUE) output, less `fee`."
+  def spend(coins, fee) do
+    total = coins |> Enum.map(fn {_, _, value} -> value end) |> Enum.sum()
+    tx(coins, [{total - fee, p2wsh()}])
+  end
+
+  @doc "Output `vout` of `tx` as a coin."
+  def coin(%Tx{} = tx, vout \\ 0), do: {tx.txid, vout, Enum.at(tx.outputs, vout).value}
+
   @doc "Re-decodes a tx built in memory so raw/txid/wtxid are filled in."
   def finalize(%Tx{} = tx) do
     {:ok, tx} = tx |> raw() |> Tx.decode_exact()

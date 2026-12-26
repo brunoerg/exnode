@@ -19,7 +19,11 @@ defmodule Exnode.P2P.Peer.Serving do
   @node_network_limited_min_blocks 288
   @getdata_tx_per_pass 1_000
 
-  @doc "Core `ProcessMessage` `GETHEADERS`."
+  @doc """
+  Core `ProcessMessage` `GETHEADERS`. Answered during IBD too; an active
+  chain below the minimum chain work gets an empty headers message: the peer
+  would abort a sync from it, and silence would look like a stall.
+  """
   def serve_getheaders(%Data{} = data, %{locator: loc, hash_stop: stop}) do
     if length(loc) > Message.max_locator_sz() do
       {:stop, {:shutdown, :locator_too_large}, data}
@@ -27,30 +31,10 @@ defmodule Exnode.P2P.Peer.Serving do
       idx = Headers.index(data.node.headers)
       tip = active_tip_entry(data, idx)
 
-      on_active = fn e ->
-        e.height <= tip.height and HeaderIndex.ancestor(idx, tip, e.height).hash == e.hash
-      end
-
-      fork =
-        Enum.find_value(loc, fn h ->
-          e = HeaderIndex.lookup(idx, h)
-          e && on_active.(e) && e
-        end) || HeaderIndex.ancestor(idx, tip, 0)
-
-      last = min(tip.height, fork.height + Message.max_headers_results())
-
       headers =
-        if last <= fork.height do
-          []
-        else
-          idx
-          |> path_down(HeaderIndex.ancestor(idx, tip, last), fork.height, [])
-          |> Enum.reduce_while([], fn e, acc ->
-            acc = [decode_header(e.raw) | acc]
-            if e.hash == stop, do: {:halt, acc}, else: {:cont, acc}
-          end)
-          |> Enum.reverse()
-        end
+        if tip.chain_work < data.p.minimum_chain_work,
+          do: [],
+          else: active_headers_after(idx, tip, loc, stop)
 
       {:ok, Peer.push(data, {:headers, headers})}
     end
@@ -150,6 +134,34 @@ defmodule Exnode.P2P.Peer.Serving do
   end
 
   # --- internal helpers -------------------------------------------------------
+
+  # The active chain's headers after the locator's fork point, up to `stop`
+  # or the message limit.
+  defp active_headers_after(idx, tip, loc, stop) do
+    on_active = fn e ->
+      e.height <= tip.height and HeaderIndex.ancestor(idx, tip, e.height).hash == e.hash
+    end
+
+    fork =
+      Enum.find_value(loc, fn h ->
+        e = HeaderIndex.lookup(idx, h)
+        e && on_active.(e) && e
+      end) || HeaderIndex.ancestor(idx, tip, 0)
+
+    last = min(tip.height, fork.height + Message.max_headers_results())
+
+    if last <= fork.height do
+      []
+    else
+      idx
+      |> path_down(HeaderIndex.ancestor(idx, tip, last), fork.height, [])
+      |> Enum.reduce_while([], fn e, acc ->
+        acc = [decode_header(e.raw) | acc]
+        if e.hash == stop, do: {:halt, acc}, else: {:cont, acc}
+      end)
+      |> Enum.reverse()
+    end
+  end
 
   # The entries above height `floor` up to `e`, lowest first, by parent
   # links. Off the best-header chain (the active tip on a fork that is not
