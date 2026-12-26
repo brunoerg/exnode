@@ -3,7 +3,9 @@ defmodule Exnode.Test.Bitcoind do
 
   @bin Path.expand("../../vendor/bitcoin/build/bin", __DIR__)
 
-  def available?, do: File.exists?(Path.join(@bin, "bitcoind"))
+  def available?, do: File.exists?(executable())
+
+  def executable, do: Path.join(@bin, "bitcoind")
 
   @doc "Starts bitcoind -regtest in `datadir`. Returns a handle map."
   def start(datadir, extra \\ []) do

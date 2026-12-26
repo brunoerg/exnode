@@ -5,7 +5,7 @@ defmodule Exnode.Functional.LabTest do
   require Logger
 
   alias Exnode.Chain.State, as: ChainState
-  alias Exnode.Lab.Timeline
+  alias Exnode.Lab.{OsNode, Timeline}
 
   @regtest Exnode.ChainParams.get(:regtest)
   @one_node [nodes: [a: :exnode]]
@@ -58,7 +58,7 @@ defmodule Exnode.Functional.LabTest do
     nodes: [a: :exnode, b: :exnode, c: :exnode],
     time: @t0 do
     for {from, to} <- [{net.b, net.a}, {net.c, net.b}] do
-      rpc!(from, "addconnection", ["127.0.0.1:#{to.port}", "outbound-full-relay", false])
+      connect(from, to)
     end
 
     chain = Chain.mine(Chain.new(), 3)
@@ -137,12 +137,58 @@ defmodule Exnode.Functional.LabTest do
     assert_raise ExUnit.AssertionError, ~r/disconnected/, fn -> refute_sent(peer, {:tx, _}) end
   end
 
+  describe "nodes that are OS processes" do
+    @os_node [nodes: [a: :exnode_os]]
+
+    scenario "exnode stops in order when asked, and starts again on its data", @os_node do
+      chain = Chain.mine(Chain.recent(), 5)
+      peer = peer(net.a, chain: chain)
+      assert_tip(net.a, chain)
+
+      assert stop(net.a) == 0
+      assert_disconnected(peer)
+      assert OsNode.status(net.a.os) == :stopped
+      start(net.a)
+      assert_tip(net.a, chain)
+    end
+
+    scenario "what needs a finished state or the clock raises", @os_node do
+      peer = peer(net.a)
+
+      for step <- [&tick/1, &advance(&1, seconds: 1)],
+          do: assert_raise(ArgumentError, fn -> step.(net) end)
+
+      assert_raise ArgumentError, ~r/real time/, fn -> refute_sent(peer, {:tx, _}) end
+    end
+
+    test "a scenario fails when one exits by itself, with its output in the timeline", ctx do
+      {message, timeline} =
+        failure(ctx, @os_node, fn net ->
+          {:ok, _} = rpc(net.a, "getblockcount")
+          System.cmd("pkill", ["-KILL", "-f", net.a.dir])
+          await(net, "its end", fn -> OsNode.status(net.a.os) != :running end)
+        end)
+
+      assert message =~ "a exited with 137"
+      assert timeline =~ ~r/ a +.*listening for peers/
+      assert timeline =~ "exited 137"
+    end
+
+    test "a scenario fails when one does not start, with what it printed", ctx do
+      {message, _} =
+        failure(ctx, [nodes: [a: {:exnode_os, args: ["--ban", "x"]}]], fn _ -> :ok end)
+
+      assert message =~ "a exited with 1:"
+      assert message =~ "invalid --ban target"
+    end
+  end
+
   describe "a scenario fails, leaving its timeline," do
     # Runs `fun` as a scenario of its own; returns the failure and the timeline.
-    defp failure(ctx, fun) do
+    defp failure(ctx, opts \\ @one_node, fun) do
       {error, _stderr} =
         ExUnit.CaptureIO.with_io(:stderr, fn ->
-          assert_raise ExUnit.AssertionError, fn -> Exnode.Lab.run(ctx, @one_node, fun) end
+          assert_raise ExUnit.AssertionError, fn -> Exnode.Lab.run(ctx, opts, fun) end
         end)
 
       {error.message, File.read!(Path.join(ctx.tmp_dir, "timeline.log"))}
