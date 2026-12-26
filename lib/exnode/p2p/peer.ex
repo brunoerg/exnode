@@ -1126,10 +1126,11 @@ defmodule Exnode.P2P.Peer do
   end
 
   defp tick_actions(%Data{node: node}) do
-    case Map.get(node, :tick_ms, @tick_ms) do
-      nil -> []
-      ms -> [{{:timeout, :tick}, ms, :tick}]
-    end
+    ms = Map.get(node, :tick_ms, @tick_ms)
+
+    if ms == nil or Clock.manual_ticks?(node[:clock]),
+      do: [],
+      else: [{{:timeout, :tick}, ms, :tick}]
   end
 
   defp maybe_ping(%Data{proto: %Proto{ping_nonce: nil, next_ping_at: next} = proto} = data, t)

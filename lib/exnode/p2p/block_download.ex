@@ -218,7 +218,7 @@ defmodule Exnode.P2P.BlockDownload do
 
   @impl true
   def init(opts) do
-    Process.send_after(self(), :tick, @tick_ms)
+    Clock.schedule_tick(opts[:clock], @tick_ms)
 
     {:ok,
      %{
@@ -508,7 +508,7 @@ defmodule Exnode.P2P.BlockDownload do
 
   @impl true
   def handle_info(:tick, st) do
-    Process.send_after(self(), :tick, @tick_ms)
+    Clock.schedule_tick(st.clock, @tick_ms)
     {:noreply, tick(st)}
   end
 

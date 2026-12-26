@@ -77,7 +77,8 @@ defmodule Exnode.Node do
     * `:name`: registered name prefix (default `Exnode.Node`)
     * `:clock`: the node's `Exnode.Clock` (default a new one, on the system
       time); every time-dependent component reads it, `setmocktime` sets
-      it, and `tick/1` runs the periodic work against it
+      it, and `tick/1` runs the periodic work against it. With
+      `Exnode.Clock.new(manual_ticks: true)` only `tick/1` runs it
   """
   use Supervisor
   import Bitwise
@@ -150,7 +151,8 @@ defmodule Exnode.Node do
 
   @doc """
   Runs the node's periodic work now, against its clock, and returns once it
-  has run (Core `mockscheduler` plus a `SendMessages` pass): BlockDownload's
+  has run (Core `mockscheduler` plus a `SendMessages` pass): the chain
+  state's (commit), the indexes' (catching up), BlockDownload's
   (stall and download timeouts), every peer's (timeouts, pings, sync,
   requests), then TxRelay's (request expiry, trickle) and Connman's
   (seeding, discouragement flush, outbound slots).
@@ -166,7 +168,10 @@ defmodule Exnode.Node do
         sup -> for {_, pid, _, _} <- DynamicSupervisor.which_children(sup), is_pid(pid), do: pid
       end
 
-    Exnode.Clock.tick([n.block_download | peers] ++ [n.tx_relay, n.banman, n.connman])
+    Exnode.Clock.tick(
+      [n.chain_state, n.filter_index, n.scripthash_index, n.block_download] ++
+        peers ++ [n.tx_relay, n.banman, n.connman]
+    )
   end
 
   @doc "The P2P port the node's listener bound (`listen: 0` picks a free one); nil if not listening."
@@ -509,6 +514,7 @@ defmodule Exnode.Node do
            node_name: name,
            store_dir: filters_store,
            snapshots: snapshots?,
+           clock: clock,
            chain_state: n.chain_state}
         ],
         else: []
@@ -520,6 +526,7 @@ defmodule Exnode.Node do
              node_name: name,
              store_dir: scripthash_store,
              snapshots: snapshots?,
+             clock: clock,
              chain_state: n.chain_state}
           ],
           else: []
@@ -637,6 +644,7 @@ defmodule Exnode.Node do
             pending_memory_bytes:
               Keyword.get(opts, :pending_memory_bytes, ChainState.default_pending_memory_bytes()),
             async_commit: Keyword.get(opts, :async_commit),
+            clock: clock,
             mempool: n.mempool,
             mempool_activity: mempool_activity,
             cache_bytes: Keyword.get(opts, :cache_bytes, 450 * 1024 * 1024),
@@ -674,6 +682,7 @@ defmodule Exnode.Node do
              mempool_policies: true,
              async_mempool: true,
              peer_sup: n.peer_sup,
+             manual_ticks: Exnode.Clock.manual_ticks?(clock),
              clock: fn -> Exnode.Clock.now_ms(clock) end}
           ]),
           group(
