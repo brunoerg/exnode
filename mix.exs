@@ -97,8 +97,8 @@ defmodule Exnode.MixProject do
     [
       {:elixir_make, "~> 0.9", runtime: false},
       {:jason, "~> 1.4"},
-      {:bandit, "~> 1.5"},
-      {:plug, "~> 1.16"},
+      {:bandit, "~> 1.16"},
+      {:plug, "~> 1.21"},
       {:rocksdb, "~> 3.1"},
       # Pure-Elixir script engine (Exnode.ScriptEngine.BitcoinScript), an
       # alternative to libbitcoinkernel. BITCOIN_SCRIPT_PATH builds against a
