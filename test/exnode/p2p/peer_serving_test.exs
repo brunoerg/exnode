@@ -13,6 +13,7 @@ defmodule Exnode.P2P.PeerServingTest do
   * getheaders with a locator over 101 entries disconnects; during IBD it is
     answered like any other, but with an empty headers message while the
     active chain has less than the minimum chain work;
+  * a block is announced, and in headers, only once getdata can serve it;
   * BIP157: a filter type other than basic, a start above the stop
     height, or too wide a range disconnects; a range the index has not
     reached gets no answer; getcfheaders from height 0 has an all-zero
@@ -252,6 +253,49 @@ defmodule Exnode.P2P.PeerServingTest do
       )
 
     assert hashes.(before_pong(sock)) == Enum.slice(active, 50..119)
+  end
+
+  test "a block is announced, and in headers, once it is committed: getdata has it then", %{
+    tmp_dir: dir,
+    bs: bs
+  } do
+    # The active tip gets ahead of the committed one, as it does while a commit
+    # is written to a slow disk.
+    %{n: n} = TestNode.start(Path.join(dir, "held"), commit_at_tip: false)
+    {before, [last]} = Enum.split(bs, 149)
+    TestNode.load_chain(n, before)
+    State.commit_now(n.chain_state)
+    {pid, sock, _ref} = peer(n, tip_time(bs))
+
+    TestNode.load_chain(n, [last])
+    assert State.view_tip(State.view(n.chain_state)).height == 150
+    assert State.view_committed(State.view(n.chain_state)) == 149
+
+    hash = last.header.hash
+    loc = [Enum.at(bs, 147).header.hash]
+    getheaders = {:getheaders, %{locator: loc, hash_stop: <<0::256>>}}
+
+    announced? = fn msgs ->
+      Enum.any?(msgs, &match?({:inv, [%{type: :block, hash: ^hash}]}, &1))
+    end
+
+    Clock.tick(pid)
+    :ok = FakePeer.send_msgs(sock, getheaders)
+    msgs = before_pong(sock)
+    refute announced?.(msgs)
+    assert [[h149]] = for({:headers, hs} <- msgs, do: hs)
+    assert h149.hash == Enum.at(bs, 148).header.hash
+
+    State.commit_now(n.chain_state)
+    Clock.tick(pid)
+    :ok = FakePeer.send_msgs(sock, getheaders)
+    msgs = before_pong(sock)
+    assert announced?.(msgs)
+    assert [[_, %{hash: ^hash}]] = for({:headers, hs} <- msgs, do: hs)
+
+    :ok = FakePeer.send_msgs(sock, {:getdata, [%{type: :block, witness: true, hash: hash}]})
+    assert [{:block, raw}] = for({:block, _} = m <- before_pong(sock), do: m)
+    assert raw == last.raw
   end
 
   describe "BIP157" do
