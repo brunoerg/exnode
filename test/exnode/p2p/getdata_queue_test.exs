@@ -137,12 +137,18 @@ defmodule Exnode.P2P.GetdataQueueTest do
     assert [hd(got)] == FakePeer.recv(sock2, ["cmpctblock"], 1)
     refute_received :cache_decode
 
-    # A cache hit never authorizes serving a disconnected block.
+    # A cache hit authorizes nothing: a disconnected block is served while it
+    # is recent, and no longer once 30 days of work were done since.
     prev = Enum.at(bs, -2).header
     fork = BB.build(prev, [BB.coinbase(150, 25 * 100_000_000, <<0x52>>)])
     child = BB.build(fork.header, [BB.coinbase(151, 25 * 100_000_000)])
     State.submit_block(n.chain_state, fork)
     assert {:ok, :connected} = State.submit_block(n.chain_state, child)
+    :ok = FakePeer.send_msgs(sock, {:getdata, [compact]})
+    assert [hd(got)] == FakePeer.recv(sock, ["notfound", "cmpctblock"], 1)
+
+    later = Enum.scan(1..4_319, child.header, fn _, h -> BB.next_header(h) end)
+    {:ok, _} = Exnode.Chain.Headers.process_headers(n.headers, later)
     :ok = FakePeer.send_msgs(sock, {:getdata, [compact]})
     assert [{"notfound", _}] = FakePeer.recv(sock, ["notfound", "cmpctblock"], 1)
   end
