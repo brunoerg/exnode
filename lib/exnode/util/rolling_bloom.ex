@@ -17,7 +17,7 @@ defmodule Exnode.Util.RollingBloom do
   The words and the generation counters live in an `:atomics` array: off
   the owner's heap (not copied by its garbage collections), changed in
   place, so `insert/2` returns the same handle. Only the owning process
-  uses it (TxRelay).
+  uses it (TxRelay, a peer).
 
   Positions differ from Core's: instead of MurmurHash3 seeded per hash
   function with a random tweak, a SHA-256 of a random tweak and the key
