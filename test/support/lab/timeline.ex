@@ -4,12 +4,16 @@ defmodule Exnode.Lab.Timeline do
   peer, disconnections, RPC calls, clock moves and log events. Peers and the
   log handler write to it directly (a public ETS table), so recording never
   waits for another process.
+
+  Log events of processes older than the timeline are of `:other`: a node that
+  an earlier test killed may still be going down. They are no errors of the
+  scenario.
   """
 
   @max_term 200
   @levels [:emergency, :alert, :critical, :error, :warning, :notice, :info, :debug]
 
-  defstruct [:table, :clock, :handler, :started, nodes: %{}]
+  defstruct [:table, :clock, :handler, :started, :older, :owner, nodes: %{}]
 
   @doc """
   A new timeline, attached to the VM's log events until `stop/1`. `nodes` maps
@@ -20,6 +24,8 @@ defmodule Exnode.Lab.Timeline do
       table: :ets.new(__MODULE__, [:ordered_set, :public, write_concurrency: true]),
       clock: clock,
       nodes: nodes,
+      owner: self(),
+      older: MapSet.new(Process.list()),
       handler: :"#{__MODULE__}.#{System.unique_integer([:positive])}",
       started: System.monotonic_time(:microsecond)
     }
@@ -42,11 +48,12 @@ defmodule Exnode.Lab.Timeline do
   def events(%__MODULE__{table: table}),
     do: for({_, _, _, source, event} <- :ets.tab2list(table), do: {source, event})
 
-  @doc "The log events at level error or above."
+  @doc "The log events at level error or above, but for those of `:other`."
   def errors(timeline),
     do:
       for(
         {source, {level, text}} when is_binary(text) <- events(timeline),
+        source != :other,
         level in @levels and :logger.compare_levels(level, :error) != :lt,
         do: if(source == :log, do: text, else: "#{source}: #{text}")
       )
@@ -66,11 +73,17 @@ defmodule Exnode.Lab.Timeline do
   @doc false
   def log(%{level: level} = event, %{config: %{timeline: timeline}}) do
     text = :logger_formatter.format(event, %{template: [:msg], single_line: true})
-    add(timeline, node_of(self(), timeline.nodes), {level, IO.chardata_to_string(text)})
+    add(timeline, source(self(), timeline), {level, IO.chardata_to_string(text)})
   end
 
-  # The handler runs in the process that logs: its node is the supervisor it
-  # descends from.
+  # The handler runs in the process that logs. The test's own is older, too.
+  defp source(pid, timeline) do
+    if pid != timeline.owner and MapSet.member?(timeline.older, pid),
+      do: :other,
+      else: node_of(pid, timeline.nodes)
+  end
+
+  # Its node is the supervisor it descends from.
   defp node_of(pid, nodes) do
     case Process.info(pid, [:registered_name, :parent]) do
       [registered_name: name, parent: _] when is_map_key(nodes, name) -> nodes[name]

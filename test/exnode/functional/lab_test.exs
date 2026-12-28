@@ -223,6 +223,29 @@ defmodule Exnode.Functional.LabTest do
       assert timeline =~ "[error] something broke"
     end
 
+    test "but not when a process of before the scenario logged one", ctx do
+      older =
+        spawn_link(fn ->
+          receive do
+            {:log, from} ->
+              Logger.error("still going down")
+              send(from, :logged)
+          end
+        end)
+
+      # Which fails for its own error, not that one.
+      {message, timeline} =
+        failure(ctx, fn _net ->
+          send(older, {:log, self()})
+          assert_receive :logged, 5_000
+          Logger.error("something broke")
+        end)
+
+      assert message =~ "something broke"
+      refute message =~ "still going down"
+      assert timeline =~ "[error] still going down"
+    end
+
     test "when a node logged an error, under the node's name", ctx do
       {message, _} =
         failure(ctx, fn net ->
