@@ -8,16 +8,6 @@ defmodule Exnode.Functional.RolesTest do
   # Coinbases of the first blocks can be spent: `Chain.coin(chain, 1..10)`.
   defp mature_chain, do: Chain.mine(Chain.recent(), 110)
 
-  defp await_tip(net, nodes, chain) do
-    await(net, "every node at height #{chain.height}", fn ->
-      Enum.all?(nodes, &tip?(&1, chain))
-    end)
-  end
-
-  defp await_mempool(net, nodes, txs, what) do
-    await(net, what, fn -> Enum.all?(nodes, &mempool?(&1, txs)) end)
-  end
-
   matrix "blocks and reorgs reach the other node", [:a, :b] do
     connect(net.b, net.a)
     chain = Chain.mine(Chain.recent(), 20)
@@ -56,18 +46,18 @@ defmodule Exnode.Functional.RolesTest do
 
     t1 = Coins.spend([Chain.coin(chain, 1)], 1_000)
     send_tx(net.a, t1)
-    await_mempool(net, nodes, [t1], "a's tx at b")
+    await_mempool(net, nodes, [t1])
 
     t2 = Coins.spend([Chain.coin(chain, 2)], 2_000)
     t3 = Coins.spend([Coins.coin(t2)], 1_500)
     send_tx(net.b, t2)
     send_tx(net.b, t3)
-    await_mempool(net, nodes, [t1, t2, t3], "b's txs at a")
+    await_mempool(net, nodes, [t1, t2, t3])
 
     chain = Chain.mine_txs(chain, [t1, t2, t3])
     peer(net.a, chain: chain)
     await_tip(net, nodes, chain)
-    await_mempool(net, nodes, [], "empty mempools")
+    await_mempool(net, nodes, [])
   end
 
   matrix "a parent without a fee is relayed with the child that pays for it", [:a, :b] do
@@ -83,7 +73,7 @@ defmodule Exnode.Functional.RolesTest do
 
     result = rpc!(net.a, "submitpackage", [[raw_hex(parent), raw_hex(child)]])
     assert result["package_msg"] == "success"
-    await_mempool(net, nodes, [parent, child], "the package at b")
+    await_mempool(net, nodes, [parent, child])
   end
 
   matrix "an orphan is held until its parent, asked of the same peer, is in", [:a] do
@@ -96,7 +86,7 @@ defmodule Exnode.Functional.RolesTest do
     alice = peer(net.a, name: "alice", txs: [parent, child], version: %{relay: true})
 
     deliver(alice, {:inv, [%{type: :tx, witness: false, hash: child.txid}]})
-    await_mempool(net, [net.a], [parent, child], "the orphan and its parent")
+    await_mempool(net, [net.a], [parent, child])
   end
 
   matrix "a peer that breaks the protocol is dropped", [:a] do

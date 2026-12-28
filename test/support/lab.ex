@@ -22,6 +22,7 @@ defmodule Exnode.Lab do
       clock is shared by the nodes and stands still until `advance/2` or
       the `setmocktime` RPC moves it.
     * `:allow_errors`: do not fail on logged errors (default false).
+    * `:differs`: see `matrix/4`.
 
   ## Kinds of nodes
 
@@ -32,7 +33,8 @@ defmodule Exnode.Lab do
 
   Options of any kind: `:connect`, the nodes it keeps a connection to (names of
   nodes before it, or `{host, port}`); `:v2`, whether it speaks the v2 transport
-  (default true); `:start`, false to leave it to `start/2` (OS processes only).
+  (default true); `:filters`, whether it indexes and serves block filters
+  (default false); `:start`, false to leave it to `start/2` (OS processes only).
   Then, for `:exnode`, those of `Exnode.Node`; for the others `:args`, more
   arguments of the command line.
 
@@ -64,7 +66,7 @@ defmodule Exnode.Lab do
   use ExUnit.CaseTemplate
 
   alias Exnode.Clock
-  alias Exnode.Lab.{Chain, Idle, OsNode, Peer, Timeline}
+  alias Exnode.Lab.{Chain, Coverage, Idle, OsNode, Peer, Timeline}
   alias Exnode.Test.Coins
   alias Exnode.Test.Node, as: TestNode
 
@@ -105,7 +107,12 @@ defmodule Exnode.Lab do
       matrix "a tx reaches the other node", [:a, b: [connect: [:a]]] do
 
   runs with a/b as exnode/exnode, exnode/core, core/exnode and core/core. The
-  options of a role are those of any kind of node.
+  options of a role are those of any kind of node. Options, besides those of
+  `scenario/3`:
+    * `:kinds`: the kinds to mix (default `[:exnode, :core]`)
+    * `:differs`: a known difference of exnode from Core. In the mixes with
+      exnode the scenario has to fail with a message containing this text; when
+      it no longer does, the difference is gone, and so should the option be.
   """
   defmacro matrix(name, roles, opts \\ [], do: body) do
     roles =
@@ -114,7 +121,15 @@ defmodule Exnode.Lab do
         role -> {role, []}
       end)
 
-    for kinds <- mixes(length(roles)) do
+    {all_kinds, opts} = Keyword.pop(opts, :kinds, [:exnode, :core])
+    {differs, opts} = Keyword.pop(opts, :differs)
+
+    for kinds <- mixes(length(roles), all_kinds) do
+      opts =
+        if differs && kinds != Enum.map(kinds, fn _ -> :core end),
+          do: [differs: differs] ++ opts,
+          else: opts
+
       nodes =
         for {{role, role_opts}, kind} <- Enum.zip(roles, kinds), do: {role, {kind, role_opts}}
 
@@ -128,8 +143,8 @@ defmodule Exnode.Lab do
     end
   end
 
-  defp mixes(0), do: [[]]
-  defp mixes(n), do: for(kind <- [:exnode, :core], rest <- mixes(n - 1), do: [kind | rest])
+  defp mixes(0, _), do: [[]]
+  defp mixes(n, all), do: for(kind <- all, rest <- mixes(n - 1, all), do: [kind | rest])
 
   @doc false
   def core?(opts), do: Enum.any?(opts[:nodes], fn {_, spec} -> elem(kind(spec), 0) == :core end)
@@ -139,6 +154,34 @@ defmodule Exnode.Lab do
 
   @doc false
   def run(ctx, opts, fun) do
+    case Keyword.pop(opts, :differs) do
+      {nil, opts} -> run_net(ctx, opts, fun)
+      {text, opts} -> run_differing(ctx, opts, fun, text)
+    end
+  end
+
+  defp run_differing(ctx, opts, fun, text) do
+    failure =
+      try do
+        run_net(ctx, Keyword.put(opts, :quiet, true), fun)
+        nil
+      rescue
+        error in ExUnit.AssertionError -> error
+      end
+
+    cond do
+      failure == nil ->
+        ExUnit.Assertions.flunk("passes now: the known difference from Core is gone")
+
+      String.contains?(Exception.message(failure), text) ->
+        :ok
+
+      true ->
+        raise failure
+    end
+  end
+
+  defp run_net(ctx, opts, fun) do
     {:ok, _} = Application.ensure_all_started(:inets)
 
     specs =
@@ -186,7 +229,10 @@ defmodule Exnode.Lab do
       kind, reason ->
         path = Path.join(ctx.tmp_dir, "timeline.log")
         Timeline.write(timeline, path, title(ctx))
-        IO.puts(:stderr, "\ntimeline of the failed scenario: #{path}")
+
+        if not Keyword.get(opts, :quiet, false),
+          do: IO.puts(:stderr, "\ntimeline of the failed scenario: #{path}")
+
         :erlang.raise(kind, reason, __STACKTRACE__)
     after
       # Before the nodes stop: they log, and the table goes with this process.
@@ -202,11 +248,13 @@ defmodule Exnode.Lab do
   defp start_node(%{kind: :exnode} = node, opts) do
     {v2, opts} = Keyword.pop(opts, :v2, true)
     {connect, opts} = Keyword.pop(opts, :connect, [])
+    {filters, opts} = Keyword.pop(opts, :filters, false)
+    filters = [block_filter_index: filters, peer_block_filters: filters]
 
     started =
       TestNode.start(
         node.dir,
-        Keyword.merge([listen: 0, rpc_port: 0, v2_transport: v2], opts) ++
+        Keyword.merge([listen: 0, rpc_port: 0, v2_transport: v2] ++ filters, opts) ++
           [
             connect: targets(node, connect),
             name: node.name,
@@ -378,6 +426,8 @@ defmodule Exnode.Lab do
     * `:txs`: served when asked for by txid
     * `:withhold`: blocks of the chain it never sends, asked or not
     * `:version`: fields of its version message
+    * `:features`: messages it sends between version and verack
+    * `:refused`: true if the node must not let it in
   """
   def peer(node, opts \\ []) do
     name = Keyword.get_lazy(opts, :name, fn -> "peer#{System.unique_integer([:positive])}" end)
@@ -385,12 +435,14 @@ defmodule Exnode.Lab do
     {:ok, pid} = DynamicSupervisor.start_child(node.lab, {Peer, opts})
     peer = %Peer{pid: pid, name: name, lab: node.lab, real_time: node.real_time}
     settle(peer)
+    if opts[:refused], do: assert_disconnected(peer), else: assert_ready(peer)
+    peer
+  end
 
+  defp assert_ready(peer) do
     check(peer, fn ->
       if not Peer.ready?(peer), do: fail(peer, "did not complete the handshake", [])
     end)
-
-    peer
   end
 
   @doc """
@@ -401,6 +453,18 @@ defmodule Exnode.Lab do
   def connect(from, to, opts \\ []) do
     v2 = Keyword.get(opts, :v2, true)
     rpc!(from, "addconnection", ["127.0.0.1:#{to.port}", "outbound-full-relay", v2])
+    :ok
+  end
+
+  @doc "`peer` now has `chain`, and announces the blocks that are new to it."
+  def announce(peer, %Chain{} = chain) do
+    :ok = Peer.announce(peer, chain)
+    settle(peer)
+  end
+
+  @doc "`from` ends its connection to `to` (the `disconnectnode` RPC)."
+  def disconnect(from, to) do
+    rpc!(from, "disconnectnode", ["127.0.0.1:#{to.port}"])
     :ok
   end
 
@@ -432,6 +496,21 @@ defmodule Exnode.Lab do
         {:error, unread} -> fail(peer, "was not sent #{what}", unread)
       end
     end)
+  end
+
+  @doc "Like `assert_sent/2`, but lets time pass (`await/3`) until the node sends it."
+  defmacro await_sent(net, peer, pattern) do
+    quote do
+      Exnode.Lab.await(
+        unquote(net),
+        "a message to #{unquote(peer).name}: " <> unquote(Macro.to_string(pattern)),
+        fn ->
+          with {:ok, msg} <- Peer.find(unquote(peer), &match?(unquote(pattern), &1)),
+               do: msg,
+               else: (_ -> nil)
+        end
+      )
+    end
   end
 
   @doc """
@@ -533,6 +612,7 @@ defmodule Exnode.Lab do
          do: ExUnit.Assertions.flunk("#{node.label}: no answer to #{method}: #{inspect(reason)}")
 
     Timeline.add(node.timeline, node.label, {:rpc, {method, params, result}})
+    Coverage.add(node.kind, {:rpc, method})
     settle(node)
     result
   end
@@ -591,6 +671,22 @@ defmodule Exnode.Lab do
   @doc "Whether the node's mempool holds these `txs` and no others."
   def mempool?(node, txs),
     do: Enum.sort(rpc!(node, "getrawmempool")) == txs |> Enum.map(&hex(&1.txid)) |> Enum.sort()
+
+  @doc "`await/3` for every node of `nodes` to be at the tip of `chain`."
+  def await_tip(net, nodes, chain) do
+    await(net, "#{labels(nodes)} at height #{chain.height}", fn ->
+      Enum.all?(nodes, &tip?(&1, chain))
+    end)
+  end
+
+  @doc "`await/3` for the mempool of every node of `nodes` to hold these `txs` and no others."
+  def await_mempool(net, nodes, txs) do
+    await(net, "#{labels(nodes)} with #{length(txs)} given txs in the mempool", fn ->
+      Enum.all?(nodes, &mempool?(&1, txs))
+    end)
+  end
+
+  defp labels(nodes), do: Enum.map_join(nodes, ", ", & &1.label)
 
   @doc "Submits `tx` to the node (`sendrawtransaction`), which must accept it."
   def send_tx(node, tx), do: rpc!(node, "sendrawtransaction", [raw_hex(tx)])

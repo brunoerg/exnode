@@ -60,6 +60,9 @@ defmodule Exnode.RPC.Methods do
 
   def known?(m), do: Map.has_key?(@dispatch, m)
 
+  @doc "Every method served, sorted."
+  def names, do: @dispatch |> Map.keys() |> Enum.sort()
+
   def call(method, params, ctx) do
     case Map.get(@dispatch, method) do
       {mod, fun} -> apply(mod, fun, [params, ctx])
