@@ -18,6 +18,35 @@ defmodule Exnode.Functional.RandomTest do
     end
   end
 
+  # Programs that failed once.
+  @programs [
+    # RPC still showed c the tip from before the blocks its mempool knew of.
+    [
+      {:connect, 2, 1},
+      {:tx, 2, 24, 5},
+      {:connect, 0, 2},
+      {:mine, 1, 2, 255},
+      {:mine, 0, 3, 255},
+      {:mine, 1, 3, 255}
+    ],
+    # The same, for a tx that only blocks b did not show yet made valid.
+    [
+      {:mine, 2, 1, 255},
+      {:connect, 2, 1},
+      {:fork, 0, 4, 3, 255},
+      {:connect, 1, 0},
+      {:fork, 0, 2, 2, 169},
+      {:tx, 1, 13, 3}
+    ]
+  ]
+
+  for {program, i} <- Enum.with_index(@programs, 1) do
+    @program program
+    test "exnode nodes agree with the model: program #{i}", ctx do
+      Random.run(ctx, [:exnode, :exnode, :exnode], @program)
+    end
+  end
+
   @tag :interop
   property "exnode and Core agree with the model and with each other", ctx do
     check all(program <- Random.program(), max_runs: runs(6), max_shrinking_steps: 20) do

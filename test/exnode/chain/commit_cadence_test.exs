@@ -7,7 +7,8 @@ defmodule Exnode.Chain.CommitCadenceTest do
   commit voids the prefetched answers in flight, and a short timer on slow
   blocks left prefetch nothing to use. The threshold does not follow
   `batch_blocks`: a large batch must not start the short timer early.
-  With no more work to come the batch is committed at once.
+  With no more work to come the batch is committed at once, and near the tip
+  before the mempool is told of its blocks.
   """
   use ExUnit.Case, async: true
 
@@ -90,6 +91,37 @@ defmodule Exnode.Chain.CommitCadenceTest do
     # Block 51: 99 behind.
     assert {:ok, :connected} = State.submit_block(cs, Enum.at(bs, 50))
     assert committed(cs) == 51
+  end
+
+  test "near the tip, but not far from it, the mempool is told of committed blocks only",
+       %{tmp_dir: dir} do
+    bs = for raw <- BB.read_chain(@chain), do: elem(Block.decode_exact(raw), 1)
+    {:ok, kv} = KV.open(Path.join(dir, "kv"))
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    mempool = :"mempool_#{System.unique_integer([:positive])}"
+    Process.register(self(), mempool)
+
+    {:ok, cs} =
+      State.start_link(
+        params: @p,
+        headers: hs,
+        kv: kv,
+        hot: Path.join(dir, "hot"),
+        batch_ms: 3_600_000,
+        near_tip_blocks: 100,
+        mempool: mempool,
+        prefetch_depth: 0
+      )
+
+    {:ok, _} = Headers.process_headers(hs, Enum.map(bs, & &1.header))
+
+    # Near the tip from 51 on.
+    for {b, height} <- Enum.with_index(Enum.take(bs, 60), 1) do
+      hash = b.header.hash
+      assert {:ok, :connected} = State.submit_block(cs, b)
+      assert_receive {:mempool_update, ^hash, _}
+      assert committed(cs) == if(height <= 50, do: 0, else: height)
+    end
   end
 
   # Blocks 1..99 and two branches of the same work above: the best header is on
