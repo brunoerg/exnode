@@ -229,6 +229,16 @@ defmodule Exnode.Mempool do
   def end_load(server, unbroadcast),
     do: GenServer.call(server, {:end_load, unbroadcast}, :infinity)
 
+  @doc "Those of `txids` that are in the mempool are still to be broadcast."
+  def add_unbroadcast(server, txids),
+    do: GenServer.call(server, {:add_unbroadcast, txids}, :infinity)
+
+  @doc """
+  What `Exnode.Mempool.Dump.write/3` writes: `{:ok, txs, unbroadcast}`, or
+  `:loading` before the file of the last run is loaded.
+  """
+  def dump_contents(server), do: GenServer.call(server, :dump_contents, :infinity)
+
   @doc "Waits until the mempool has applied the chain state's updates up to `tip_hash`."
   def sync_to(server, tip_hash), do: GenServer.call(server, {:sync_to, tip_hash}, :infinity)
 
@@ -339,9 +349,18 @@ defmodule Exnode.Mempool do
 
   def handle_call({:end_load, unbroadcast}, _from, %{load: {:loading, ref}} = st) do
     Process.demonitor(ref, [:flush])
-    st = %{st | load: :done, unbroadcast: MapSet.union(st.unbroadcast, MapSet.new(unbroadcast))}
-    {:reply, :ok, prune_unbroadcast(st)}
+    {:reply, :ok, put_unbroadcast(%{st | load: :done}, unbroadcast)}
   end
+
+  def handle_call({:add_unbroadcast, txids}, _from, st),
+    do: {:reply, :ok, put_unbroadcast(st, txids)}
+
+  def handle_call(:dump_contents, _from, %{load: :done} = st) do
+    {txs, unbroadcast} = contents(st)
+    {:reply, {:ok, txs, unbroadcast}, st}
+  end
+
+  def handle_call(:dump_contents, _from, st), do: {:reply, :loading, st}
 
   def handle_call({:submit_package, txs}, from, st),
     do: handle_call({:submit_package, txs, []}, from, st)
@@ -642,10 +661,20 @@ defmodule Exnode.Mempool do
 
   def terminate(_reason, _st), do: :ok
 
-  defp dump(st) do
+  # Only the serialized txs: a message copies all but large binaries.
+  defp contents(st) do
     pool = st.state.pool
-    txs = for e <- Pool.parents_first(pool), do: {e.tx, e.time}
-    unbroadcast = Enum.filter(st.unbroadcast, &Pool.exists?(pool, &1))
+
+    txs =
+      for e <- Pool.parents_first(pool) do
+        {%Tx{raw: e.tx.raw || IO.iodata_to_binary(Tx.encode(e.tx))}, e.time}
+      end
+
+    {txs, Enum.filter(st.unbroadcast, &Pool.exists?(pool, &1))}
+  end
+
+  defp dump(st) do
+    {txs, unbroadcast} = contents(st)
 
     case Dump.write(st.persist.path, txs, unbroadcast) do
       {:ok, bytes} ->
@@ -654,6 +683,11 @@ defmodule Exnode.Mempool do
       {:error, reason} ->
         Logger.warning("could not write #{st.persist.path}: #{inspect(reason)}")
     end
+  end
+
+  defp put_unbroadcast(st, txids) do
+    known = Enum.filter(txids, &Pool.exists?(st.state.pool, &1))
+    %{st | unbroadcast: MapSet.union(st.unbroadcast, MapSet.new(known))}
   end
 
   # Core removeUnchecked: a tx leaving the mempool leaves the unbroadcast

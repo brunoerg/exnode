@@ -45,6 +45,8 @@ defmodule Exnode.RPC.Methods do
     "getmempoolinfo" => {MempoolRPC, :getmempoolinfo},
     "testmempoolaccept" => {MempoolRPC, :testmempoolaccept},
     "submitpackage" => {MempoolRPC, :submitpackage},
+    "savemempool" => {MempoolRPC, :savemempool},
+    "importmempool" => {MempoolRPC, :importmempool},
     # Network & node control
     "setmocktime" => {Net, :setmocktime},
     "uptime" => {Net, :uptime},

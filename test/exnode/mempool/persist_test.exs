@@ -109,6 +109,7 @@ defmodule Exnode.Mempool.PersistTest do
       end)
 
     assert_receive {:ok, _, _}
+    assert Mempool.dump_contents(mp) == :loading
     Process.exit(loader, :shutdown)
     assert Mempool.stats(mp).loaded == false
     stop_supervised!(:mempool)

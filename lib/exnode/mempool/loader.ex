@@ -14,6 +14,8 @@ defmodule Exnode.Mempool.Loader do
   a tx failed for the lack of it.
 
   The mempool watches this process: `Exnode.Mempool.begin_load/1`.
+
+  `import_file/3` does the same with any file, for the RPC `importmempool`.
   """
   use Task, restart: :temporary
   require Logger
@@ -35,40 +37,80 @@ defmodule Exnode.Mempool.Loader do
     mempool = Keyword.fetch!(opts, :mempool)
 
     with {:ok, path, expiry} <- Mempool.begin_load(mempool) do
-      oldest = Keyword.fetch!(opts, :clock).() - expiry
-      counts = %{loaded: 0, known: 0, expired: 0, failed: 0}
+      now = Keyword.fetch!(opts, :clock).()
 
-      unbroadcast =
-        case Dump.read(path, @batch, counts, &load(mempool, &1, oldest, &2)) do
-          :missing ->
-            []
+      case read(mempool, path, &(&1 > now - expiry && &1)) do
+        {:ok, unbroadcast} -> Mempool.end_load(mempool, unbroadcast)
+        _missing_or_damaged -> Mempool.end_load(mempool, [])
+      end
+    end
+  end
 
-          {:ok, counts, unbroadcast} ->
-            log(counts, unbroadcast)
-            unbroadcast
+  @doc """
+  Puts the txs of the file `path` into the mempool, in this process. `:ok`, or
+  `:error` (logged) if the file is missing or damaged; what came before the
+  damage is in the mempool then, as with Core. Options:
+    * `:now`: unix seconds
+    * `:use_current_time`: the entry times are `:now`, not those of the file
+    * `:apply_unbroadcast_set`: take over which txs are still to be broadcast
+  """
+  # Core: LoadMempool with ImportMempoolOptions
+  def import_file(mempool, path, opts) do
+    now = Keyword.fetch!(opts, :now)
 
-          {:error, reason, counts} ->
-            Logger.warning("could not read all of #{path}: #{inspect(reason)}; going on")
-            log(counts, [])
-            []
-        end
+    entry_time =
+      if opts[:use_current_time] do
+        fn _ -> now end
+      else
+        {_, %{expiry: expiry}} = Mempool.fee_info(mempool)
+        &(&1 > now - expiry && &1)
+      end
 
-      Mempool.end_load(mempool, unbroadcast)
+    case read(mempool, path, entry_time) do
+      {:ok, unbroadcast} ->
+        if opts[:apply_unbroadcast_set], do: Mempool.add_unbroadcast(mempool, unbroadcast)
+        :ok
+
+      :missing ->
+        Logger.warning("could not import #{path}: there is no such file")
+        :error
+
+      :error ->
+        :error
+    end
+  end
+
+  # `entry_time`: from the time in the file; false for a tx that is expired.
+  defp read(mempool, path, entry_time) do
+    counts = %{loaded: 0, known: 0, expired: 0, failed: 0}
+
+    case Dump.read(path, @batch, counts, &load(mempool, &1, entry_time, &2)) do
+      :missing ->
+        :missing
+
+      {:ok, counts, unbroadcast} ->
+        log(counts, unbroadcast)
+        {:ok, unbroadcast}
+
+      {:error, reason, counts} ->
+        Logger.warning("could not read all of #{path}: #{inspect(reason)}; going on")
+        log(counts, [])
+        :error
     end
   end
 
   defp log(counts, unbroadcast) do
     Logger.info(
-      "mempool loaded from disk: #{counts.loaded} txs, #{counts.failed} not accepted, " <>
+      "mempool file loaded: #{counts.loaded} txs, #{counts.failed} not accepted, " <>
         "#{counts.expired} expired, #{counts.known} already there, " <>
         "#{length(unbroadcast)} not broadcast yet"
     )
   end
 
-  defp load(mempool, batch, oldest, counts) do
-    {expired, batch} = Enum.split_with(batch, fn {_tx, time} -> time <= oldest end)
-    counts = %{counts | expired: counts.expired + length(expired)}
-    submit(mempool, batch, counts, @retry_ms)
+  defp load(mempool, batch, entry_time, counts) do
+    kept = for {tx, time} <- batch, time = entry_time.(time), do: {tx, time}
+    counts = %{counts | expired: counts.expired + length(batch) - length(kept)}
+    submit(mempool, kept, counts, @retry_ms)
   end
 
   defp submit(mempool, batch, counts, retry_ms) do

@@ -3,6 +3,7 @@ defmodule Exnode.Functional.MempoolPersistTest do
   use Exnode.Lab
 
   alias Exnode.Clock
+  alias Exnode.Mempool.Dump
 
   @expiry 336 * 3600
 
@@ -122,6 +123,101 @@ defmodule Exnode.Functional.MempoolPersistTest do
     start(net.a)
     loaded(net, net.a)
     assert mempool?(net.a, [])
+  end
+
+  matrix "savemempool writes it at any time", [:a], kinds: [:exnode_os, :core] do
+    {_, txs} = fill(net, net.a)
+    # For the chain to be on disk.
+    assert stop(net.a) == 0
+    start(net.a)
+    await_mempool(net, [net.a], txs)
+    loaded(net, net.a)
+    File.rm!(file(net.a))
+    assert rpc!(net.a, "savemempool") == %{"filename" => file(net.a)}
+    # Killed, it does not write it again.
+    kill(net.a)
+    if net.a.kind == :exnode_os, do: restore(net.a)
+    start(net.a)
+    loaded(net, net.a)
+    await_mempool(net, [net.a], txs)
+
+    old = File.read!(file(net.a))
+    File.mkdir!(file(net.a) <> ".new")
+    assert {:error, -1, "Unable to dump mempool to disk"} = rpc(net.a, "savemempool")
+    assert File.read!(file(net.a)) == old
+  end
+
+  matrix "importmempool adds the txs of a file", [:a, :b] do
+    {chain, [parent | _] = txs} = fill(net, net.a)
+    peer(net.b, chain: chain)
+    await_tip(net, [net.b], chain)
+    own = Coins.spend([Chain.coin(chain, 3)], 1_000)
+    send_tx(net.b, own)
+    send_tx(net.b, parent)
+    %{"filename" => path} = rpc!(net.a, "savemempool")
+    times = fn node -> for tx <- txs, do: rpc!(node, "getmempoolentry", [id(tx)])["time"] end
+    saved = times.(net.a)
+    # For a time of now to be another one.
+    Process.sleep(1_100)
+
+    assert rpc!(net.b, "importmempool", [path]) == %{}
+    assert mempool?(net.b, [own | txs])
+    assert rpc!(net.b, "getmempoolinfo")["unbroadcastcount"] == 2
+    [_, child_time, other_time] = times.(net.b)
+    assert child_time > Enum.at(saved, 1) and other_time > Enum.at(saved, 2)
+
+    options = %{use_current_time: false, apply_unbroadcast_set: true}
+    assert rpc!(net.b, "importmempool", [path, options]) == %{}
+    assert rpc!(net.b, "getmempoolinfo")["unbroadcastcount"] == 4
+
+    # A block takes its own tx, and those imported stay.
+    longer = Chain.mine_txs(chain, [own])
+    announce(peer(net.b, chain: chain), longer)
+    await_tip(net, [net.b], longer)
+    assert mempool?(net.b, txs)
+  end
+
+  matrix "imported with the times of the file, expired txs are left out", [:a] do
+    chain = Chain.mine(Chain.recent(), 110)
+    peer(net.a, chain: chain)
+    await_tip(net, [net.a], chain)
+    [old, recent] = txs = for h <- 1..2, do: Coins.spend([Chain.coin(chain, h)], 1_000)
+    now = System.os_time(:second)
+    path = Path.join(net.a.dir, "file.dat")
+    {:ok, _} = Dump.write(path, [{old, now - @expiry - 1}, {recent, now - 5_000}], [])
+
+    assert rpc!(net.a, "importmempool", [path, %{use_current_time: false}]) == %{}
+    assert mempool?(net.a, [recent])
+    assert rpc!(net.a, "getmempoolentry", [id(recent)])["time"] == now - 5_000
+    # With the time of now nothing is expired.
+    assert rpc!(net.a, "importmempool", [path]) == %{}
+    assert mempool?(net.a, txs)
+  end
+
+  matrix "importmempool waits for the initial block download", [:a] do
+    assert {:error, -10, _} = rpc(net.a, "importmempool", ["any.dat"])
+  end
+
+  matrix "what importmempool refuses", [:a] do
+    fill(net, net.a)
+    %{"filename" => path} = rpc!(net.a, "savemempool")
+    bad = path <> ".bad"
+    File.write!(bad, "nonsense, nonsense")
+    text = "Unable to import mempool file, see debug log for details."
+    assert {:error, -1, ^text} = rpc(net.a, "importmempool", [bad])
+    assert {:error, -1, ^text} = rpc(net.a, "importmempool", [path <> ".none"])
+    assert {:error, -1, ^text} = rpc(net.a, "importmempool", [Path.dirname(path)])
+    assert {:error, -3, _} = rpc(net.a, "importmempool", [1])
+    assert {:error, -3, _} = rpc(net.a, "importmempool", [path, 1])
+    assert {:error, -3, _} = rpc(net.a, "importmempool", [path, %{use_current_time: 1}])
+    assert rpc!(net.a, "getmempoolinfo")["size"] == 3
+  end
+
+  scenario "fee deltas cannot be applied", nodes: [a: :exnode] do
+    fill(net, net.a)
+    %{"filename" => path} = rpc!(net.a, "savemempool")
+    options = %{apply_fee_delta_priority: true}
+    assert {:error, -8, _} = rpc(net.a, "importmempool", [path, options])
   end
 
   scenario "a restart does not make a tx younger", nodes: [a: :exnode] do

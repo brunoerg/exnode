@@ -34,6 +34,7 @@ defmodule Exnode.RPC.Server do
     "testmempoolaccept" => ~w(rawtxs maxfeerate),
     "sendrawtransaction" => ~w(hexstring maxfeerate maxburnamount),
     "submitpackage" => ~w(package maxfeerate maxburnamount),
+    "importmempool" => ~w(filepath options),
     "getblockfilter" => ~w(blockhash filtertype),
     "setmocktime" => ~w(timestamp),
     "setban" => ~w(subnet command bantime absolute),
