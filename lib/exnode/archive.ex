@@ -83,7 +83,9 @@ defmodule Exnode.Archive do
     overwritten: MapSet.new(),
     # Blocks at or above it are read back expecting their witness
     # commitment (Core DeploymentActiveAfter(SEGWIT)); 0: every block.
-    segwit_height: 0
+    segwit_height: 0,
+    # The node's `Exnode.Clock` (nil: system time), for the batch's age.
+    clock: nil
   ]
 
   # --- query & codec delegations -----------------------------------------------
@@ -213,7 +215,8 @@ defmodule Exnode.Archive do
       defer_prune: defer_prune?,
       wpruned_live: wpruned_live,
       committed_live: committed_live,
-      segwit_height: Keyword.get(opts, :segwit_height, 0)
+      segwit_height: Keyword.get(opts, :segwit_height, 0),
+      clock: Keyword.get(opts, :clock)
     }
 
     case meta do
@@ -1403,7 +1406,7 @@ defmodule Exnode.Archive do
           a.batch
           | n: a.batch.n + 1,
             bytes: a.batch.bytes + byte_size(block.raw || <<>>),
-            since: a.batch.since || System.monotonic_time(:millisecond)
+            since: a.batch.since || Exnode.Clock.mono(a.clock, :millisecond)
         }
     }
 

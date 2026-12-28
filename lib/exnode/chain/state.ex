@@ -421,7 +421,8 @@ defmodule Exnode.Chain.State do
           prune_keep: if(opts[:prune_witness], do: opts[:prune_keep] || 288),
           segwit_height: p.segwit_height,
           strict_clean: strict_clean?,
-          defer_prune: snapshots?
+          defer_prune: snapshots?,
+          clock: opts[:clock]
         ]
         |> Enum.reject(&is_nil(elem(&1, 1)))
       )
@@ -1020,7 +1021,8 @@ defmodule Exnode.Chain.State do
 
   defp maybe_commit(st) do
     {n, bytes} = Archive.batch_size(st.a)
-    age = System.monotonic_time(:millisecond) - (Archive.batch_since(st.a) || 0)
+    now = Clock.mono(st.clock, :millisecond)
+    age = now - (Archive.batch_since(st.a) || now)
     idx = Headers.index(st.headers)
     best = HeaderIndex.best(idx)
     tip = Archive.tip(st.a)
