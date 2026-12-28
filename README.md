@@ -391,6 +391,7 @@ Common options:
 | `--blockfilterindex`, `--peerblockfilters` | BIP158 index, BIP157 serving |
 | `--indexscripthash`, `--restport <port>` | address index, Esplora REST API (no auth; keep it local) |
 | `--no-v2transport` | disable BIP324 |
+| `--no-persistmempool` | start with an empty mempool and do not save it on exit |
 
 `mix help exnode.node` lists all options. `scripts/soak.sh` runs and
 monitors a long testnet4 node.

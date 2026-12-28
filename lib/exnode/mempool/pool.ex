@@ -92,6 +92,31 @@ defmodule Exnode.Mempool.Pool do
   def exists_wtxid?(%__MODULE__{by_wtxid: w}, wtxid), do: Map.has_key?(w, wtxid)
   def by_wtxid(%__MODULE__{by_wtxid: w} = p, wtxid), do: (t = Map.get(w, wtxid)) && get(p, t)
 
+  @doc """
+  All entries, each after its parents, else in the order they came. (That order
+  alone is not enough: a reorg adds a parent again after its children.)
+  """
+  def parents_first(%__MODULE__{entries: entries} = p) do
+    {_, ordered} =
+      entries
+      |> Map.values()
+      |> Enum.sort_by(& &1.sequence)
+      |> Enum.reduce({MapSet.new(), []}, &visit(p, &1, &2))
+
+    Enum.reverse(ordered)
+  end
+
+  defp visit(p, e, {seen, ordered} = acc) do
+    if MapSet.member?(seen, e.txid) do
+      acc
+    else
+      {seen, ordered} =
+        Enum.reduce(e.parents, {MapSet.put(seen, e.txid), ordered}, &visit(p, get(p, &1), &2))
+
+      {seen, [e | ordered]}
+    end
+  end
+
   @doc "Core `GetConflictTx`: the mempool tx spending `outpoint`, or nil."
   def spender(%__MODULE__{spenders: s}, outpoint), do: Map.get(s, outpoint)
 

@@ -44,6 +44,13 @@ defmodule Exnode.Mempool do
   Listeners get `{:mempool_accepted, tx, result, origin}` for each tx
   added by `accept/3` or `submit_package/2`, `origin` being the calling
   process, and the `{:mempool_block, ...}` events.
+
+  With the option `:persist` (`%{path: path, dirty: atomics ref}`) the txs are
+  written to `path` (`Exnode.Mempool.Dump`) when the process is stopped in
+  order, and `Exnode.Mempool.Loader` puts them back at the next start. As in
+  Core, nothing is written before the last file was loaded, which would replace
+  it by a part. After a crash the mempool starts empty: a tx of the file may be
+  what crashed it. `dirty`, which outlives the process, tells one from the other.
   """
   use GenServer
   require Logger
@@ -51,7 +58,7 @@ defmodule Exnode.Mempool do
   alias Exnode.Chain.{Headers, HeaderIndex, View}
   alias Exnode.Chain.State, as: ChainState
   alias Exnode.Codec.Tx
-  alias Exnode.Mempool.{Accept, Linearize, Package, Pool}
+  alias Exnode.Mempool.{Accept, Dump, Linearize, Package, Pool}
   alias Exnode.Validation.ScriptFlags
 
   import Bitwise, only: [&&&: 2]
@@ -62,6 +69,10 @@ defmodule Exnode.Mempool do
   # BIP68 SEQUENCE_LOCKTIME_DISABLE_FLAG
   @seq_disable 0x80000000
 
+  # Writing a full mempool takes longer than the default 5 s on a slow disk.
+  def child_spec(opts),
+    do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, shutdown: 60_000}
+
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
 
   @doc """
@@ -69,6 +80,9 @@ defmodule Exnode.Mempool do
   The submission calls below wait with no timeout, as Core holds `cs_main`
   across them (`ProcessMessages`); a network caller is bounded by its peer's
   inactivity timeout.
+
+  Options, besides those of `Accept.accept/4`: `:unbroadcast` (announce it
+  until a peer asks for it), `:announce` (default true: tell the listeners).
   """
   def accept(server, %Tx{} = tx, args \\ []),
     do: GenServer.call(server, {:accept, tx, args}, :infinity)
@@ -204,14 +218,33 @@ defmodule Exnode.Mempool do
     :exit, _ -> %{}
   end
 
+  @doc """
+  The caller is about to load the file of the last run: `{:ok, path, expiry in
+  seconds}`, or `:none` if there is nothing to load. The load ends with
+  `end_load/2`, or with the caller, except when that is shut down.
+  """
+  def begin_load(server), do: GenServer.call(server, :begin_load, :infinity)
+
+  @doc "The file is loaded; those of `unbroadcast` that were accepted are still to be broadcast."
+  def end_load(server, unbroadcast),
+    do: GenServer.call(server, {:end_load, unbroadcast}, :infinity)
+
   @doc "Waits until the mempool has applied the chain state's updates up to `tip_hash`."
   def sync_to(server, tip_hash), do: GenServer.call(server, {:sync_to, tip_hash}, :infinity)
 
   @impl true
   def init(opts) do
+    # For terminate/2 to run.
+    Process.flag(:trap_exit, true)
     chain_state = Keyword.fetch!(opts, :chain_state)
+    persist = Keyword.get(opts, :persist)
+    crashed? = persist != nil and :atomics.exchange(persist.dirty, 1, 1) == 1
 
     st = %{
+      persist: persist,
+      # The last run's file: :pending, {:loading, monitor} or :done (Core
+      # GetLoadTried).
+      load: if(persist == nil or crashed?, do: :done, else: :pending),
       chain_state: chain_state,
       mempool_activity: Keyword.get(opts, :mempool_activity),
       headers: Keyword.fetch!(opts, :headers),
@@ -295,6 +328,19 @@ defmodule Exnode.Mempool do
 
   def handle_call({:test_accept, txs}, from, st) do
     call_or_barrier(st, from, {:test_accept, txs})
+  end
+
+  def handle_call(:begin_load, {pid, _}, %{load: :pending} = st) do
+    reply = {:ok, st.persist.path, st.state.opts.expiry}
+    {:reply, reply, %{st | load: {:loading, Process.monitor(pid)}}}
+  end
+
+  def handle_call(:begin_load, _from, st), do: {:reply, :none, st}
+
+  def handle_call({:end_load, unbroadcast}, _from, %{load: {:loading, ref}} = st) do
+    Process.demonitor(ref, [:flush])
+    st = %{st | load: :done, unbroadcast: MapSet.union(st.unbroadcast, MapSet.new(unbroadcast))}
+    {:reply, :ok, prune_unbroadcast(st)}
   end
 
   def handle_call({:submit_package, txs}, from, st),
@@ -392,6 +438,7 @@ defmodule Exnode.Mempool do
     unbroadcast_count = Enum.count(st.unbroadcast, &Pool.exists?(pool, &1))
 
     reply = %{
+      loaded: st.load == :done,
       size: Pool.size(pool),
       bytes: pool.total_vsize,
       usage: pool.total_usage,
@@ -568,6 +615,11 @@ defmodule Exnode.Mempool do
     {:noreply, st |> end_job(ref, {:crash, reason}) |> prune_unbroadcast() |> refresh_soon()}
   end
 
+  # The loader ended early. Shut down, the node is stopping: the file stays.
+  def handle_info({:DOWN, ref, :process, _, reason}, %{load: {:loading, ref}} = st) do
+    if reason == :shutdown, do: {:noreply, st}, else: {:noreply, %{st | load: :done}}
+  end
+
   # Idle-time linearization of changed clusters (Core TxGraph keeps its
   # main linearizations current), a bounded slice per message so calls
   # interleave. RBF diagrams and mining order then read them from the cache.
@@ -577,6 +629,32 @@ defmodule Exnode.Mempool do
   end
 
   def handle_info(_msg, st), do: {:noreply, st}
+
+  # Core: Shutdown, which calls DumpMempool. After a crash the state is not to
+  # be trusted.
+  @impl true
+  def terminate(reason, %{persist: persist} = st) when persist != nil do
+    if reason in [:normal, :shutdown] or match?({:shutdown, _}, reason) do
+      if st.load == :done, do: dump(st)
+      :atomics.put(persist.dirty, 1, 0)
+    end
+  end
+
+  def terminate(_reason, _st), do: :ok
+
+  defp dump(st) do
+    pool = st.state.pool
+    txs = for e <- Pool.parents_first(pool), do: {e.tx, e.time}
+    unbroadcast = Enum.filter(st.unbroadcast, &Pool.exists?(pool, &1))
+
+    case Dump.write(st.persist.path, txs, unbroadcast) do
+      {:ok, bytes} ->
+        Logger.info("mempool written to disk: #{length(txs)} txs, #{bytes} bytes")
+
+      {:error, reason} ->
+        Logger.warning("could not write #{st.persist.path}: #{inspect(reason)}")
+    end
+  end
 
   # Core removeUnchecked: a tx leaving the mempool leaves the unbroadcast
   # set. Readers filtered stale entries, but one evicted and later accepted
@@ -733,6 +811,7 @@ defmodule Exnode.Mempool do
 
   defp enqueue_accept(st, tx, args, reply, origin) do
     {unbroadcast, args} = Keyword.pop(args, :unbroadcast, false)
+    {announce, args} = Keyword.pop(args, :announce, true)
 
     cond do
       # Core: MemPoolAccept::PreChecks' first checks, with no chain access.
@@ -743,7 +822,15 @@ defmodule Exnode.Mempool do
         {:error, {:error, Accept.err(:reconsiderable, "mempool busy")}}
 
       true ->
-        job = %{reply: reply, origin: origin, tx: tx, args: args, unbroadcast: unbroadcast}
+        job = %{
+          reply: reply,
+          origin: origin,
+          tx: tx,
+          args: args,
+          unbroadcast: unbroadcast,
+          announce: announce
+        }
+
         {:ok, start_accept(st, job)}
     end
   end
@@ -992,7 +1079,7 @@ defmodule Exnode.Mempool do
           spawn_verify_job(st, job, ws, chain, next_attempts)
 
         {:complete, chain, {:ok, res, s}} ->
-          notify(st, {:mempool_accepted, job.tx, res, job.origin})
+          if job.announce, do: notify(st, {:mempool_accepted, job.tx, res, job.origin})
           reply_job(job, {:ok, res})
 
           unbroadcast =

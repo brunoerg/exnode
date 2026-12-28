@@ -51,6 +51,7 @@ defmodule Exnode.CLI do
     indexscripthash: :boolean,
     restport: :integer,
     v2transport: :boolean,
+    persistmempool: :boolean,
     proxy: :string,
     onion: :string,
     proxyrandomize: :boolean,
@@ -184,6 +185,7 @@ defmodule Exnode.CLI do
         index_scripthash: Keyword.get(opts, :indexscripthash, false),
         rest_port: opts[:restport],
         v2_transport: Keyword.get(opts, :v2transport, true),
+        persist_mempool: Keyword.get(opts, :persistmempool, true),
         proxy_randomize: Keyword.get(opts, :proxyrandomize, true),
         asmap: asmap
       ] ++
@@ -238,7 +240,7 @@ defmodule Exnode.CLI do
 
     # Under the application supervisor, so SIGTERM (init:stop) shuts the node
     # down in order and terminate callbacks run: Connman writes anchors.dat,
-    # AddrMan peers.dat, the chain state commits.
+    # AddrMan peers.dat, the mempool mempool.dat, the chain state commits.
     # The descriptor budget first (Exnode.FdBudget): a clear refusal now
     # instead of `emfile` deep into IBD.
     max_conn =

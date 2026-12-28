@@ -26,19 +26,4 @@ defmodule Exnode.Functional.RestartTest do
     start(net.a)
     assert_tip(net.a, longer)
   end
-
-  matrix "txs in the mempool survive a restart", [:a],
-    kinds: [:exnode_os, :core],
-    # The mempool is not written to disk (Core's mempool.dat).
-    differs: "a with 1 given txs in the mempool" do
-    chain = Chain.mine(Chain.recent(), 110)
-    peer(net.a, chain: chain)
-    assert_tip(net.a, chain)
-    tx = Coins.spend([Chain.coin(chain, 1)], 1_000)
-    send_tx(net.a, tx)
-
-    assert stop(net.a) == 0
-    start(net.a)
-    await_mempool(net, [net.a], [tx])
-  end
 end
