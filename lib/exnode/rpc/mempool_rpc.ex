@@ -98,7 +98,7 @@ defmodule Exnode.RPC.MempoolRPC do
 
     {:ok,
      obj([
-       {"loaded", true},
+       {"loaded", s.loaded},
        {"size", s.size},
        {"bytes", s.bytes},
        {"usage", s.usage},

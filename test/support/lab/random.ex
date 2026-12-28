@@ -180,22 +180,22 @@ defmodule Exnode.Lab.Random do
   defp step({:restart, n}, st) do
     label = label(st, n)
 
-    net =
+    {net, had} =
       case st.net[label] do
         %{kind: :exnode_os} = node ->
           kill(node)
           restore(node)
           start(node)
-          st.net
+          {st.net, []}
 
         _ ->
-          restart(st.net, label)
+          {restart(st.net, label), st.had[label]}
       end
 
     links = MapSet.reject(st.links, fn {from, to} -> label in [from, to] end)
-    # Killed, it may have lost its last blocks; the new peer has them. The
-    # mempool is lost in any case (exnode).
-    st = %{st | net: net, links: links, had: Map.put(st.had, label, [])}
+    # Killed, it may have lost its last blocks, which the new peer has, and it
+    # lost its mempool.
+    st = %{st | net: net, links: links, had: Map.put(st.had, label, had)}
     new_miner(%{st | heights: Map.put(st.heights, label, 0)}, label)
   end
 

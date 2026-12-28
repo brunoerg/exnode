@@ -8,7 +8,8 @@ defmodule Exnode.Node do
       ├─ Headers
       ├─ ScriptExec (the shared native script executor)
       ├─ ChainState
-      ├─ Relay (rest_for_one): MempoolVerify (Task.Supervisor), Mempool, TxRelay
+      ├─ Relay (rest_for_one): MempoolVerify (Task.Supervisor), Mempool,
+      │    MempoolLoader (ends once mempool.dat is loaded), TxRelay
       ├─ P2P (rest_for_one): Book (AddrMan), BanMan, SyncState, BlockDownload,
        │    HighBandwidth, BlockServing, DecodeBudget, Conns (one_for_all): PeerSup, Connman; Listener (optional)
       └─ Services (one_for_one): BlockFilter, Scripthash, RPC, REST (optional)
@@ -74,6 +75,8 @@ defmodule Exnode.Node do
       `Exnode.ScriptEngine.default/0`, which defaults to `Exnode.Kernel`)
     * `:rpc_port`: serve JSON-RPC on this port (default: off); cookie auth via
       `<datadir>/<chain>/.cookie`, plus `:rpc_user` / `:rpc_password` if given
+    * `:persist_mempool`: write the mempool to `<datadir>/<chain>/mempool.dat` when
+      the node stops, and load it at the start (default true, Core `-persistmempool`)
     * `:name`: registered name prefix (default `Exnode.Node`)
     * `:clock`: the node's `Exnode.Clock` (default a new one, on the system
       time); every time-dependent component reads it, `setmocktime` sets
@@ -576,6 +579,14 @@ defmodule Exnode.Node do
 
     mempool_activity = :atomics.new(1, signed: false)
 
+    persist_mempool =
+      if Keyword.get(opts, :persist_mempool, true) do
+        %{
+          path: Path.join([datadir, Atom.to_string(chain), "mempool.dat"]),
+          dirty: :atomics.new(1, signed: false)
+        }
+      end
+
     runtime_spec =
       {Runtime,
        name: n.runtime,
@@ -672,8 +683,11 @@ defmodule Exnode.Node do
               clock: fn -> Exnode.Clock.now(clock) end,
               index_scripts: Keyword.get(opts, :index_scripthash, false),
               mempool_activity: mempool_activity,
+              persist: persist_mempool,
               listeners: [n.tx_relay]
             },
+            # Before TxRelay, whose crash is not to end a load.
+            {Exnode.Mempool.Loader, mempool: n.mempool, clock: fn -> Exnode.Clock.now(clock) end},
             # Core times tx requests, the trickle and the inv buckets on
             # NodeClock, which setmocktime moves: the node clock, not mono.
             {Exnode.P2P.TxRelay,

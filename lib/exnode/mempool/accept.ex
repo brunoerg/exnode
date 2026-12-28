@@ -14,7 +14,8 @@ defmodule Exnode.Mempool.Accept do
     also stand in for `STANDARD_SCRIPT_VERIFY_FLAGS` (documented gap).
   * `chain.coins.(outpoints)`: on-chain unspent coins,
     `%{op => {:ok, coin} | :missing}`
-  * `chain.now`: seconds, for entry time, expiry and the rolling minimum fee
+  * `chain.now`: seconds, for entry time, expiry and the rolling minimum fee.
+    The option `:time` gives an entry time of its own (Core `accept_time`)
 
   Results: `{:ok, %{txid, wtxid, vsize, fee, replaced}, pool}` or
   `{:error, %{result, reason, detail}, pool}`. `result` mirrors Core's
@@ -240,7 +241,7 @@ defmodule Exnode.Mempool.Accept do
 
     mode
     |> mode_policy()
-    |> Map.merge(%{package_coins: %{}, max_feerate: nil, verify: verify})
+    |> Map.merge(%{package_coins: %{}, max_feerate: nil, time: nil, verify: verify})
     |> Map.merge(rest)
   end
 
@@ -309,7 +310,7 @@ defmodule Exnode.Mempool.Accept do
         vsize: vsize,
         weight: weight,
         sigops: sigops,
-        time: chain.now,
+        time: args.time || chain.now,
         height: chain.tip.height,
         spends_coinbase: Enum.any?(coins, & &1.coinbase),
         spent:
