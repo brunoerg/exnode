@@ -14,6 +14,7 @@ defmodule Exnode.P2P.PeerAddrTest do
     entry, even a tried one, `terrible?` and evictable), addresses without
     NODE_NETWORK or NODE_NETWORK_LIMITED and discouraged ones are dropped;
   * a block-relay-only peer's addresses are ignored;
+  * the answer to our getaddr is stored but not relayed;
   * an inbound getaddr is answered once, with addrv2 to a peer that sent
     sendaddrv2, and otherwise with addr filtered to IPv4/IPv6.
   """
@@ -257,6 +258,49 @@ defmodule Exnode.P2P.PeerAddrTest do
     :ok = FakePeer.send_msgs(v1, {:ping, 9})
     msgs = recv_until_pong(v1, 9)
     refute "addr" in msgs
+  end
+
+  test "the answer to our getaddr is not relayed, what an outbound peer sends after it is",
+       %{n: n, port: port} do
+    now = System.os_time(:second)
+    other = FakePeer.dial(port)
+    FakePeer.recv(other, ["verack"], 1)
+    :ok = FakePeer.send_msgs(other, {:addr, []})
+    barrier(other)
+
+    {pid, sock} =
+      FakePeer.connect_from(n, node: %{addrman: n.addrman, addr_relay: n.addr_relay})
+
+    handshaked(pid)
+    [inbound] = for {p, _} <- :sys.get_state(n.addr_relay).peers, p != pid, do: p
+    queued = fn -> inbound |> proto() |> Map.fetch!(:addrs_to_send) |> Map.values() end
+
+    # A full message: the rest may follow. Then the rest.
+    full = for i <- 1..1000, do: %{addr(1, now) | addr: <<3, div(i, 250), rem(i, 250), 1>>}
+
+    for addrs <- [full, [addr(1, now)]] do
+      :ok = FakePeer.send_msgs(sock, {:addr, addrs})
+      barrier(sock)
+    end
+
+    :sys.get_state(n.addr_relay)
+    assert queued.() == []
+
+    # No more tokens but those of time: wait for none, take them as given.
+    :sys.replace_state(pid, fn {state, data} ->
+      {state, put_in(data.proto.addr_rate.tokens, 5.0)}
+    end)
+
+    fresh = addr(2, now)
+    :ok = FakePeer.send_msgs(sock, {:addr, [fresh]})
+    barrier(sock)
+    :sys.get_state(n.addr_relay)
+    assert queued.() == [fresh]
+  end
+
+  defp proto(pid) do
+    {_, data} = :sys.get_state(pid)
+    data.proto
   end
 
   # Commands read until the pong for `nonce`.

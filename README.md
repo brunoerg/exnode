@@ -18,7 +18,7 @@ Node (rest_for_one)
 ├─ ScriptExec             shared native script workers for blocks and the mempool
 ├─ ChainState             the only writer of the archive; picks the best chain, connects and disconnects blocks
 ├─ Relay                  MempoolVerify, Mempool (cluster mempool), TxRelay
-├─ P2P                    AddrMan, SyncState, BlockDownload, BlockServing,
+├─ P2P                    AddrMan, AddrRelay, SyncState, BlockDownload, BlockServing,
 │                         HighBandwidth, Connman + one process per peer, optional Listener
 └─ Services               BIP158 filter index, scripthash index, JSON-RPC, Esplora REST
 ```

@@ -2,7 +2,8 @@ defmodule Exnode.P2P.Peer do
   @moduledoc """
   One `:gen_statem` process per peer connection. Mirrors the per-peer parts of
   Core v32.1 `net_processing.cpp` (`ProcessMessage`, `SendMessages`): handshake,
-  ping/pong, addr relay, headers-first sync with the low-work presync
+  ping/pong, address relay (`Exnode.P2P.Peer.AddrHandler`), headers-first sync
+  with the low-work presync
   (`Exnode.P2P.Peer.HeadersHandler` / `HeadersSync`), block download and
   compact blocks (`Exnode.P2P.Peer.BlockSync`), transaction relay (through
   `TxRelay`), block and header serving (`Exnode.P2P.Peer.Serving`), and BIP157
@@ -36,7 +37,7 @@ defmodule Exnode.P2P.Peer do
   deserialize.
 
   `node` (passed at start) is a map:
-    params, headers, addrman, sync, connman (optional), local_nonces
+    params, headers, addrman, addr_relay (optional), sync, connman (optional), local_nonces
     (optional Registry of outbound handshake nonces), services,
     user_agent, serve_headers (default true),
     clock (optional `Exnode.Clock`, the node's; nil: the system clock),
@@ -59,7 +60,6 @@ defmodule Exnode.P2P.Peer do
   alias Exnode.P2P.{
     AddrMan,
     AddrRate,
-    BanMan,
     Connman,
     DecodeBudget,
     FilterServing,
@@ -69,7 +69,7 @@ defmodule Exnode.P2P.Peer do
     TxRelay
   }
 
-  alias Exnode.P2P.Peer.{BlockSync, Conn, Data, HeadersHandler, Serving}
+  alias Exnode.P2P.Peer.{AddrHandler, BlockSync, Conn, Data, HeadersHandler, Serving}
   alias Exnode.P2P.Peer.Data.{Handshake, Proto}
   alias Exnode.Util.RollingBloom
 
@@ -352,6 +352,9 @@ defmodule Exnode.P2P.Peer do
     data = BlockSync.maybe_request_blocks(data)
     transition(state, non_rearm_state(state, data), data, [])
   end
+
+  def handle_event(:info, {:relay_addr, addr}, {:ready, _}, %Data{} = data),
+    do: {:keep_state, AddrHandler.queue(data, addr)}
 
   def handle_event(:info, :novel_tx, {:ready, _}, %Data{} = data) do
     {:keep_state, report_stats(data, %{last_tx_time: now(data)})}
@@ -732,14 +735,7 @@ defmodule Exnode.P2P.Peer do
         do: push(data, {:sendcmpct, %{announce: false, version: 2}}),
         else: data
 
-    data =
-      if data.conn_type in [:outbound_full_relay, :manual] do
-        data
-        |> push(:getaddr)
-        |> Data.update_proto(&%{&1 | addr_rate: AddrRate.getaddr_sent(&1.addr_rate)})
-      else
-        data
-      end
+    data = AddrHandler.handshake_done(data)
 
     notify_connman(
       data,
@@ -928,47 +924,11 @@ defmodule Exnode.P2P.Peer do
     {:ok, flow_state(state, data), data}
   end
 
-  defp handle_msg({:ready, _} = state, {kind, addrs}, %Data{proto: %Proto{} = proto} = data)
-       when kind in [:addr, :addrv2] do
-    if data.conn_type != :block_relay and data.node[:addrman] do
-      {rate, accepted, _limited} =
-        AddrRate.received(proto.addr_rate, addrs, Clock.mono(data.node[:clock]))
+  defp handle_msg({:ready, _} = state, {kind, addrs}, data) when kind in [:addr, :addrv2],
+    do: addr_handled(state, AddrHandler.received(data, addrs))
 
-      accepted = sanitize_addrs(data, accepted)
-      src = data.target && AddrMan.key(target_addr(data))
-      if accepted != [], do: AddrMan.add(data.node.addrman, accepted, src || :seed, 2 * 3600)
-      {:ok, state, %{data | proto: %{proto | addr_rate: rate}}}
-    else
-      {:ok, state, data}
-    end
-  end
-
-  defp handle_msg({:ready, _} = state, :getaddr, %Data{proto: %Proto{} = proto} = data) do
-    if data.inbound and not proto.getaddr_answered and data.node[:addrman] do
-      net = (data.target && elem(AddrMan.key(target_addr(data)), 0)) || :ipv4
-
-      addrs =
-        try do
-          AddrMan.addr_response(data.node.addrman, net)
-        catch
-          :exit, _ -> []
-        end
-
-      msg =
-        if data.handshake.addrv2,
-          do: {:addrv2, addrs},
-          else: {:addr, Enum.filter(addrs, &(&1.net in [:ipv4, :ipv6]))}
-
-      data =
-        data
-        |> push(msg)
-        |> Data.update_proto(&%{&1 | getaddr_answered: true})
-
-      {:ok, flow_state(state, data), data}
-    else
-      {:ok, state, data}
-    end
-  end
+  defp handle_msg({:ready, _} = state, :getaddr, data),
+    do: addr_handled(state, AddrHandler.getaddr(data))
 
   # Core disconnects a peer that uses BIP37 where NODE_BLOOM is not offered,
   # and exnode never offers it.
@@ -977,6 +937,8 @@ defmodule Exnode.P2P.Peer do
        do: {:stop, {:shutdown, :bloom_not_offered}, data}
 
   defp handle_msg({:ready, _} = state, _msg, data), do: {:ok, state, data}
+
+  defp addr_handled(state, data), do: {:ok, flow_state(state, data), data}
 
   # --- Handshake helpers -----------------------------------------------------
 
@@ -1118,6 +1080,7 @@ defmodule Exnode.P2P.Peer do
           data
           |> BlockSync.expire_partials(t)
           |> maybe_ping(t)
+          |> AddrHandler.maybe_send()
           |> HeadersHandler.maybe_start_sync(t)
           |> BlockSync.maybe_request_blocks()
           |> Serving.maybe_announce_blocks()
@@ -1207,7 +1170,10 @@ defmodule Exnode.P2P.Peer do
       provides_cmpct: proto.provides_cmpct,
       timeoffset: (v[:time] && now(data) - v[:time]) || 0,
       transport_protocol_type: Conn.transport_type(data.conn),
-      session_id: Conn.session_id(data.conn)
+      session_id: Conn.session_id(data.conn),
+      addr_relay: AddrHandler.relay?(proto),
+      addr_processed: proto.addr_processed,
+      addr_rate_limited: proto.addr_rate_limited
     }
   end
 
@@ -1222,40 +1188,5 @@ defmodule Exnode.P2P.Peer do
         else: Message.service(:network) ||| Message.service(:witness)
 
     (services &&& want) == want
-  end
-
-  defp sanitize_addrs(_data, []), do: []
-
-  defp sanitize_addrs(data, addrs) do
-    now = now(data)
-    full = Message.service(:network) ||| Message.service(:network_limited)
-    # Configured nets (e.g. :torv3 with --onion/--proxy), not the static
-    # no-proxy default, or gossiped onion addresses never reach AddrMan.
-    reachable = (is_map(data.node) && data.node[:reachable_nets]) || Connman.reachable_nets()
-
-    addrs
-    |> Enum.filter(&((&1.services &&& full) != 0 and &1.net in reachable))
-    |> Enum.map(fn a ->
-      if a.time <= 100_000_000 or a.time > now + 600,
-        do: %{a | time: now - 5 * 86_400},
-        else: a
-    end)
-    |> reject_unwanted(data.node[:banman], data.node[:connman])
-  end
-
-  defp reject_unwanted([], _banman, _connman), do: []
-
-  defp reject_unwanted(addrs, banman, _connman) when banman != nil do
-    BanMan.reject_unwanted(banman, addrs)
-  catch
-    :exit, _ -> addrs
-  end
-
-  defp reject_unwanted(addrs, nil, nil), do: addrs
-
-  defp reject_unwanted(addrs, nil, connman) do
-    Connman.reject_discouraged(connman, addrs)
-  catch
-    :exit, _ -> addrs
   end
 end

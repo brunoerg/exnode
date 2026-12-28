@@ -212,11 +212,20 @@ defmodule Exnode.Functional.P2PTest do
   scenario "getaddr is answered once, in the format the peer knows", nodes: [a: :exnode] do
     new = peer(net.a, features: [:sendaddrv2])
     old = peer(net.a)
+    time = Exnode.Clock.now(net.clock)
+
+    Exnode.P2P.AddrMan.add(
+      net.a.n.addrman,
+      for(i <- 1..60, do: %{time: time, services: 9, net: :ipv4, addr: <<1, i, 0, 1>>, port: 1}),
+      :seed
+    )
+
     deliver(new, :getaddr)
     deliver(old, :getaddr)
     assert_sent(new, {:addrv2, _})
     assert_sent(old, {:addr, _})
     deliver(new, :getaddr)
+    advance(net, seconds: 300)
     refute_sent(new, {:addrv2, _})
   end
 end

@@ -52,6 +52,15 @@ defmodule Exnode.P2P.Peer.Data do
       getaddr_answered: false,
       # Core m_addr_token_bucket.
       addr_rate: nil,
+      # Address relay (Peer.AddrHandler): our getaddr is not answered in full yet;
+      # addresses the peer knows (nil: it does not take part); those to send it,
+      # by index; when (Unix ms).
+      getaddr_sent: false,
+      addr_known: nil,
+      addrs_to_send: %{},
+      next_addr_send: 0,
+      addr_processed: 0,
+      addr_rate_limited: 0,
       # BIP152: the peer sent sendcmpct version 2; blocks being rebuilt from cmpctblock.
       provides_cmpct: false,
       partials: %{},
