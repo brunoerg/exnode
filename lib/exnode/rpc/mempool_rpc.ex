@@ -2,14 +2,19 @@ defmodule Exnode.RPC.MempoolRPC do
   @moduledoc """
   Core v32.1 `rpc/mempool.cpp` JSON-RPC methods.
   """
+  require Logger
+
+  alias Exnode.Chain.State, as: ChainState
   alias Exnode.Codec.Tx
   alias Exnode.Mempool
-  alias Exnode.Mempool.{Package, Policy, Pool}
+  alias Exnode.Mempool.{Dump, Loader, Package, Policy, Pool}
   alias Exnode.RPC.Methods
   import Exnode.RPC.JSON, only: [obj: 1, amount: 1, hash_hex: 1]
 
+  @rpc_misc_error -1
   @rpc_invalid_address_or_key -5
   @rpc_invalid_parameter -8
+  @rpc_client_in_initial_download -10
   @rpc_deserialization_error -22
   @rpc_verify_error -25
 
@@ -114,6 +119,69 @@ defmodule Exnode.RPC.MempoolRPC do
        {"limitclustersize", div(Pool.cluster_weight_limit(), 4)},
        {"optimal", true}
      ])}
+  end
+
+  # Core: savemempool(). Written also if the node does not do so when it stops.
+  def savemempool(_params, ctx) do
+    with {:ok, txs, unbroadcast} <- Mempool.dump_contents(ctx.mempool),
+         {:ok, _bytes} <- Dump.write(ctx.mempool_path, txs, unbroadcast) do
+      {:ok, obj([{"filename", ctx.mempool_path}])}
+    else
+      :loading ->
+        {:error, @rpc_misc_error, "The mempool was not loaded yet"}
+
+      {:error, reason} ->
+        Logger.warning("could not write #{ctx.mempool_path}: #{inspect(reason)}")
+        {:error, @rpc_misc_error, "Unable to dump mempool to disk"}
+    end
+  end
+
+  # Core: importmempool(filepath, options). There are no fee deltas here.
+  def importmempool(params, ctx) do
+    path = Methods.arg(params, 0)
+    options = Methods.arg(params, 1, %{})
+
+    with :ok <- Methods.check_type(path, "string", &is_binary/1),
+         :ok <- Methods.check_type(options, "object", &is_map/1),
+         {:ok, current_time?} <- flag(options, "use_current_time", true),
+         {:ok, fee_deltas?} <- flag(options, "apply_fee_delta_priority", false),
+         {:ok, unbroadcast?} <- flag(options, "apply_unbroadcast_set", false),
+         :ok <- no_fee_deltas(fee_deltas?),
+         :ok <- synced(ctx) do
+      opts = [
+        now: Methods.now(ctx),
+        use_current_time: current_time?,
+        apply_unbroadcast_set: unbroadcast?
+      ]
+
+      case Loader.import_file(ctx.mempool, path, opts) do
+        :ok ->
+          {:ok, obj([])}
+
+        :error ->
+          {:error, @rpc_misc_error, "Unable to import mempool file, see debug log for details."}
+      end
+    end
+  end
+
+  defp flag(options, name, default) do
+    value = with nil <- options[name], do: default
+    with :ok <- Methods.check_type(value, "bool", &is_boolean/1), do: {:ok, value}
+  end
+
+  defp no_fee_deltas(false), do: :ok
+
+  defp no_fee_deltas(true),
+    do: {:error, @rpc_invalid_parameter, "apply_fee_delta_priority is not supported"}
+
+  defp synced(ctx) do
+    view = ChainState.view(ctx.chain_state)
+
+    if ChainState.view_ibd?(view, Methods.idx(ctx), Methods.now(ctx), ctx.params),
+      do:
+        {:error, @rpc_client_in_initial_download,
+         "Can only import the mempool after the block download and sync is done."},
+      else: :ok
   end
 
   # Core: testmempoolaccept(rawtxs, maxfeerate = 0.10)

@@ -104,6 +104,16 @@ defmodule Exnode.Mempool.DumpTest do
     end
   end
 
+  test "writes at the same time follow one another", %{path: path} do
+    txs = txs(300)
+    write = fn n -> Dump.write(path, Enum.take(txs, n), []) end
+    results = 1..12 |> Enum.map(&Task.async(fn -> write.(&1 * 25) end)) |> Task.await_many(60_000)
+    assert Enum.all?(results, &match?({:ok, _}, &1))
+    assert {:ok, batches, []} = read(path)
+    read = Enum.concat(batches)
+    assert rem(length(read), 25) == 0 and read == Enum.take(txs, length(read))
+  end
+
   test "a failed write leaves the old file", %{path: path} do
     {:ok, _} = Dump.write(path, txs(2), [])
     old = File.read!(path)

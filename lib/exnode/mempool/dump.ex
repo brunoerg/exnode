@@ -31,10 +31,17 @@ defmodule Exnode.Mempool.Dump do
   @doc """
   Writes `txs` (`[{%Tx{}, entry time}]`, parents before children) and the txids
   `unbroadcast`. The file is replaced once the new one is on disk: a failure
-  leaves the old one. Returns `{:ok, bytes}` or `{:error, reason}`.
+  leaves the old one. One process at a time writes to `path`. Returns `{:ok,
+  bytes}` or `{:error, reason}`.
   """
   # Core: DumpMempool
   def write(path, txs, unbroadcast) do
+    :global.trans({{__MODULE__, path}, self()}, fn -> replace(path, txs, unbroadcast) end, [
+      node()
+    ])
+  end
+
+  defp replace(path, txs, unbroadcast) do
     new = path <> ".new"
 
     with {:ok, fd} <- :file.open(new, [:write, :raw, :binary]) do

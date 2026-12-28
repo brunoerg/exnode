@@ -226,6 +226,7 @@ defmodule Exnode.Node do
           chain_state: n.chain_state,
           headers: n.headers,
           mempool: n.mempool,
+          mempool_path: mempool_path(datadir, chain),
           tx_relay: n.tx_relay,
           banman: n.banman,
           connman: n.connman,
@@ -245,6 +246,9 @@ defmodule Exnode.Node do
         [{Exnode.RPC.Server, port: port, ctx: ctx, auth: [cookie | userpass], id: n.rpc}]
     end
   end
+
+  defp mempool_path(datadir, chain),
+    do: Path.join([datadir, Atom.to_string(chain), "mempool.dat"])
 
   # Esplora REST API.
   defp rest_children(opts, n, params) do
@@ -582,7 +586,7 @@ defmodule Exnode.Node do
     persist_mempool =
       if Keyword.get(opts, :persist_mempool, true) do
         %{
-          path: Path.join([datadir, Atom.to_string(chain), "mempool.dat"]),
+          path: mempool_path(datadir, chain),
           dirty: :atomics.new(1, signed: false)
         }
       end
