@@ -22,7 +22,8 @@ defmodule Exnode.Chain.State do
   `:batch_blocks` / `:batch_bytes`), when the oldest is `@batch_ms` old
   (`@batch_ms_behind` while the tip is at least `@near_tip_blocks` behind
   the best header, option `:near_tip_blocks`), when no header has more work
-  than the tip, when a reorg has overtaken the branch it left, before any
+  than the tip, when a reorg has overtaken the branch it left, near the best
+  header before the mempool is told of the blocks, before any
   disconnect or rejection, and on shutdown. A block's
   `pending` copy is deleted in the same KV batch that commits it, so a crash
   loses nothing that cannot be reconnected from `pending`.
@@ -1026,12 +1027,14 @@ defmodule Exnode.Chain.State do
     idx = Headers.index(st.headers)
     best = HeaderIndex.best(idx)
     tip = Archive.tip(st.a)
-    caught_up = st.commit_at_tip and (no_more_work?(idx, best, tip) or overtaken?(st, idx, tip))
+    near_tip? = best.height - tip.height < st.near_tip_blocks
 
-    max_age =
-      if best.height - tip.height >= st.near_tip_blocks,
-        do: st.batch_ms_behind,
-        else: st.batch_ms
+    caught_up =
+      st.commit_at_tip and
+        (no_more_work?(idx, best, tip) or overtaken?(st, idx, tip) or
+           (near_tip? and mempool_waits?(st)))
+
+    max_age = if near_tip?, do: st.batch_ms, else: st.batch_ms_behind
 
     cond do
       caught_up or st.halted != false ->
@@ -1063,6 +1066,13 @@ defmodule Exnode.Chain.State do
     entry = HeaderIndex.lookup(idx, tip.hash)
     entry != nil and entry.chain_work > work
   end
+
+  # The mempool is about to be told of the batch's blocks (`flush_mempool/1`).
+  # RPC shows it next to the committed tip: without these blocks their txs would
+  # be in neither. Not in a reorg that has not overtaken the branch it left.
+  # Farther behind, commits as frequent would cost the prefetch its answers.
+  defp mempool_waits?(%__MODULE__{mempool_events: events, left_work: left}),
+    do: events != [] and left == nil
 
   defp unhold(st, hash) do
     st = drop_pending_mem(st, hash)
