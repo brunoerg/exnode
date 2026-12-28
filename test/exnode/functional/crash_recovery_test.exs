@@ -71,10 +71,16 @@ defmodule Exnode.Functional.CrashRecoveryTest do
         coins = churn(btc, coins, round)
         # Odd rounds keep blocks batched at the tip too, for the kill to land
         # inside a batch that is not committed.
-        start(ex, args: if(rem(round, 2) == 1, do: ["--no-commit-at-tip"], else: []))
+        batched = rem(round, 2) == 1
+        start(ex, args: if(batched, do: ["--no-commit-at-tip"], else: []))
 
+        # What it was restored to can be past `last` too: that is no batch yet.
         await(net, "round #{round}: progress past height #{last}", fn ->
-          (status = status(ex)) && status["tip_height"] > last
+          status = status(ex)
+
+          status && status["tip_height"] > last &&
+            (not batched or status["tip_height"] > status["committed_height"] or
+               caught_up?(ex, btc))
         end)
 
         Process.sleep(:rand.uniform(300))
