@@ -192,6 +192,16 @@ segment files, `--force-from-snapshot` cannot recover from damaged storage media
 or corrupted SST/segment data; media faults require replacing failing hardware
 and resyncing from the network or restoring an independent off-volume backup.
 
+While a store is open, and during `mix exnode.restore`, an exclusive OS lock
+(`flock(2)`) is held on the empty file `store.lock` in its directory, so a
+restore cannot touch the store of a running node and two nodes cannot share one.
+The kernel drops the lock when the process dies, however it dies; the file stays
+in place and must not be deleted while the node runs. OTP has no file locking, so
+[a small helper process](lib/exnode/store/file_lock.ex) per open store holds the
+lock and exits with the node. The helper runs on Perl (preferred), Python 3 or,
+on Linux, util-linux `flock`; with none of them installed the node and the restore
+refuse to open a store.
+
 Pending admission uses unsynced writes into `staging/`, so a `:stored` reply is
 not a promise that every accepted body survives power loss. Missing bodies are
 downloaded again after restore. Batching amortizes sync costs while allowing the
@@ -271,6 +281,10 @@ Requirements: Erlang/OTP 28 and Elixir 1.19 (pinned in `.tool-versions`;
 mise or asdf), CMake and a C compiler, and optionally `liblz4-dev`
 (RocksDB compression).
 
+At runtime exnode also needs Perl 5 (its core modules are enough), to lock its
+stores. macOS and common Linux distributions include it; minimal container images
+may not. Python 3, or `flock` from util-linux on Linux, is used if there is no Perl.
+
 Bitcoin Core v32.1 is not part of this repository. The build, several tests
 (ported vectors read from Core's sources) and the interop tests expect it in
 `vendor/bitcoin` (ignored by git):
@@ -346,7 +360,7 @@ change twice on separate runners and fails if the outputs differ.
 
 The tarball needs glibc 2.36 or later (Debian 12, Ubuntu 23.04) and
 libstdc++ and liblz4 (present on any Debian or Ubuntu); OpenSSL is linked
-in. Unpack it anywhere and run:
+in. It does not bundle Perl, which the store lock needs (see "Building"). Unpack it anywhere and run:
 
 ```sh
 exnode-<version>-<arch>-linux-gnu/bin/exnoded --chain testnet4 --datadir ~/exnode-testnet4

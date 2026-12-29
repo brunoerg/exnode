@@ -400,6 +400,8 @@ defmodule Exnode.Chain.State do
     guard = Keyword.get(opts, :guard, kv.guard)
     chain_dir = Keyword.get(opts, :chain_dir)
     snapshots? = Keyword.get(opts, :snapshots, true) and chain_dir != nil
+
+    Guard.hold!(guard)
     if chain_dir != nil, do: Guard.clear_clean_close!(guard)
 
     strict_clean? =
@@ -852,11 +854,14 @@ defmodule Exnode.Chain.State do
 
         owner = self()
         tag = make_ref()
+        guard = st.guard
 
+        # Not linked: it outlives a killed chain state, so it holds the lock itself.
         {pid, mref} =
           spawn_monitor(fn ->
             res =
               try do
+                Guard.hold!(guard)
                 Archive.run_flush_io(job)
               rescue
                 e -> {:error, {:error, e, __STACKTRACE__}}

@@ -4,8 +4,8 @@ defmodule Exnode.Chain.AsyncCommitTest do
   alias Exnode.{Archive, ChainParams}
   alias Exnode.Chain.{Headers, State}
   alias Exnode.Replay.Seed
-  alias Exnode.Store.{Guard, KV, Snapshot}
-  alias Exnode.Test.SpendChain
+  alias Exnode.Store.{FileLock, Guard, KV, Snapshot}
+  alias Exnode.Test.{Fifo, SpendChain}
 
   test "pipelined depth-1 async commits match synchronous commits byte-for-byte across milestone and M+1 transition",
        %{tmp_dir: dir} do
@@ -76,6 +76,55 @@ defmodule Exnode.Chain.AsyncCommitTest do
     # 125 blocks with batch_blocks: 5 => >= 24 commits + multiple off-writer snapshots!
     assert async_ws.chain_state.commits >= 20
     assert async_ws.chain_state.snapshots >= 5
+  end
+
+  @tag :capture_log
+  test "a killed node keeps store.lock while its flush worker still writes", %{tmp_dir: dir} do
+    p = ChainParams.get(:regtest)
+    {blocks, _} = SpendChain.build(p.genesis.header, 8)
+
+    %{name: name, n: n} =
+      TestNode.start(dir,
+        assume_valid: "0",
+        batch_blocks: 4,
+        async_commit: true,
+        commit_at_tip: false
+      )
+
+    chain_dir = Path.join(dir, "regtest")
+    lock_path = Guard.os_lock_path(chain_dir)
+
+    # The worker opens the segment to fsync it, and blocks there. The chain state
+    # goes on with the handle it has.
+    segment = Path.join([chain_dir, "archive", "outputs", "00000.seg"])
+    Fifo.make!(segment)
+
+    {:ok, _} =
+      Headers.process_headers(n.headers, Enum.map(blocks, & &1.header), min_pow_checked: true)
+
+    for b <- Enum.take(blocks, 5),
+        do: {:ok, _} = State.submit_block(n.chain_state, b, defer: true, requested: true)
+
+    state = Process.whereis(n.chain_state)
+    wait_until(fn -> :sys.get_state(state).flushing != nil end)
+    worker = :sys.get_state(state).flushing.pid
+
+    pids = [Process.whereis(name), state, Process.whereis(n.headers)]
+    refs = Enum.map(pids, &Process.monitor/1)
+    Enum.each(pids, &Process.exit(&1, :kill))
+    for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _, _}, 5_000)
+
+    # Time for Node.Runtime, which stops by itself, to give the lock back.
+    Process.sleep(500)
+    assert Process.alive?(worker)
+    assert {:error, :busy} == FileLock.try_lock(lock_path)
+
+    ref = Process.monitor(worker)
+    Fifo.release(segment)
+    assert_receive {:DOWN, ^ref, :process, _, _}, 5_000
+    assert {:ok, lock} = FileLock.lock_with_retry(lock_path)
+    FileLock.unlock(lock)
+    refute Guard.inspect_lock(chain_dir) == :clean
   end
 
   test "pipelined async commits with snapshots recover cleanly after brutal kill mid-IBD",

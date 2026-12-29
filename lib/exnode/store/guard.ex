@@ -1,9 +1,17 @@
 defmodule Exnode.Store.Guard do
   @moduledoc """
-  Fail-stop store integrity guard: clean-close lock (`flush.lock`),
-  permanent first-fault latch, and durable POSIX fsync helpers.
+  Fail-stop store integrity guard: exclusive OS lock (`store.lock`), clean-close
+  lock (`flush.lock`), permanent first-fault latch, and durable POSIX fsync
+  helpers.
 
   Invariants enforced:
+  * **One process per store**: an OS lock on `store.lock`
+    (`Exnode.Store.FileLock`) is held from before `flush.lock` is first read
+    until after it was last written, by an open store and by an offline restore
+    alike. The kernel drops it when the process dies. Once it is lost or being
+    released, `check!/1` raises and `flush.lock` is not touched any more.
+    The file itself is empty and stays in place: unlinking it would let two
+    processes lock two different files of that name.
   * **Clean-close gate**: `acquire!/2` refuses to open a store if `flush.lock`
     already exists (unclean shutdown or prior latched storage fault). Before
     any database or segment file is opened for writing, `flush.lock` is
@@ -22,7 +30,10 @@ defmodule Exnode.Store.Guard do
 
   require Logger
 
+  alias Exnode.Store.FileLock
+
   @lock_filename "flush.lock"
+  @os_lock_filename "store.lock"
   @tag "exnode-flush-lock"
   @version 1
 
@@ -34,7 +45,7 @@ defmodule Exnode.Store.Guard do
   @state_clean_closed 1
   @state_faulted 2
 
-  defstruct [:dir, :lock_path, :state, :info_tab, :on_fault, :name]
+  defstruct [:dir, :lock_path, :state, :info_tab, :on_fault, :name, :os_lock]
 
   @type lock_state :: :clean | {:dirty, map()} | {:faulted, map()} | {:corrupt_lock, term()}
   @type guard_state :: :open | :clean_closed | :faulted
@@ -76,6 +87,83 @@ defmodule Exnode.Store.Guard do
   @doc "Path of the clean-close lock file inside `dir`."
   def lock_path(dir), do: Path.join(dir, @lock_filename)
 
+  @doc "Path of the file inside `dir` that carries the OS lock."
+  def os_lock_path(dir), do: Path.join(dir, @os_lock_filename)
+
+  @doc """
+  Takes the OS lock of the store at `dir` (which must exist), waiting about a
+  second for a holder that is just exiting.
+
+  Raises `Exnode.StorageError` with reason `{:store_in_use, name, path}` if it
+  stays busy, or `{:store_lock_failed, name, path, reason}` if it cannot be taken
+  for another reason, such as no helper program being installed.
+
+  Options: `:name` (default `"canonical"`), and `:holder` and `:helpers` of
+  `Exnode.Store.FileLock.try_lock/2`.
+  """
+  @spec acquire_os_lock!(Path.t(), keyword()) :: FileLock.t()
+  def acquire_os_lock!(dir, opts \\ []) do
+    path = os_lock_path(dir)
+    name = Keyword.get(opts, :name, "canonical")
+
+    case FileLock.lock_with_retry(path, Keyword.take(opts, [:holder, :helpers])) do
+      {:ok, lock} ->
+        lock
+
+      {:error, :busy} ->
+        raise Exnode.StorageError,
+          source: :store_guard,
+          reason: {:store_in_use, name, path},
+          message:
+            "#{name} store at #{dir} is currently held by a running node or restore " <>
+              "(#{path} is locked); stop the node before running restore or starting another one"
+
+      {:error, reason} ->
+        detail =
+          case reason do
+            :no_helper ->
+              "no lock helper found; install Perl (or Python 3, or on Linux util-linux flock)"
+
+            _ ->
+              inspect(reason)
+          end
+
+        raise Exnode.StorageError,
+          source: :store_guard,
+          reason: {:store_lock_failed, name, path, reason},
+          message: "cannot lock #{name} store at #{dir} (#{path}): #{detail}"
+    end
+  end
+
+  @doc "Releases a lock taken by `acquire_os_lock!/2`. Idempotent."
+  @spec release_os_lock(FileLock.t() | nil) :: :ok
+  def release_os_lock(nil), do: :ok
+  def release_os_lock(lock), do: FileLock.unlock(lock)
+
+  @doc """
+  Runs `fun` with the OS lock of the store at `dir`, for offline work on it.
+  `fun` gets the lock, for `check_os_lock!/1`. Must not be nested on one `dir`:
+  the second lock would conflict with the first.
+  """
+  @spec with_os_lock!(Path.t(), String.t(), (FileLock.t() -> result)) :: result
+        when result: term()
+  def with_os_lock!(dir, name, fun) do
+    lock = acquire_os_lock!(dir, name: name, holder: self())
+
+    try do
+      fun.(lock)
+    after
+      release_os_lock(lock)
+    end
+  end
+
+  @doc "Raises `Exnode.StorageError` if `lock` was lost or released."
+  @spec check_os_lock!(FileLock.t()) :: :ok
+  def check_os_lock!(lock) do
+    if not FileLock.held?(lock), do: raise_lock_lost!(lock.path)
+    :ok
+  end
+
   @doc """
   Inspects `flush.lock` in `dir` without modifying anything.
 
@@ -103,8 +191,9 @@ defmodule Exnode.Store.Guard do
   @doc """
   Acquires the clean-close lock for `dir` before opening the store.
 
-  Refuses with `Exnode.StorageError` if `flush.lock` already exists. Creates
-  `dir` if missing, atomically writes and fsyncs `flush.lock` (`O_CREAT | O_EXCL`),
+  Takes the OS lock first (see `acquire_os_lock!/2`), and gives it back if
+  anything after that fails. Refuses with `Exnode.StorageError` if `flush.lock`
+  already exists. Creates `dir` if missing, atomically writes and fsyncs `flush.lock` (`O_CREAT | O_EXCL`),
   and fsyncs `dir`.
 
   Options:
@@ -112,9 +201,25 @@ defmodule Exnode.Store.Guard do
   * `:on_fault` — 1-arity callback invoked once on the first latched fault
   * `:require_clean_mark` — if `true` (default), `release_clean!/1` requires
     `mark_clean_close!/1` to have been called first
+  * `:holder` — process the OS lock belongs to: the lock is released once this
+    one and all those added with `hold!/2` are dead, so a killed node does not
+    keep it. By default only `release_clean!/1` and `abandon/1` release it.
+  * `:helpers` — see `Exnode.Store.FileLock.try_lock/2`
   """
   def acquire!(dir, opts \\ []) do
     File.mkdir_p!(dir)
+    os_lock = acquire_os_lock!(dir, opts)
+
+    try do
+      acquire_locked!(dir, os_lock, opts)
+    catch
+      kind, reason ->
+        release_os_lock(os_lock)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  defp acquire_locked!(dir, os_lock, opts) do
     path = lock_path(dir)
     name = Keyword.get(opts, :name, "canonical")
 
@@ -175,15 +280,57 @@ defmodule Exnode.Store.Guard do
     on_fault = Keyword.get(opts, :on_fault)
     if is_function(on_fault, 1), do: :ets.insert(tab, {:on_fault, on_fault})
 
-    %__MODULE__{
+    guard = %__MODULE__{
       dir: dir,
       lock_path: path,
       state: state,
       info_tab: tab,
       on_fault: on_fault,
-      name: name
+      name: name,
+      os_lock: os_lock
     }
+
+    FileLock.on_lost(os_lock, fn -> notify_fault(guard, lock_lost_info(guard)) end)
+    guard
   end
+
+  @doc """
+  Keeps the OS lock of a guard acquired with `:holder` for as long as `pid` (by
+  default the caller) lives. Every process that writes to the store calls this
+  before its first write, so the lock outlives them all when the node is killed.
+  Raises if the lock is already gone, so a writer that comes too late cannot start.
+  """
+  def hold!(guard, pid \\ self())
+  def hold!(nil, _pid), do: :ok
+  def hold!(%__MODULE__{os_lock: nil}, _pid), do: :ok
+
+  def hold!(%__MODULE__{os_lock: lock}, pid) do
+    case FileLock.hold(lock, pid) do
+      :ok -> :ok
+      {:error, :not_held} -> raise_lock_lost!(lock.path)
+    end
+  end
+
+  @doc """
+  Has `close` run before the OS lock is released, so that the database at `path`
+  cannot write (compactions run outside any process) after its owner was killed.
+  """
+  def close_on_release!(%__MODULE__{os_lock: lock}, path, close) when lock != nil do
+    with {:error, :not_held} <- FileLock.on_release(lock, path, close) do
+      close.()
+      raise_lock_lost!(lock.path)
+    end
+  end
+
+  def close_on_release!(_guard, _path, _close), do: :ok
+
+  @doc "Closes the database at `path` if the process that opened it under `guard` is dead."
+  def close_orphan(%__MODULE__{os_lock: lock}, path) when lock != nil do
+    _ = FileLock.release_orphan(lock, path)
+    :ok
+  end
+
+  def close_orphan(_guard, _path), do: :ok
 
   @doc "Updates the `on_fault` callback (e.g. once the supervising owner starts)."
   def set_on_fault(%__MODULE__{info_tab: tab} = guard, fun) when is_function(fun, 1) do
@@ -192,8 +339,8 @@ defmodule Exnode.Store.Guard do
   end
 
   @doc """
-  Detaches the `on_fault` callback without destroying `info_tab` or touching
-  `flush.lock` (used when `Node.Runtime` restarts transiently under a live
+  Detaches the `on_fault` callback without destroying `info_tab`, touching
+  `flush.lock` or releasing the OS lock (used when `Node.Runtime` restarts transiently under a live
   `Exnode.Node` supervisor that will hand this same guard to the new `Runtime`).
   """
   def detach_on_fault(nil), do: :ok
@@ -205,11 +352,37 @@ defmodule Exnode.Store.Guard do
     ArgumentError -> :ok
   end
 
-  @doc "True if a storage fault has been latched on `guard`."
+  @doc """
+  True if a storage fault has been latched on `guard`, or its OS lock was lost.
+  A lock that was released is not a fault, although `check!/1` raises.
+  """
   def faulted?(nil), do: false
-  def faulted?(%__MODULE__{state: state}), do: :atomics.get(state, 1) == @state_faulted
 
-  @doc "The first latched fault map, or `nil` if healthy."
+  def faulted?(%__MODULE__{state: state} = guard),
+    do: :atomics.get(state, 1) == @state_faulted or os_lock_lost?(guard)
+
+  defp os_lock_lost?(%__MODULE__{os_lock: nil}), do: false
+  defp os_lock_lost?(%__MODULE__{os_lock: lock}), do: FileLock.lost?(lock)
+
+  defp lock_lost_info(guard) do
+    %{
+      status: :faulted,
+      store: guard.name,
+      source: :store_guard,
+      reason: :store_lock_lost,
+      message: "the helper holding #{guard.os_lock.path} died"
+    }
+  end
+
+  @spec raise_lock_lost!(Path.t()) :: no_return()
+  defp raise_lock_lost!(path) do
+    raise Exnode.StorageError,
+      source: :store_guard,
+      reason: {:store_lock_lost, path},
+      message: "the lock on #{path} is no longer held: another process may use the store"
+  end
+
+  @doc "The first latched fault map, or `nil` if none was latched."
   def fault_info(nil), do: nil
 
   def fault_info(%__MODULE__{info_tab: tab}) do
@@ -223,7 +396,8 @@ defmodule Exnode.Store.Guard do
 
   @doc """
   Fast-path pre-operation check. Raises `Exnode.StorageError` if a fault has
-  already been latched on `guard`. A `nil` guard is a no-op (standalone tests).
+  already been latched on `guard` or its OS lock is not held any more (lost, or
+  released). A `nil` guard is a no-op (standalone tests).
   """
   def check!(nil), do: :ok
 
@@ -243,6 +417,7 @@ defmodule Exnode.Store.Guard do
             )
     end
 
+    if guard.os_lock, do: check_os_lock!(guard.os_lock)
     :ok
   end
 
@@ -279,25 +454,33 @@ defmodule Exnode.Store.Guard do
           "#{inspect(reason)} — #{message}. Stopping store and retaining #{guard.lock_path}."
       )
 
-      persist_fault_lock(guard.lock_path, info)
+      # Without the OS lock, `flush.lock` may already belong to another process.
+      # Any reader can get here, so the lock's owner writes it.
+      persist = fn -> persist_fault_lock(guard.lock_path, info) end
+      if guard.os_lock, do: FileLock.run_held(guard.os_lock, persist), else: persist.()
+      notify_fault(guard, info)
+    end
 
-      callback =
-        try do
-          case :ets.lookup(tab, :on_fault) do
-            [{:on_fault, fun}] -> fun
-            [] -> guard.on_fault
-          end
-        rescue
-          ArgumentError -> guard.on_fault
-        end
+    :ok
+  end
 
-      if is_function(callback, 1) do
-        try do
-          callback.(info)
-        catch
-          kind, err ->
-            Logger.error("store fault callback failed: #{inspect(kind)} #{inspect(err)}")
+  defp notify_fault(%__MODULE__{info_tab: tab} = guard, info) do
+    callback =
+      try do
+        case :ets.lookup(tab, :on_fault) do
+          [{:on_fault, fun}] -> fun
+          [] -> guard.on_fault
         end
+      rescue
+        ArgumentError -> guard.on_fault
+      end
+
+    if is_function(callback, 1) do
+      try do
+        callback.(info)
+      catch
+        kind, err ->
+          Logger.error("store fault callback failed: #{inspect(kind)} #{inspect(err)}")
       end
     end
 
@@ -357,13 +540,17 @@ defmodule Exnode.Store.Guard do
   latched and `mark_clean_close!/1` was called (when required).
 
   Returns `:ok` if released cleanly, or `{:kept, reason}` if `flush.lock` was
-  intentionally kept on disk.
+  intentionally kept on disk. Releases the OS lock last, in either case.
   """
   def release_clean!(nil), do: :ok
 
   def release_clean!(%__MODULE__{} = guard) do
     try do
-      case release_decision(state(guard)) do
+      case release_outcome(guard) do
+        {:keep, :not_held} ->
+          Logger.warning("not touching #{guard.lock_path}: the store's OS lock is not held")
+          {:kept, :not_held}
+
         {:keep, :faulted} ->
           Logger.warning("retaining #{guard.lock_path}: storage fault was latched")
           {:kept, :faulted}
@@ -388,13 +575,25 @@ defmodule Exnode.Store.Guard do
       end
     after
       cleanup_tab(guard)
+      release_os_lock(guard.os_lock)
     end
   end
 
-  @doc "Frees in-memory guard state while intentionally retaining `flush.lock` on disk."
+  # Without the OS lock (lost, or already released), `flush.lock` may belong to
+  # another process.
+  defp release_outcome(%__MODULE__{os_lock: lock} = guard) do
+    if lock == nil or FileLock.held?(lock),
+      do: release_decision(state(guard)),
+      else: {:keep, :not_held}
+  end
+
+  @doc """
+  Frees in-memory guard state and releases the OS lock while intentionally
+  retaining `flush.lock` on disk, as a crash does. Idempotent.
+  """
   def abandon(%__MODULE__{} = guard) do
     cleanup_tab(guard)
-    :ok
+    release_os_lock(guard.os_lock)
   end
 
   @doc """
@@ -405,6 +604,7 @@ defmodule Exnode.Store.Guard do
   mid-restore never downgrades `:faulted` to `:dirty`. On a `:clean` store (e.g.
   `restore --force`) an open marker with `restoring: true` is written, so a
   crash mid-restore cannot leave a clean-looking store with a missing `index/`.
+  The caller already holds the OS lock.
 
   Options:
   * `:name` — human-readable store label (default `"canonical"`)

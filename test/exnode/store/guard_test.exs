@@ -2,7 +2,7 @@ defmodule Exnode.Store.GuardTest do
   use ExUnit.Case, async: true
   import ExUnit.CaptureLog
 
-  alias Exnode.Store.Guard
+  alias Exnode.Store.{FileLock, Guard, KV}
 
   @moduletag :tmp_dir
 
@@ -205,5 +205,192 @@ defmodule Exnode.Store.GuardTest do
     assert Guard.state(g) == :faulted
     assert Guard.faulted?(g)
     Guard.abandon(g)
+  end
+
+  # --- store.lock -----------------------------------------------------------------
+
+  defp os_locked?(dir) do
+    case FileLock.try_lock(Guard.os_lock_path(dir)) do
+      {:error, :busy} ->
+        true
+
+      {:ok, lock} ->
+        FileLock.unlock(lock)
+        false
+    end
+  end
+
+  defp os_alive?(os_pid) do
+    {_, status} = System.cmd("kill", ["-0", "#{os_pid}"], stderr_to_stdout: true)
+    status == 0
+  end
+
+  # Helpers of this test only: its directory is in their command line.
+  defp helpers(dir) do
+    {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "args"])
+    out |> String.split("\n") |> Enum.filter(&String.contains?(&1, Guard.os_lock_path(dir)))
+  end
+
+  test "a live guard refuses a second acquire!, also without the flush.lock", %{tmp_dir: dir} do
+    g = Guard.acquire!(dir, name: "canonical")
+    path = Guard.os_lock_path(dir)
+    before = File.read!(Guard.lock_path(dir))
+
+    err = assert_raise Exnode.StorageError, fn -> Guard.acquire!(dir, name: "canonical") end
+    assert err.reason == {:store_in_use, "canonical", path}
+    assert err.message =~ "stop the node"
+    assert File.read!(Guard.lock_path(dir)) == before
+
+    # The OS lock decides, not the marker.
+    File.rm!(Guard.lock_path(dir))
+    err = assert_raise Exnode.StorageError, fn -> Guard.acquire!(dir, name: "other") end
+    assert err.reason == {:store_in_use, "other", path}
+    assert Guard.inspect_lock(dir) == :clean
+    Guard.abandon(g)
+  end
+
+  test "release_clean! and abandon release store.lock, detach_on_fault keeps it", %{tmp_dir: dir} do
+    g = Guard.acquire!(dir, name: "canonical", require_clean_mark: false)
+    Guard.detach_on_fault(g)
+    assert os_locked?(dir)
+    assert :ok == Guard.release_clean!(g)
+    refute os_locked?(dir)
+    refute os_alive?(g.os_lock.os_pid)
+    # Never unlinked.
+    assert File.exists?(Guard.os_lock_path(dir))
+
+    # An unclean release gives the OS lock back too.
+    g2 = Guard.acquire!(dir, name: "canonical")
+    capture_log(fn -> assert {:kept, :unclean} == Guard.release_clean!(g2) end)
+    refute os_locked?(dir)
+
+    :ok = Guard.remove_lock_for_restore!(dir)
+    g3 = Guard.acquire!(dir, name: "canonical")
+    assert :ok == Guard.abandon(g3)
+    assert :ok == Guard.abandon(g3)
+    refute os_locked?(dir)
+    refute os_alive?(g3.os_lock.os_pid)
+    assert {:dirty, _} = Guard.inspect_lock(dir)
+  end
+
+  test "a second release does not remove the next holder's flush.lock", %{tmp_dir: dir} do
+    g = Guard.acquire!(dir, require_clean_mark: false)
+    assert :ok == Guard.release_clean!(g)
+    g2 = Guard.acquire!(dir)
+    capture_log(fn -> assert {:kept, :not_held} == Guard.release_clean!(g) end)
+    assert {:dirty, _} = Guard.inspect_lock(dir)
+    assert os_locked?(dir)
+    Guard.abandon(g2)
+  end
+
+  test "a failed acquire! leaves neither a helper nor the lock", %{tmp_dir: dir} do
+    Guard.abandon(Guard.acquire!(dir))
+    assert_raise Exnode.StorageError, ~r/did not close cleanly/, fn -> Guard.acquire!(dir) end
+    assert helpers(dir) == []
+    refute os_locked?(dir)
+
+    :ok = Guard.remove_lock_for_restore!(dir)
+    File.mkdir!(Guard.lock_path(dir))
+    assert_raise Exnode.StorageError, ~r/unreadable/, fn -> Guard.acquire!(dir) end
+    assert helpers(dir) == []
+
+    # A throw, as from the crash hook of snapshot_faults.exs.
+    assert catch_throw(Guard.with_os_lock!(dir, "canonical", fn _ -> throw(:crash) end)) == :crash
+    assert helpers(dir) == []
+  end
+
+  test "without a helper program acquire! fails closed", %{tmp_dir: dir} do
+    err = assert_raise Exnode.StorageError, fn -> Guard.acquire!(dir, helpers: []) end
+    assert err.reason == {:store_lock_failed, "canonical", Guard.os_lock_path(dir), :no_helper}
+    assert err.message =~ "install Perl"
+    assert File.ls!(dir) == []
+  end
+
+  test "check! raises once the helper has died, and flush.lock is left alone", %{tmp_dir: dir} do
+    me = self()
+    g = Guard.acquire!(dir, on_fault: fn info -> send(me, {:fault, info}) end)
+    Guard.mark_clean_close!(g)
+    assert helpers(dir) != []
+    before = File.read!(Guard.lock_path(dir))
+
+    capture_log(fn ->
+      System.cmd("kill", ["-KILL", "#{g.os_lock.os_pid}"])
+      assert_receive {:fault, %{reason: :store_lock_lost}}, 5_000
+
+      err = assert_raise Exnode.StorageError, fn -> Guard.check!(g) end
+      assert err.reason == {:store_lock_lost, Guard.os_lock_path(dir)}
+      assert Guard.faulted?(g)
+      assert_raise Exnode.StorageError, fn -> Guard.hold!(g) end
+
+      # Another process may own the store by now.
+      Guard.latch_fault(g, :kv, :eio, "io error")
+      assert {:kept, :not_held} == Guard.release_clean!(g)
+    end)
+
+    assert File.read!(Guard.lock_path(dir)) == before
+    refute os_locked?(dir)
+  end
+
+  test "a released guard refuses writes but is not faulted", %{tmp_dir: dir} do
+    for release <- [:clean, :holder_died] do
+      store = Path.join(dir, "#{release}")
+      holder = spawn(fn -> Process.sleep(:infinity) end)
+      g = Guard.acquire!(store, require_clean_mark: false, holder: holder)
+      {:ok, kv} = KV.open(Path.join(store, "index"), guard: g)
+      assert :ok == Guard.check!(g)
+
+      if release == :clean do
+        assert :ok == Guard.release_clean!(g)
+      else
+        Process.exit(holder, :kill)
+        FileLock.unlock(elem(FileLock.lock_with_retry(Guard.os_lock_path(store)), 1))
+      end
+
+      refute Guard.faulted?(g)
+      assert_raise Exnode.StorageError, ~r/no longer held/, fn -> Guard.check!(g) end
+      assert_raise Exnode.StorageError, ~r/no longer held/, fn -> Guard.hold!(g) end
+      assert_raise Exnode.StorageError, ~r/no longer held/, fn -> KV.write(kv, []) end
+
+      # Closed before the release: no compaction runs any more, and it can be opened.
+      before = Guard.inspect_lock(store)
+      {:ok, again} = KV.open(Path.join(store, "index"), lock_wait_ms: 0)
+      KV.close(again)
+
+      # `flush.lock` may be another process's now.
+      capture_log(fn -> Guard.latch_fault(g, :kv, :eio, "late error") end)
+      assert Guard.inspect_lock(store) == before
+    end
+  end
+
+  test "KV.open changes nothing once the helper has died", %{tmp_dir: dir} do
+    g = Guard.acquire!(dir)
+    index = Path.join(dir, "index")
+
+    capture_log(fn ->
+      lose_lock!(g.os_lock)
+      assert_raise Exnode.StorageError, ~r/no longer held/, fn -> KV.open(index, guard: g) end
+    end)
+
+    refute File.exists?(index)
+  end
+
+  defp lose_lock!(lock) do
+    me = self()
+    :ok = FileLock.on_lost(lock, fn -> send(me, :lost) end)
+    System.cmd("kill", ["-KILL", "#{lock.os_pid}"])
+    assert_receive :lost, 5_000
+  end
+
+  test "a restore notices that its lock was lost", %{tmp_dir: dir} do
+    capture_log(fn ->
+      Guard.with_os_lock!(dir, "canonical", fn lock ->
+        assert :ok == Guard.check_os_lock!(lock)
+        me = self()
+        :ok = FileLock.on_lost(lock, fn -> send(me, :lost) end)
+        System.cmd("kill", ["-KILL", "#{lock.os_pid}"])
+        assert_receive :lost, 5_000
+        assert_raise Exnode.StorageError, ~r/no longer held/, fn -> Guard.check_os_lock!(lock) end
+      end)
+    end)
   end
 end

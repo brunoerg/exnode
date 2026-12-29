@@ -36,6 +36,9 @@ defmodule Exnode.Index.Server do
     store_dir = Keyword.get(opts, :store_dir)
     snapshots? = Keyword.get(opts, :snapshots, true) and store_dir != nil
 
+    # Without `store_dir` too: the index may be written to the canonical store.
+    Guard.hold!(kv.guard)
+
     if store_dir != nil do
       Process.flag(:trap_exit, true)
       Guard.clear_clean_close!(kv.guard)

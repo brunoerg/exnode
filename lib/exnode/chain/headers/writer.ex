@@ -18,7 +18,8 @@ defmodule Exnode.Chain.Headers.Writer do
   the writes it queued before exiting are still applied (Erlang delivers a
   sender's messages before its exit signal), then this process stops.
   `Headers.terminate/2` stops it explicitly, so an orderly shutdown has
-  written everything before the store closes.
+  written everything before the store closes. As it can outlive a killed node, it
+  keeps the store's OS lock itself (`Exnode.Store.Guard.hold!/2`).
 
   Durability is unchanged: writes were `sync: false` before and still are.
   A header lost on power failure is downloaded again. The chain state's
@@ -27,7 +28,7 @@ defmodule Exnode.Chain.Headers.Writer do
   """
   use GenServer
 
-  alias Exnode.Store.KV
+  alias Exnode.Store.{Guard, KV}
 
   def start_link(kv), do: GenServer.start_link(__MODULE__, kv)
 
@@ -50,6 +51,7 @@ defmodule Exnode.Chain.Headers.Writer do
   @impl true
   def init(kv) do
     Process.flag(:trap_exit, true)
+    Guard.hold!(kv.guard)
     {:ok, kv}
   end
 

@@ -10,7 +10,7 @@ defmodule Exnode.Chain.HeadersWriterTest do
   alias Exnode.ChainParams
   alias Exnode.Chain.{HeaderIndex, Headers}
   alias Exnode.Codec.Block
-  alias Exnode.Store.KV
+  alias Exnode.Store.{FileLock, Guard, KV}
   alias Exnode.Test.BlockBuilder, as: BB
 
   @moduletag :tmp_dir
@@ -105,6 +105,33 @@ defmodule Exnode.Chain.HeadersWriterTest do
     {:ok, hs2} = Headers.start_link(params: @p, kv: kv)
     assert HeaderIndex.best(Headers.index(hs2)).hash == List.last(hdrs).hash
     assert MapSet.subset?(MapSet.new(hdrs, & &1.hash), persisted(kv))
+  end
+
+  test "the writer keeps the store's OS lock, and cannot start without it", %{tmp_dir: dir} do
+    store = Path.join(dir, "store")
+    node = spawn(fn -> Process.sleep(:infinity) end)
+    guard = Guard.acquire!(store, holder: node)
+    {:ok, kv} = KV.open(Path.join(store, "index"), guard: guard)
+    {:ok, hs} = Headers.start_link(params: @p, kv: kv)
+    w = writer(hs)
+
+    # The node is gone; Headers never held the lock.
+    Process.exit(node, :kill)
+    Process.sleep(200)
+    assert {:error, :busy} == FileLock.try_lock(Guard.os_lock_path(store))
+    {:ok, _} = Headers.process_headers(hs, headers())
+    :ok = Headers.flush(hs)
+
+    :ok = GenServer.stop(hs)
+    refute Process.alive?(w)
+    assert {:ok, lock} = FileLock.lock_with_retry(Guard.os_lock_path(store))
+    FileLock.unlock(lock)
+
+    Process.flag(:trap_exit, true)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:error, {%Exnode.StorageError{}, _}} = Headers.Writer.start_link(kv)
+    end)
   end
 
   test "a failed mark is not overtaken by an older queued put", %{kv: kv} do

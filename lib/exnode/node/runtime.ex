@@ -212,6 +212,7 @@ defmodule Exnode.Node.Runtime do
 
     for g <- guards do
       Guard.check!(g)
+      Guard.hold!(g)
       Guard.set_on_fault(g, fn info -> send(owner, {:storage_fault, g.name, info}) end)
     end
 

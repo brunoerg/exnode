@@ -17,7 +17,7 @@ defmodule Exnode.BulkIBD.P2PTest do
   alias Exnode.BulkIBD.P2P, as: BulkP2P
   alias Exnode.Chain.{Headers, Provenance, State}
   alias Exnode.Replay.Seed
-  alias Exnode.Store.{Guard, KV, Snapshot}
+  alias Exnode.Store.{FileLock, Guard, KV, Snapshot}
   alias Exnode.Test.BlockBuilder, as: BB
   alias Exnode.Test.SpendChain
 
@@ -246,11 +246,24 @@ defmodule Exnode.BulkIBD.P2PTest do
 
     # Connman is the last child: the Receiver is past its init by then.
     wait_until(fn -> is_pid(Process.whereis(cn.connman)) end, 10_000)
+    lock_path = Guard.os_lock_path(chain_dir)
+    assert {:error, :busy} == FileLock.try_lock(lock_path)
+    assert lock_helpers(lock_path) != []
     Process.exit(Process.whereis(cn.chain_state), :kill)
 
     assert {:error, {:receiver_exited, reason}} = Task.await(task, 10_000)
     assert reason in [:killed, :noproc]
     assert BulkIBD.incomplete?(chain_dir)
+
+    # The killed Receiver ran no cleanup.
+    assert {:ok, lock} = FileLock.lock_with_retry(lock_path)
+    FileLock.unlock(lock)
+    assert lock_helpers(lock_path) == []
+  end
+
+  defp lock_helpers(lock_path) do
+    {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "args"])
+    out |> String.split("\n") |> Enum.filter(&String.contains?(&1, lock_path))
   end
 
   test "live P2P SegWit BulkIBD with skip_witness: true uses MSG_BLOCK <= M-prune_keep and hands over for M+1..tip",
