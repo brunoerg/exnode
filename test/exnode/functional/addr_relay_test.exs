@@ -30,7 +30,9 @@ defmodule Exnode.Functional.AddrRelayTest do
   # A peer that takes part in address relay: it has sent an address message.
   defp joined(node, name, opts \\ []) do
     peer = peer(node, [name: name] ++ opts)
-    deliver(peer, {:addr, []})
+    # Wait until the node has processed the address message and enabled relay.
+    deliver(peer, [{:addr, []}, {:ping, 0}])
+    assert_sent(peer, {:pong, 0})
     peer
   end
 
