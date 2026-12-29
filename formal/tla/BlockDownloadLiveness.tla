@@ -15,13 +15,25 @@
  * above the estimate and the earliest-missing-block exemption may exceed it.
  * What production does guarantee is the exact accounting,
  * bytes = sum of reservations + sum of hedges.
+ *
+ * Bounds: *_Fixed.cfg and *_Buggy*.cfg use 3 peers, 4 blocks and 3 bytes;
+ * nightly/BlockDownloadLiveness_Large.cfg uses 4, 5 and 4. There must be more
+ * blocks than bytes, or the cap could never be exceeded and checking it would
+ * prove nothing (the ASSUME below).
  *)
-EXTENDS Naturals
+EXTENDS Naturals, FiniteSets
 
 CONSTANTS
+    Peers,
+    Blocks,
+    MaxBytes,
     BUG_STEAL_CHECKING,
     BUG_SKIP_STALL_ON_BUDGET,
     BUG_CANCEL_KEEPS_STALL
+
+ASSUME
+    /\ "none" \notin Peers
+    /\ Cardinality(Blocks) > MaxBytes
 
 VARIABLES
     req_state,
@@ -32,13 +44,16 @@ VARIABLES
 
 vars == <<req_state, req_owner, req_bytes, total_bytes, stalling>>
 
-Peers  == {"p1", "p2"}
-Blocks == {"b1", "b2"}
-MaxBytes == 2
+(* Bytes reserved by the blocks in S. *)
+RECURSIVE Sum(_)
+Sum(S) ==
+    IF S = {} THEN 0
+    ELSE LET b == CHOOSE x \in S : TRUE
+         IN req_bytes[b] + Sum(S \ {b})
 
 TypeOK ==
     /\ req_state \in [Blocks -> {"free", "requested", "checking", "done"}]
-    /\ req_owner \in [Blocks -> {"none", "p1", "p2"}]
+    /\ req_owner \in [Blocks -> Peers \union {"none"}]
     /\ req_bytes \in [Blocks -> 0..1]
     /\ total_bytes \in 0..MaxBytes
     /\ stalling \in [Peers -> BOOLEAN]
@@ -109,8 +124,10 @@ RebuildCompactWhileCheckingByOther(p, b) ==
             /\ UNCHANGED <<req_state, req_bytes, total_bytes, stalling>>
        ELSE UNCHANGED vars
 
-(* The owner gives up a :requested block (e.g. a failed compact rebuild):
- * releases the reservation and clears its stall mark (Core RemoveBlockRequest). *)
+(* The owner gives up a :requested block: releases the reservation and clears its
+ * stall mark (Core RemoveBlockRequest). Production only cancels a block that the
+ * chain state already holds (BlockDownloadLive.tla models that); here it may be
+ * selected again, which allows more behaviors. *)
 Cancel(p, b) ==
     /\ req_state[b] = "requested"
     /\ req_owner[b] = p
@@ -133,13 +150,11 @@ CheckedBlock(p, b, ok) ==
 (* Peer disconnects (or times out stalling): releases all its reservations. *)
 DisconnectPeer(p) ==
     LET owned == {b \in Blocks : req_state[b] \in {"requested", "checking"} /\ req_owner[b] = p}
-        freed == (IF "b1" \in owned THEN req_bytes["b1"] ELSE 0)
-               + (IF "b2" \in owned THEN req_bytes["b2"] ELSE 0)
     IN /\ owned # {}
        /\ req_state' = [b \in Blocks |-> IF b \in owned THEN "free" ELSE req_state[b]]
        /\ req_owner' = [b \in Blocks |-> IF b \in owned THEN "none" ELSE req_owner[b]]
        /\ req_bytes' = [b \in Blocks |-> IF b \in owned THEN 0 ELSE req_bytes[b]]
-       /\ total_bytes' = total_bytes - freed
+       /\ total_bytes' = total_bytes - Sum(owned)
        /\ stalling' = [stalling EXCEPT ![p] = FALSE]
 
 (* Benign termination: every block is downloaded and validated. *)
@@ -180,7 +195,7 @@ UnmarkedWithholder ==
 
 (* Invariants *)
 BytesConserved ==
-    /\ total_bytes = req_bytes["b1"] + req_bytes["b2"]
+    /\ total_bytes = Sum(Blocks)
     /\ total_bytes <= MaxBytes
 
 StallingPeerHasRequest ==
