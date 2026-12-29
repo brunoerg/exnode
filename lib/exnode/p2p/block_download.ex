@@ -478,7 +478,10 @@ defmodule Exnode.P2P.BlockDownload do
   def handle_cast({:cancel, peer, hash}, st) do
     case st.in_flight do
       %{^hash => %{state: :requested, peer: ^peer}} ->
-        {:noreply, st |> release(hash) |> maybe_wake()}
+        st = release(st, hash)
+        # Core RemoveBlockRequest: any removed request clears the stall mark.
+        st = %{st | stalling_since: Map.delete(st.stalling_since, peer)}
+        {:noreply, maybe_wake(st)}
 
       _ ->
         {:noreply, st}

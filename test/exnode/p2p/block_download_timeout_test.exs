@@ -20,7 +20,9 @@ defmodule Exnode.P2P.BlockDownloadTimeoutTest do
   alias Exnode.Chain.HeaderIndex
   alias Exnode.Clock
   alias Exnode.Codec.Header
+  alias Exnode.Node.Runtime
   alias Exnode.P2P.BlockDownload
+  alias Exnode.P2P.Peer.{BlockSync, Data}
 
   defmodule StubHeaders do
     use GenServer
@@ -284,5 +286,106 @@ defmodule Exnode.P2P.BlockDownloadTimeoutTest do
     Clock.advance(c, 0)
     :ok = Clock.tick(bd)
     assert_receive {^p, {:disconnect, :block_stalling}}
+  end
+
+  # `staller` holds the first block of a 4-block window, three other peers
+  # the rest, and an idle fifth peer has marked it as stalling.
+  defp start_marked(staller) do
+    ctx = start(20, window: 4, max_per_peer: 1, max_bytes: 1 <<< 40)
+    assert [h] = BlockDownload.request(ctx.bd, staller, ctx.best)
+    others = for _ <- 1..3, do: peer()
+
+    rest =
+      for o <- others do
+        assert [r] = BlockDownload.request(ctx.bd, o, ctx.best)
+        r
+      end
+
+    assert BlockDownload.request(ctx.bd, peer(), ctx.best) == []
+    assert marked?(ctx.bd, staller)
+    Map.merge(ctx, %{first: h, rest: rest})
+  end
+
+  defp marked?(bd, peer), do: Map.has_key?(:sys.get_state(bd).stalling_since, peer)
+
+  # Regression: a cancel released the request but kept the mark, so a peer
+  # with nothing in flight was disconnected for stalling.
+  test "cancelling a request clears the peer's stalling mark" do
+    staller = peer()
+    %{bd: bd, clock: c, first: h} = start_marked(staller)
+    BlockDownload.cancel(bd, staller, h)
+    refute marked?(bd, staller)
+
+    Clock.advance(c, 3)
+    :ok = Clock.tick(bd)
+    refute Map.has_key?(BlockDownload.stats(bd), :stallers)
+    refute_receive {^staller, {:disconnect, _}}
+  end
+
+  test "delivering its only request clears the peer's stalling mark" do
+    staller = peer()
+    %{bd: bd, clock: c, first: h} = start_marked(staller)
+    assert BlockDownload.received(bd, staller, h, 1)
+    refute marked?(bd, staller)
+
+    Clock.advance(c, 3)
+    :ok = Clock.tick(bd)
+    refute Map.has_key?(BlockDownload.stats(bd), :stallers)
+    refute_receive {^staller, {:disconnect, _}}
+  end
+
+  test "a marked peer that neither delivers nor cancels is disconnected" do
+    staller = peer()
+    %{bd: bd, clock: c} = start_marked(staller)
+
+    Clock.advance(c, 3)
+    :ok = Clock.tick(bd)
+    assert_receive {^staller, {:disconnect, :block_stalling}}
+  end
+
+  # Runs the peer's `expire_partials/2` in this process with a compact-block
+  # partial for `hash`, which the chain view lists as held. (A hash that is
+  # not listed would be looked up in the archive, which the stubs lack.)
+  defp expire_held_partial(bd, hash) do
+    # Unique per call: the tests run async and share the global handle table.
+    # Chain.View.view/1 only looks up atom chain names, so use an atom.
+    chain = :"block_download_timeout_test_chain_#{System.unique_integer([:positive])}"
+    view = :ets.new(:chain_view, [:set, :public])
+    :ets.insert(view, {{:held, hash}})
+    Runtime.put_handle({Exnode.Chain.State, chain}, view)
+    on_exit(fn -> Runtime.delete_handle({Exnode.Chain.State, chain}) end)
+
+    data = %Data{
+      node: %{chain_state: chain, block_download: bd},
+      proto: %Data.Proto{partials: %{hash => %{partial: nil, started: 0}}}
+    }
+
+    assert BlockSync.expire_partials(data, 1).proto.partials == %{}
+  end
+
+  test "a partial block that became held elsewhere clears the peer's stalling mark" do
+    # This process is the staller: `expire_partials/2` cancels for `self()`.
+    %{bd: bd, clock: c, first: h} = start_marked(self())
+    assert BlockDownload.mark(bd, self(), h)
+    expire_held_partial(bd, h)
+    refute Map.has_key?(BlockDownload.in_flight(bd), h)
+    refute marked?(bd, self())
+
+    Clock.advance(c, 3)
+    :ok = Clock.tick(bd)
+    refute_received {:disconnect, _}
+  end
+
+  test "a partial that became held elsewhere cancels nothing for a block requested from another peer" do
+    # Control: the partial is for a block another peer requested, so the
+    # cancel is a no-op and this peer keeps its stalling mark.
+    %{bd: bd, clock: c, first: h, rest: [other | _]} = start_marked(self())
+    expire_held_partial(bd, other)
+    assert %{^h => _, ^other => _} = BlockDownload.in_flight(bd)
+    assert marked?(bd, self())
+
+    Clock.advance(c, 3)
+    :ok = Clock.tick(bd)
+    assert_received {:disconnect, :block_stalling}
   end
 end
