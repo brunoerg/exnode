@@ -182,7 +182,7 @@ defmodule Exnode.Functional.MempoolPersistTest do
     peer(net.a, chain: chain)
     await_tip(net, [net.a], chain)
     [old, recent] = txs = for h <- 1..2, do: Coins.spend([Chain.coin(chain, h)], 1_000)
-    now = System.os_time(:second)
+    now = Clock.now(net.clock)
     path = Path.join(net.a.dir, "file.dat")
     {:ok, _} = Dump.write(path, [{old, now - @expiry - 1}, {recent, now - 5_000}], [])
 
