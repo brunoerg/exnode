@@ -307,7 +307,7 @@ defmodule Exnode.Archive.Segments do
   def truncate_to(%__MODULE__{} = st, {seg, offset}, min_seg \\ 0) do
     Guard.check!(st.guard)
     io_ok!(st.guard, {:close, st.kind, st.seg}, :file.close(st.fd))
-    removed = remove_trailing_segments!(st.dir, seg, st.guard)
+    removed = remove_trailing_segments!(st.dir, seg, st.guard, fn -> Guard.check!(st.guard) end)
     if removed > 0, do: sync_dir(st.dir, st.guard)
 
     # Check before opening for write: opening would create a missing file,
@@ -339,13 +339,14 @@ defmodule Exnode.Archive.Segments do
   @doc """
   Offline truncation of `<root>/<kind>` to `{seg, offset}` (used by snapshot
   restore): removes trailing segments > `seg` with dir fsync, truncates `seg`
-  to `offset`, and fsyncs.
+  to `offset`, and fsyncs. `check` runs before each change and raises to stop.
   """
-  def truncate_dir!(root, kind, {seg, offset}, min_seg \\ 0) do
+  def truncate_dir!(root, kind, {seg, offset}, min_seg \\ 0, check \\ fn -> :ok end) do
     dir = Path.join(root, Atom.to_string(kind))
     check_committed!(dir, kind, {seg, offset}, min_seg, false, nil)
-    removed = remove_trailing_segments!(dir, seg, nil)
+    removed = remove_trailing_segments!(dir, seg, nil, check)
     if removed > 0, do: Guard.sync_dir!(dir)
+    check.()
 
     fd =
       io_ok!(nil, {:open, kind, seg}, :file.open(path(dir, seg), [:raw, :binary, :read, :write]))
@@ -361,7 +362,7 @@ defmodule Exnode.Archive.Segments do
     :ok
   end
 
-  defp remove_trailing_segments!(dir, seg, guard) do
+  defp remove_trailing_segments!(dir, seg, guard, check) do
     entries = io_ok!(guard, {:ls, dir}, File.ls(dir))
 
     trailing =
@@ -372,6 +373,7 @@ defmodule Exnode.Archive.Segments do
           do: f
 
     for f <- trailing do
+      check.()
       io_ok!(guard, {:remove, f}, File.rm(Path.join(dir, f)))
     end
 

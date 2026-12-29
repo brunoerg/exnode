@@ -103,6 +103,7 @@ defmodule Exnode.Chain.ProvenanceTest do
     on_exit(fn -> File.rm_rf!(dir) end)
 
     guard = Guard.acquire!(dir)
+    on_exit(fn -> Guard.abandon(guard) end)
     {:ok, kv} = KV.open(Path.join(dir, "index"), guard: guard, mode: :legacy)
 
     assert Provenance.load(kv) == Provenance.empty()

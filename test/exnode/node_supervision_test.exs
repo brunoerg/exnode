@@ -11,6 +11,7 @@ defmodule Exnode.NodeSupervisionTest do
   alias Exnode.Chain.State
   alias Exnode.Codec.Block
   alias Exnode.P2P.{AddrMan, Connman}
+  alias Exnode.Store.{FileLock, Guard, Snapshot}
   alias Exnode.Test.BlockBuilder, as: BB
 
   @p Exnode.ChainParams.get(:regtest)
@@ -173,6 +174,44 @@ defmodule Exnode.NodeSupervisionTest do
     assert_receive {:DOWN, ^ref, :process, _, :killed}
     wait_until(fn -> match?({:ok, _}, try_open(dir)) end, 2_000)
     assert {:dirty, _} = Exnode.Store.Guard.inspect_lock(Path.join(dir, "regtest"))
+  end
+
+  test "store.lock survives a Runtime crash, and is released once a killed node is gone",
+       %{tmp_dir: dir, name: name, n: n} do
+    chain_dir = Path.join(dir, "regtest")
+    stores = [chain_dir, Path.join([chain_dir, "derived", "filters"])]
+    locked? = &(FileLock.try_lock(Guard.os_lock_path(&1)) == {:error, :busy})
+    assert Enum.all?(stores, locked?)
+
+    runtime = Process.whereis(n.runtime)
+    Process.exit(runtime, :kill)
+    wait_until(fn -> Process.whereis(n.chain_state) && Process.whereis(n.runtime) != runtime end)
+    assert Enum.all?(stores, locked?)
+
+    err = assert_raise Exnode.StorageError, fn -> Snapshot.restore!(chain_dir) end
+    assert {:store_in_use, "canonical", _} = err.reason
+
+    writers = for p <- [n.runtime, n.chain_state], do: Process.monitor(Process.whereis(p))
+    Process.exit(GenServer.whereis(name), :kill)
+    for ref <- writers, do: assert_receive({:DOWN, ^ref, :process, _, _}, 5_000)
+
+    for store <- stores do
+      assert {:ok, lock} = FileLock.lock_with_retry(Guard.os_lock_path(store))
+      FileLock.unlock(lock)
+    end
+  end
+
+  @tag :capture_log
+  test "the node stops when a lock helper dies", %{tmp_dir: dir, name: name, n: n} do
+    guard = Exnode.Node.Runtime.kv(name).guard
+    ref = Process.monitor(GenServer.whereis(name))
+    Process.unlink(GenServer.whereis(name))
+    assert Process.whereis(n.runtime)
+
+    System.cmd("kill", ["-KILL", "#{guard.os_lock.os_pid}"])
+    assert_receive {:DOWN, ^ref, :process, _, _}, 30_000
+    # Not a storage fault: a plain restore is enough.
+    assert {:dirty, _} = Guard.inspect_lock(Path.join(dir, "regtest"))
   end
 
   defp try_open(dir) do

@@ -20,6 +20,8 @@
 #   R1       a fallback restore, crashed: rejected slots never outlive truncation
 #   R2       a rejected primary that heals is not restored over a diverging branch
 #   R3       a permission error stops the restore instead of falling back
+#   L1       the lock helper dies during a restore: nothing is changed after that
+#   L2       the same during a snapshot rotation
 #   R4       so does every other host or unknown error, real or injected, and the
 #            store is left exactly as it was
 
@@ -36,7 +38,8 @@ Code.compiler_options(ignore_module_conflict: true)
 faulty = fn target, call -> "Process.get({:fault, #{target}}, & &1).(#{call})" end
 
 sync_dir = "  def sync_dir!(dir, guard \\\\ nil) do\n"
-truncate_dir = "  def truncate_dir!(root, kind, {seg, offset}, min_seg \\\\ 0) do\n"
+truncate_dir =
+  "  def truncate_dir!(root, kind, {seg, offset}, min_seg \\\\ 0, check \\\\ fn -> :ok end) do\n"
 open = ":rocksdb.open_readonly(String.to_charlist(path), db_opts, cf_descs)"
 get = ":rocksdb.get(db, Map.fetch!(cfs, cf), key, verify_checksums: true)"
 
@@ -519,10 +522,12 @@ defmodule SnapshotFaults do
     end
   end
 
-  # Everything under `dir` but RocksDB's info logs, which a read-only open adds.
+  # Everything under `dir` but RocksDB's info logs, which a read-only open adds,
+  # and the empty file that carries the restore's OS lock.
   defp tree(dir) do
     for path <- Path.wildcard(Path.join(dir, "**"), match_dot: true),
-        not String.starts_with?(Path.basename(path), "LOG") do
+        not String.starts_with?(Path.basename(path), "LOG"),
+        path != Guard.os_lock_path(dir) do
       stat = File.lstat!(path)
       content = if stat.type == :regular, do: File.read!(path)
       {path, stat.type, stat.inode, stat.size, content}
@@ -613,6 +618,95 @@ defmodule SnapshotFaults do
 
     expect!(restore(dir), {:primary, 2}, "restore once the error is gone")
     expect_restored!(dir, 2)
+  end
+
+  # --- lost store lock ---------------------------------------------------------
+
+  # A restore that takes every step: a rejected primary, trailing segments, an
+  # ephemeral staging/, a partial checkpoint, and derived stores to restore, wipe
+  # and reconcile.
+  def prepare_full_restore!(dir) do
+    reject_before!(dir, :secondary)
+    for kind <- @kinds, do: File.write!(Path.join(Path.dirname(segment(dir, kind)), "00001.seg"), "x")
+    File.mkdir_p!(Path.join(dir, "staging"))
+    File.mkdir_p!(slot(dir, "staging.tmp"))
+
+    filters = derived!(dir, :filters, <<0::32, 0::256>>, snapshot: true)
+    mark_dirty!(filters)
+    mark_dirty!(derived!(dir, :scripthash, <<9::32, 9::256>>, []))
+  end
+
+  defp derived!(dir, cf, tip, opts) do
+    store = Path.join([dir, "derived", "#{cf}"])
+    index = Path.join(store, "index")
+    {:ok, kv} = KV.open(index, mode: :derived, column_families: [cf])
+    :ok = KV.write(kv, [{:put, cf, "k", tip}])
+    if opts[:snapshot], do: :ok = Snapshot.take_derived!(kv, store)
+    KV.close(kv)
+    store
+  end
+
+  # Kills the helpers of the locks this process holds at boundary `n`. `fun` may
+  # not change anything under `watched` after that.
+  defp lose_lock_at!(n, dir, watched, fun) do
+    counter = :counters.new(1, [])
+
+    hook = fn ->
+      :counters.add(counter, 1, 1)
+
+      if :counters.get(counter, 1) == n do
+        {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "pid=,args="])
+
+        for line <- String.split(out, "\n"), String.contains?(line, Guard.os_lock_path(dir)) do
+          System.cmd("kill", ["-KILL", line |> String.split() |> hd()])
+        end
+
+        await_lost()
+        Process.put(:tree_when_lost, tree(watched))
+      end
+    end
+
+    result =
+      try do
+        with_hook(hook, fun)
+        :finished
+      rescue
+        e in StorageError -> elem(e.reason, 0)
+      end
+
+    before = Process.delete(:tree_when_lost)
+    check!(before != nil, "boundary #{n} was not reached")
+    check!(tree(watched) == before, "the store was changed after the lock was lost")
+    result
+  end
+
+  # A lock's owner process ends once it has noticed; its holders know its pid.
+  defp await_lost do
+    owners = for {Exnode.Store.FileLock, owner} <- Process.get_keys(), do: owner
+
+    if Enum.all?(owners, &Process.alive?/1) do
+      Process.sleep(1)
+      await_lost()
+    end
+  end
+
+  def l1(dir, n) do
+    prepare_full_restore!(dir)
+    result = lose_lock_at!(n, dir, dir, fn -> Snapshot.restore!(dir) end)
+    check!(result in [:store_lock_lost, :finished], "restore: #{inspect(result)}")
+
+    if result == :store_lock_lost and Guard.inspect_lock(dir) == :clean,
+      do: throw({:check_failed, "an unfinished restore looks clean"})
+  end
+
+  def l2(dir, n) do
+    guard = Guard.acquire!(dir, holder: self())
+    kv = open_index!(dir, guard: guard)
+    result = lose_lock_at!(n, dir, Path.join(dir, "snapshots"), fn -> snap!(kv, dir, 3) end)
+    check!(result in [:store_lock_lost, :finished], "rotation: #{inspect(result)}")
+    KV.close(kv)
+    Guard.abandon(guard)
+    expect_rotated_slot!(dir)
   end
 
   # --- runner ------------------------------------------------------------------
@@ -723,6 +817,17 @@ defmodule SnapshotFaults do
             &r1(&1, chosen, &2)
           )
         end,
+        boundaries(
+          tmp,
+          "L1  lock lost during a restore",
+          small,
+          fn dir ->
+            prepare_full_restore!(dir)
+            count_boundaries(fn -> Snapshot.restore!(dir) end)
+          end,
+          &l1/2
+        ),
+        boundaries(tmp, "L2  lock lost during a rotation", small, &count_snap.(&1, 3), &l2/2),
         {"R2  diverging branch after a fallback", archive, &r2(&1, blocks)},
         {"R3  permission error on primary", small, &r3/1},
         for(e <- host_errors(), do: {"R4  host or unknown error on a slot", small, &r4(&1, e)})

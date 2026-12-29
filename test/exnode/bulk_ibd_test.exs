@@ -16,9 +16,9 @@ defmodule Exnode.BulkIBDTest do
   alias Exnode.Chain.{Headers, Provenance, State}
   alias Exnode.Codec.Block
   alias Exnode.Replay.Seed
-  alias Exnode.Store.{Guard, KV, Snapshot}
+  alias Exnode.Store.{FileLock, Guard, KV, Snapshot}
   alias Exnode.Test.BlockBuilder, as: BB
-  alias Exnode.Test.SpendChain
+  alias Exnode.Test.{Fifo, SpendChain}
 
   @signet_fixture Path.expand("../fixtures/signet/blocks1-100.bin", __DIR__)
 
@@ -394,6 +394,9 @@ defmodule Exnode.BulkIBDTest do
              })
 
     assert Guard.inspect_lock(d1) != :clean
+    # The failed run does not keep the store's OS lock.
+    assert {:ok, lock} = Exnode.Store.FileLock.try_lock(Guard.os_lock_path(d1))
+    Exnode.Store.FileLock.unlock(lock)
     assert BulkIBD.incomplete?(d1)
 
     # 2. Cross-block double-spend of cb1:0
@@ -431,6 +434,68 @@ defmodule Exnode.BulkIBDTest do
 
     assert Guard.inspect_lock(d4) != :clean
     assert BulkIBD.incomplete?(d4)
+  end
+
+  # Phase 1 of a one-block ingest on a process that hands it over and exits.
+  defp phase1_elsewhere(chain_dir) do
+    p = ChainParams.get(:regtest)
+    b1 = BB.build(p.genesis.header, [BB.coinbase(1, 5_000_000_000)])
+    me = self()
+
+    Task.async(fn ->
+      {:ok, session} =
+        BulkIBD.open_session(chain_dir, p, %{height: 1, hash: b1.header.hash}, buckets: 1)
+
+      pre = Archive.pre_encode_block(b1, witness_omitted: false)
+      header_bin = Exnode.Codec.Header.encode(b1.header)
+
+      {:ok, session, _} =
+        BulkIBD.append_session_block(session, 1, b1.header, header_bin, pre, false)
+
+      {:ok, bundle} = BulkIBD.close_phase1_session(session)
+      Guard.hold!(bundle.guard, me)
+      bundle
+    end)
+    |> Task.await()
+  end
+
+  test "the store's OS lock is handed over from Phase 1 to Phase 2", %{tmp_dir: dir} do
+    bundle = phase1_elsewhere(dir)
+    Process.sleep(200)
+    assert {:error, :busy} == FileLock.try_lock(Guard.os_lock_path(dir))
+
+    assert {:ok, %{blocks: 1}} = BulkIBD.finish_phase2(bundle)
+    assert Guard.inspect_lock(dir) == :clean
+    refute BulkIBD.incomplete?(dir)
+    assert {:ok, lock} = FileLock.try_lock(Guard.os_lock_path(dir))
+    FileLock.unlock(lock)
+  end
+
+  test "a killed Phase 2 keeps the OS lock while a worker is in native code", %{tmp_dir: dir} do
+    me = self()
+    spool = Path.join([dir, "bulk_ibd_tmp", "spools", "tx_000.bin"])
+
+    pid =
+      spawn(fn ->
+        bundle = phase1_elsewhere(dir)
+        # The worker blocks opening it.
+        Fifo.make!(spool)
+        send(me, :phase2)
+        BulkIBD.finish_phase2(bundle)
+      end)
+
+    assert_receive :phase2, 10_000
+    Process.sleep(500)
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, _, :killed}, 5_000
+    Process.sleep(200)
+    assert {:error, :busy} == FileLock.try_lock(Guard.os_lock_path(dir))
+
+    Fifo.release(spool)
+    assert {:ok, lock} = FileLock.lock_with_retry(Guard.os_lock_path(dir))
+    FileLock.unlock(lock)
+    assert BulkIBD.incomplete?(dir)
   end
 
   test "BIP30 duplicate txid records exact overwritten outputs and matches Archive utxo_digest",

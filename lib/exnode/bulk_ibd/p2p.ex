@@ -324,6 +324,7 @@ defmodule Exnode.BulkIBD.P2P do
 
             {:error, reason} ->
               stop_p2p_sup(sup, sup_ref, run_name)
+              discard_phase1(ref)
               {:error, reason}
           end
         after
@@ -334,6 +335,16 @@ defmodule Exnode.BulkIBD.P2P do
 
       {:error, reason} ->
         {:error, {:p2p_sup_start_failed, reason}}
+    end
+  end
+
+  # A Phase 1 that completed just after the wait ended (e.g. on a timeout) already
+  # made this process a holder of the store's OS lock.
+  defp discard_phase1(ref) do
+    receive do
+      {:bulk_phase1_done, ^ref, bundle} -> BulkIBD.abort_phase2(bundle)
+    after
+      0 -> :ok
     end
   end
 

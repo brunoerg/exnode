@@ -29,7 +29,9 @@ defmodule Exnode.Store.Snapshot do
      append-only hot/cold segments are truncated to the exact `ends` recorded in
      that snapshot's `meta["archive"]`, ephemeral `staging/` is wiped, any dirty
      per-index derived store is restored from its snapshot (or wiped if no
-     snapshot exists), and `flush.lock` is removed last.
+     snapshot exists), and `flush.lock` is removed last. The OS locks of the
+     canonical and all derived stores (`Guard.acquire_os_lock!/2`) are held
+     throughout, so a store that is open anywhere is never touched.
 
   Note: because snapshots hard-link immutable SST files on the same volume and
   share the append-only segment files, restoring from a local snapshot recovers
@@ -254,8 +256,35 @@ defmodule Exnode.Store.Snapshot do
     or wiped
   * `{:ok, %{slot, tip, ends, wpruned, taken_at, derived}}` when the canonical
     store was restored
+
+  Raises `Exnode.StorageError` with reason `{:store_in_use, name, path}`, before
+  anything was changed, if one of these stores is open.
   """
   def restore!(chain_dir, opts \\ []) do
+    if File.dir?(chain_dir) do
+      Guard.with_os_lock!(chain_dir, "canonical", fn canonical ->
+        # Listed under the canonical lock: no node can add a derived store now.
+        with_derived_locks!(derived_store_dirs(chain_dir), [canonical], fn locks ->
+          restore_locked!(chain_dir, locks, opts)
+        end)
+      end)
+    else
+      restore_locked!(chain_dir, [], opts)
+    end
+  end
+
+  # Runs `fun` with `locks` and the OS locks of all `stores`.
+  defp with_derived_locks!([], locks, fun), do: fun.(locks)
+
+  defp with_derived_locks!([{name, dir} | rest], locks, fun) do
+    Guard.with_os_lock!(dir, derived_label(name), fn lock ->
+      with_derived_locks!(rest, [lock | locks], fun)
+    end)
+  end
+
+  defp derived_label(name), do: "derived:#{name}"
+
+  defp restore_locked!(chain_dir, locks, opts) do
     hot = Keyword.get(opts, :hot, Path.join(chain_dir, "archive"))
     cold = Keyword.get(opts, :cold) || hot
     force_fault? = Keyword.get(opts, :force_from_snapshot, false)
@@ -284,18 +313,18 @@ defmodule Exnode.Store.Snapshot do
         check_not_faulted!(chain_dir, "canonical", canonical_state)
 
         for {name, dir, state} <- derived_states do
-          check_not_faulted!(dir, "derived:#{name}", state)
+          check_not_faulted!(dir, derived_label(name), state)
         end
 
       :already_clean ->
         {:ok, :already_clean}
 
       :restore_derived_only ->
-        derived = restore_derived_against_canonical!(chain_dir)
+        derived = restore_derived_against_canonical!(chain_dir, locks)
         {:ok, %{canonical: :already_clean, derived: derived}}
 
       :restore_canonical ->
-        do_restore!(chain_dir, hot, cold)
+        do_restore!(chain_dir, locks, hot, cold)
     end
   end
 
@@ -325,35 +354,42 @@ defmodule Exnode.Store.Snapshot do
   `derived/scripthash`) from `store_dir/snapshots/`, or wipes `store_dir` if no
   valid snapshot exists (so the index rebuilds cleanly from the canonical
   archive). Returns `:clean | {:restored, slot} | :wiped`.
+
+  Takes the OS lock of `store_dir`, so it raises `{:store_in_use, name, path}` if
+  the store is open.
   """
   def restore_derived_store!(store_dir, canonical_ctx \\ nil) do
-    if not File.dir?(store_dir) do
-      :clean
+    if File.dir?(store_dir) do
+      Guard.with_os_lock!(store_dir, derived_label(Path.basename(store_dir)), fn lock ->
+        restore_derived_store_locked!(store_dir, [lock], canonical_ctx)
+      end)
     else
-      case Guard.inspect_lock(store_dir) do
-        :clean ->
-          :clean
-
-        _dirty ->
-          restore_derived_from_snapshot_or_wipe!(store_dir, canonical_ctx)
-      end
+      :clean
     end
   end
 
-  defp restore_derived_from_snapshot_or_wipe!(store_dir, canonical_ctx) do
+  defp restore_derived_store_locked!(store_dir, locks, canonical_ctx) do
+    case Guard.inspect_lock(store_dir) do
+      :clean -> :clean
+      _dirty -> restore_derived_from_snapshot_or_wipe!(store_dir, locks, canonical_ctx)
+    end
+  end
+
+  defp restore_derived_from_snapshot_or_wipe!(store_dir, locks, canonical_ctx) do
     snaps = snapshots_dir(store_dir)
     index_dir = Path.join(store_dir, "index")
     cf = derived_cf_for_dir(store_dir)
 
     case latest_valid_derived(snaps, cf, canonical_ctx) do
       {:ok, slot, snap_dir, _payload} ->
-        replace_db_from_snapshot!(store_dir, index_dir, snap_dir)
+        replace_db_from_snapshot!(store_dir, index_dir, snap_dir, locks)
+        check_locks!(locks)
         Guard.remove_lock_for_restore!(store_dir)
-        clean_staging!(snaps)
+        clean_staging!(snaps, locks)
         {:restored, slot}
 
       {:error, :no_valid_snapshot} ->
-        wipe_derived_store!(store_dir)
+        wipe_derived_store!(store_dir, locks)
     end
   end
 
@@ -427,12 +463,21 @@ defmodule Exnode.Store.Snapshot do
   # Removes `flush.lock` only after `index/` and `snapshots/` are durably gone, so
   # a crash mid-wipe never leaves a clean-looking partial index. A clean store
   # being reconciled has no lock yet, so one is written first.
-  defp wipe_derived_store!(store_dir) do
-    Guard.ensure_restore_lock!(store_dir, name: "derived:#{Path.basename(store_dir)}")
+  #
+  # The only place that unlinks a `store.lock`, whose lock the caller holds until
+  # after this returns. A lock on the new file of that name can only be taken once
+  # nothing but the empty directory is left to remove.
+  defp wipe_derived_store!(store_dir, locks) do
+    check_locks!(locks)
+    Guard.ensure_restore_lock!(store_dir, name: derived_label(Path.basename(store_dir)))
+    check_locks!(locks)
     File.rm_rf!(Path.join(store_dir, "index"))
+    check_locks!(locks)
     File.rm_rf!(snapshots_dir(store_dir))
     Guard.sync_dir!(store_dir)
+    check_locks!(locks)
     Guard.remove_lock_for_restore!(store_dir)
+    check_locks!(locks)
     File.rm_rf!(store_dir)
     Guard.sync_dir!(Path.dirname(store_dir))
     :wiped
@@ -441,14 +486,27 @@ defmodule Exnode.Store.Snapshot do
   @doc """
   Restores or wipes all dirty derived index stores under `chain_dir`.
   Returns a map of `%{name => :clean | {:restored, slot} | :wiped}`.
+
+  Takes the OS locks of all of them first, so it raises before changing anything
+  if one is open.
   """
   def restore_derived!(chain_dir, canonical_ctx \\ nil) do
+    with_derived_locks!(derived_store_dirs(chain_dir), [], fn locks ->
+      restore_derived_locked!(chain_dir, locks, canonical_ctx)
+    end)
+  end
+
+  defp restore_derived_locked!(chain_dir, locks, canonical_ctx \\ nil) do
     for {name, dir} <- derived_store_dirs(chain_dir), into: %{} do
-      {name, restore_derived_store!(dir, canonical_ctx)}
+      {name, restore_derived_store_locked!(dir, locks, canonical_ctx)}
     end
   end
 
   # --- internals ---------------------------------------------------------------
+
+  # Called before each change a restore makes: without one of its locks, another
+  # process may use the store.
+  defp check_locks!(locks), do: Enum.each(locks, &Guard.check_os_lock!/1)
 
   defp rotate_checkpoint!(%KV{guard: guard} = kv, snaps_dir, sentinel_payload) do
     Guard.check!(guard)
@@ -470,6 +528,7 @@ defmodule Exnode.Store.Snapshot do
     # 2. Write checksummed SNAPSHOT_OK sentinel (fsyncs file + staging dir,
     #    latching `guard` on any dir fsync failure), then fsync snaps_dir.
     sentinel_path = Path.join(staging, @sentinel)
+    Guard.check!(guard)
 
     case Guard.write_atomic_synced(sentinel_path, encode_sentinel(sentinel_payload), guard) do
       :ok ->
@@ -505,7 +564,7 @@ defmodule Exnode.Store.Snapshot do
     :ok
   end
 
-  defp do_restore!(chain_dir, hot, cold) do
+  defp do_restore!(chain_dir, locks, hot, cold) do
     snaps = snapshots_dir(chain_dir)
 
     # Pick the latest snapshot whose RocksDB is readable and whose meta["archive"]
@@ -525,27 +584,33 @@ defmodule Exnode.Store.Snapshot do
     # A clean store (`force: true`) has no flush.lock yet: make one durable before
     # the first mutation, so a crash mid-restore cannot leave a clean-looking store
     # without its index/.
+    check_locks!(locks)
     Guard.ensure_restore_lock!(chain_dir, name: "canonical")
 
     # Must be durable before the truncation below, which invalidates these slots.
-    retire_rejected_slots!(snaps, slot, rejected)
+    retire_rejected_slots!(snaps, slot, rejected, locks)
 
     # Replace live index/ whole from a hard-linked clone of the snapshot.
     index_dir = Path.join(chain_dir, "index")
-    replace_db_from_snapshot!(chain_dir, index_dir, snap_dir)
+    replace_db_from_snapshot!(chain_dir, index_dir, snap_dir, locks)
 
     # Truncate append-only segments to exact snapshot-recorded offsets.
-    Segments.truncate_dir!(hot, :outputs, Map.fetch!(ends, :outputs), 0)
-    Segments.truncate_dir!(cold, :inputs, Map.fetch!(ends, :inputs), 0)
-    Segments.truncate_dir!(cold, :witness, Map.fetch!(ends, :witness), wpruned + 1)
+    check = fn -> check_locks!(locks) end
+    Segments.truncate_dir!(hot, :outputs, Map.fetch!(ends, :outputs), 0, check)
+    Segments.truncate_dir!(cold, :inputs, Map.fetch!(ends, :inputs), 0, check)
+    Segments.truncate_dir!(cold, :witness, Map.fetch!(ends, :witness), wpruned + 1, check)
 
     # Remove any witness segments already marked pruned in the restored snapshot.
-    for seg <- 0..wpruned//1, do: Segments.remove_offline!(cold, :witness, seg)
+    for seg <- 0..wpruned//1 do
+      check_locks!(locks)
+      Segments.remove_offline!(cold, :witness, seg)
+    end
 
     # Wipe ephemeral staging/ (pending blocks + ahead-of-tip headers).
     staging_db = Path.join(chain_dir, "staging")
 
     if File.exists?(staging_db) do
+      check_locks!(locks)
       File.rm_rf!(staging_db)
       Guard.sync_dir!(chain_dir)
     end
@@ -554,16 +619,17 @@ defmodule Exnode.Store.Snapshot do
     # restored canonical tip, including falling back to :secondary before wiping)
     # and reconcile any clean derived store that ended up ahead of or diverged
     # from the restored canonical archive.
-    derived = restore_and_reconcile_derived!(chain_dir, index_dir, sentinel.tip)
+    derived = restore_and_reconcile_derived!(chain_dir, locks, index_dir, sentinel.tip)
 
     # A rescued staging checkpoint becomes primary before staging is cleaned: it is
     # the only valid snapshot on disk.
-    if slot == :staging, do: promote_staging!(snaps, snap_dir)
+    if slot == :staging, do: promote_staging!(snaps, snap_dir, locks)
 
     # Clean any partial staging checkpoint left behind by a crash during rotation.
-    clean_staging!(snaps)
+    clean_staging!(snaps, locks)
 
     # Release flush.lock after all files and directories are durable.
+    check_locks!(locks)
     Guard.remove_lock_for_restore!(chain_dir)
 
     {:ok,
@@ -577,7 +643,7 @@ defmodule Exnode.Store.Snapshot do
      }}
   end
 
-  defp restore_derived_against_canonical!(chain_dir) do
+  defp restore_derived_against_canonical!(chain_dir, locks) do
     index_dir = Path.join(chain_dir, "index")
 
     if File.dir?(index_dir) and derived_store_dirs(chain_dir) != [] do
@@ -590,40 +656,40 @@ defmodule Exnode.Store.Snapshot do
                 {:ok, rec_bin} = KV.get(ro, :blocks, <<meta.tip::32>>)
                 rec = :erlang.binary_to_term(rec_bin)
                 tip = %{id: meta.tip, height: rec.height, hash: rec.hash}
-                restore_and_reconcile_against_ro!(chain_dir, ro, tip)
+                restore_and_reconcile_against_ro!(chain_dir, locks, ro, tip)
 
               :not_found ->
-                restore_derived!(chain_dir)
+                restore_derived_locked!(chain_dir, locks)
             end
           after
             KV.close(ro)
           end
 
         {:error, _} ->
-          restore_derived!(chain_dir)
+          restore_derived_locked!(chain_dir, locks)
       end
     else
-      restore_derived!(chain_dir)
+      restore_derived_locked!(chain_dir, locks)
     end
   end
 
-  defp restore_and_reconcile_derived!(chain_dir, index_dir, canonical_tip) do
+  defp restore_and_reconcile_derived!(chain_dir, locks, index_dir, canonical_tip) do
     if derived_store_dirs(chain_dir) == [] do
       %{}
     else
       {:ok, ro} = KV.open_readonly(index_dir, mode: :canonical)
 
       try do
-        restore_and_reconcile_against_ro!(chain_dir, ro, canonical_tip)
+        restore_and_reconcile_against_ro!(chain_dir, locks, ro, canonical_tip)
       after
         KV.close(ro)
       end
     end
   end
 
-  defp restore_and_reconcile_against_ro!(chain_dir, ro_canonical, canonical_tip) do
+  defp restore_and_reconcile_against_ro!(chain_dir, locks, ro_canonical, canonical_tip) do
     canonical_ctx = {ro_canonical, canonical_tip}
-    derived = restore_derived!(chain_dir, canonical_ctx)
+    derived = restore_derived_locked!(chain_dir, locks, canonical_ctx)
 
     Enum.reduce(derived_store_dirs(chain_dir), derived, fn {name, dir}, acc ->
       cf = derived_cf_for_dir(dir)
@@ -634,7 +700,7 @@ defmodule Exnode.Store.Snapshot do
           "reconciling derived:#{name} store at #{dir}: indexed tip is ahead of or absent from restored canonical archive (height #{canonical_tip.height})"
         )
 
-        Map.put(acc, name, restore_derived_from_snapshot_or_wipe!(dir, canonical_ctx))
+        Map.put(acc, name, restore_derived_from_snapshot_or_wipe!(dir, locks, canonical_ctx))
       else
         acc
       end
@@ -695,7 +761,7 @@ defmodule Exnode.Store.Snapshot do
   end
 
   # The slots on disk preferred over `chosen`, all of which failed verification.
-  # Raises if one cannot be told present or absent: `retire_rejected_slots!/3`
+  # Raises if one cannot be told present or absent: `retire_rejected_slots!/4`
   # would leave it behind.
   defp rejected_slots!(snaps_dir, chosen) do
     for {slot, name} <- Enum.take_while(@slots, fn {slot, _} -> slot != chosen end),
@@ -716,9 +782,10 @@ defmodule Exnode.Store.Snapshot do
   # covered by later appends) would be restored over segments holding other blocks,
   # and the next rotation would replace a good `secondary` with it. `chosen` is not
   # touched, so a crash here retries from it.
-  defp retire_rejected_slots!(snaps_dir, chosen, rejected) do
+  defp retire_rejected_slots!(snaps_dir, chosen, rejected, locks) do
     for {slot, path} <- rejected do
       Logger.warning("removing rejected #{slot} snapshot #{path}: restoring from #{chosen}")
+      check_locks!(locks)
       rm_rf_checked!(path, nil)
     end
 
@@ -887,41 +954,47 @@ defmodule Exnode.Store.Snapshot do
     do: {:error, %StorageError{source: :snapshot, reason: reason, message: message}}
 
   # Moves a rescued `snapshots/staging` into `primary`, whose unusable occupant
-  # `retire_rejected_slots!/3` already removed.
-  defp promote_staging!(snaps_dir, staging) do
+  # `retire_rejected_slots!/4` already removed.
+  defp promote_staging!(snaps_dir, staging, locks) do
     primary = Path.join(snaps_dir, "primary")
 
     Logger.warning(
       "restored from #{staging} (no usable primary or secondary snapshot); promoting it to #{primary}"
     )
 
+    check_locks!(locks)
     rename_checked!(staging, primary, nil)
     Guard.sync_dir!(snaps_dir)
   end
 
   # Replaces `live_dir` atomically with a fresh clone of `snap_dir`, leaving
   # `snap_dir` completely untouched so a crash mid-restore is idempotent.
-  defp replace_db_from_snapshot!(parent_dir, live_dir, snap_dir) do
+  defp replace_db_from_snapshot!(parent_dir, live_dir, snap_dir, locks) do
     restore_tmp = live_dir <> ".restore"
     old_dir = live_dir <> ".old"
 
+    check_locks!(locks)
     if File.exists?(restore_tmp), do: File.rm_rf!(restore_tmp)
+    check_locks!(locks)
     if File.exists?(old_dir), do: File.rm_rf!(old_dir)
     Guard.sync_dir!(parent_dir)
 
-    clone_rocksdb_dir!(snap_dir, restore_tmp)
+    clone_rocksdb_dir!(snap_dir, restore_tmp, locks)
     Guard.sync_dir!(restore_tmp)
     Guard.sync_dir!(parent_dir)
 
     if File.exists?(live_dir) do
+      check_locks!(locks)
       rename_checked!(live_dir, old_dir, nil)
       Guard.sync_dir!(parent_dir)
     end
 
+    check_locks!(locks)
     rename_checked!(restore_tmp, live_dir, nil)
     Guard.sync_dir!(parent_dir)
 
     if File.exists?(old_dir) do
+      check_locks!(locks)
       File.rm_rf!(old_dir)
       Guard.sync_dir!(parent_dir)
     end
@@ -929,11 +1002,13 @@ defmodule Exnode.Store.Snapshot do
     :ok
   end
 
-  defp clone_rocksdb_dir!(src, dst) do
+  defp clone_rocksdb_dir!(src, dst, locks) do
+    check_locks!(locks)
     File.mkdir_p!(dst)
 
     for name <- File.ls!(src),
         name != @sentinel and name != "LOCK" and not String.starts_with?(name, "LOG") do
+      check_locks!(locks)
       src_path = Path.join(src, name)
       dst_path = Path.join(dst, name)
 
@@ -983,13 +1058,14 @@ defmodule Exnode.Store.Snapshot do
     end
   end
 
-  defp clean_staging!(snaps_dir) do
+  defp clean_staging!(snaps_dir, locks) do
     if File.dir?(snaps_dir) do
       removed? =
         Enum.reduce(["staging", "staging.tmp"], false, fn name, acc ->
           p = Path.join(snaps_dir, name)
 
           if File.exists?(p) do
+            check_locks!(locks)
             File.rm_rf!(p)
             true
           else
@@ -1004,6 +1080,7 @@ defmodule Exnode.Store.Snapshot do
   end
 
   defp clean_path!(path, guard) do
+    Guard.check!(guard)
     if File.exists?(path), do: rm_rf_checked!(path, guard)
     :ok
   end
@@ -1024,6 +1101,8 @@ defmodule Exnode.Store.Snapshot do
   end
 
   defp rename_checked!(from, to, guard) do
+    Guard.check!(guard)
+
     case File.rename(from, to) do
       :ok ->
         :ok

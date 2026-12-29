@@ -27,6 +27,7 @@ defmodule Exnode.BulkIBD.Receiver do
   alias Exnode.Codec.{Block, Header}
   alias Exnode.Node.Runtime
   alias Exnode.P2P.BlockDownload
+  alias Exnode.Store.Guard
   alias Exnode.Validation.Block, as: BlockRules
   alias Exnode.Validation.{Milestone, Policy}
 
@@ -323,6 +324,8 @@ defmodule Exnode.BulkIBD.Receiver do
   defp finish_phase1_on_owner(st) do
     case BulkIBD.close_phase1_session(st.session) do
       {:ok, bundle} ->
+        # Before the owner knows: this process may exit at any time after.
+        Guard.hold!(bundle.guard, st.owner)
         send(st.owner, {:bulk_phase1_done, st.ref, bundle})
         %{st | session: nil, completed: true}
 

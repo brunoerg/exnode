@@ -105,7 +105,8 @@ defmodule Exnode.Store.KV do
 
   @doc "Opens (creating if needed) the store at `path` with the given column families
   (`:mode`: `:canonical | :staging | :derived | :legacy`, default `:legacy`;
-  `:guard`: optional `Exnode.Store.Guard` for fault latching;
+  `:guard`: optional `Exnode.Store.Guard` for fault latching, whose OS lock must
+  be held, and which closes the store before it releases that lock;
   `:max_open_files`: RocksDB's open table-file bound, default
   `default_max_open_files/0`; `:lock_wait_ms`: how long to wait for another
   handle in this VM to release the store, default 5 s)."
@@ -115,6 +116,7 @@ defmodule Exnode.Store.KV do
     names = Keyword.get_lazy(opts, :column_families, fn -> default_cfs_for(mode) end)
     create? = Keyword.get(opts, :create_if_missing, true)
     guard = Keyword.get(opts, :guard)
+    Guard.check!(guard)
 
     if not create? and not File.dir?(path) do
       {:error, :enoent}
@@ -180,8 +182,14 @@ defmodule Exnode.Store.KV do
       deadline =
         System.monotonic_time(:millisecond) + Keyword.get(opts, :lock_wait_ms, @lock_wait_ms)
 
+      # A handle whose opener was killed is closed only by its last reference,
+      # and the guard keeps one.
+      Guard.close_orphan(guard, path)
+
       case open_db(String.to_charlist(path), db_opts, cf_descs, deadline) do
         {:ok, db, [_default | handles]} ->
+          Guard.close_on_release!(guard, path, fn -> close(%__MODULE__{db: db}) end)
+
           {:ok,
            %__MODULE__{
              db: db,

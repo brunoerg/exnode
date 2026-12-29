@@ -4,7 +4,7 @@ defmodule Exnode.Store.SnapshotTest do
 
   alias Exnode.{Archive, ChainParams}
   alias Exnode.Codec.Block
-  alias Exnode.Store.{Guard, KV, Snapshot}
+  alias Exnode.Store.{FileLock, Guard, KV, Snapshot}
   alias Exnode.Test.BlockBuilder, as: BB
 
   @moduletag :tmp_dir
@@ -1194,5 +1194,187 @@ defmodule Exnode.Store.SnapshotTest do
     assert err.reason == {:short_segment, :outputs, 0, end2 - 1, end2}
     assert {:dirty, _} = Guard.inspect_lock(chain_dir)
     assert File.stat!(seg).size == end2 - 1
+  end
+
+  # --- F5: store.lock ---------------------------------------------------------------
+
+  test "restore is refused while the canonical store is open, and works after a crash", %{
+    tmp_dir: dir
+  } do
+    chain_dir = Path.join(dir, "regtest")
+    bs = blocks(2)
+    {g, kv, a} = open_canonical(chain_dir)
+    a = connect_and_snap!(a, chain_dir, bs)
+    before = tree(chain_dir)
+
+    for opts <- [[], [force: true], [force_from_snapshot: true]] do
+      err = assert_raise Exnode.StorageError, fn -> Snapshot.restore!(chain_dir, opts) end
+      assert err.reason == {:store_in_use, "canonical", Guard.os_lock_path(chain_dir)}
+    end
+
+    assert tree(chain_dir) == before
+    simulate_crash(g, kv, a)
+
+    assert {:ok, %{slot: :primary}} = Snapshot.restore!(chain_dir)
+    assert_reopens_with(chain_dir, bs)
+  end
+
+  test "restore is refused while a derived store is open", %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    crashed_store!(chain_dir, blocks(2))
+    filters_dir = Path.join([chain_dir, "derived", "filters"])
+    scripthash_dir = Path.join([chain_dir, "derived", "scripthash"])
+    crashed_filters_store!(filters_dir)
+    # Listed after filters, whose lock must be given back.
+    gd = Guard.acquire!(scripthash_dir, name: "derived:scripthash")
+    in_use = {:store_in_use, "derived:scripthash", Guard.os_lock_path(scripthash_dir)}
+
+    # The empty lock file appears when a store is locked for the first time.
+    before = tree(chain_dir)
+    err = assert_raise Exnode.StorageError, fn -> Snapshot.restore!(chain_dir) end
+    assert err.reason == in_use
+    err = assert_raise Exnode.StorageError, fn -> Snapshot.restore_derived!(chain_dir) end
+    assert err.reason == in_use
+    assert tree(chain_dir) == before
+    Guard.abandon(gd)
+
+    # Free again at once, without a retry.
+    {:ok, fd} = FileLock.try_lock(Guard.os_lock_path(filters_dir))
+    err = assert_raise Exnode.StorageError, fn -> Snapshot.restore!(chain_dir) end
+    assert err.reason == {:store_in_use, "derived:filters", Guard.os_lock_path(filters_dir)}
+    assert tree(chain_dir) == before
+    FileLock.unlock(fd)
+
+    assert {:ok, %{derived: %{"filters" => _, "scripthash" => :wiped}}} =
+             Snapshot.restore!(chain_dir)
+
+    refute File.exists?(scripthash_dir)
+  end
+
+  test "restore of a missing directory creates nothing", %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    assert {:ok, :already_clean} = Snapshot.restore!(chain_dir)
+
+    assert_raise Exnode.StorageError, ~r/no valid snapshot/, fn ->
+      Snapshot.restore!(chain_dir, force: true)
+    end
+
+    assert Snapshot.restore_derived_store!(chain_dir) == :clean
+    refute File.exists?(chain_dir)
+  end
+
+  test "restore_derived_store! is refused while the store is open", %{tmp_dir: dir} do
+    filters_dir = Path.join([dir, "regtest", "derived", "filters"])
+    crashed_filters_store!(filters_dir)
+    :ok = Guard.remove_lock_for_restore!(filters_dir)
+    gd = Guard.acquire!(filters_dir, name: "derived:filters")
+    before = tree(filters_dir)
+
+    err = assert_raise Exnode.StorageError, fn -> Snapshot.restore_derived_store!(filters_dir) end
+    assert err.reason == {:store_in_use, "derived:filters", Guard.os_lock_path(filters_dir)}
+    assert tree(filters_dir) == before
+
+    Guard.abandon(gd)
+    assert Snapshot.restore_derived_store!(filters_dir) == {:restored, :primary}
+    assert Guard.inspect_lock(filters_dir) == :clean
+  end
+
+  # --- a lock helper that dies during a restore or a rotation ------------------------
+  #
+  # formal/audit/snapshot_faults.exs does this at every directory fsync.
+
+  @doc false
+  # Logger handlers run in the process that logs, so this stops the restore there.
+  def log(%{msg: {:string, msg}, meta: %{pid: pid}}, %{config: %{pid: pid} = config}) do
+    if IO.chardata_to_string(msg) =~ config.at do
+      {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "pid=,args="])
+
+      for line <- String.split(out, "\n"), String.contains?(line, config.lock_path) do
+        [os_pid | _] = String.split(line)
+        System.cmd("kill", ["-KILL", os_pid])
+      end
+
+      # The lock's owner exits once it has noticed.
+      owners = for {FileLock, owner} <- Process.get_keys(), do: owner
+      Exnode.Test.Wait.wait_until(fn -> not Enum.all?(owners, &Process.alive?/1) end)
+      send(pid, {:tree, tree(config.dir)})
+    end
+  end
+
+  def log(_event, _config), do: :ok
+
+  # Runs `fun` and kills the helper of `store_dir`'s lock when `at` is logged;
+  # `dir` must not change after that.
+  defp assert_stops_when_lost(dir, store_dir, at, fun) do
+    id = :"lose_lock_#{System.unique_integer([:positive])}"
+    config = %{pid: self(), at: at, dir: dir, lock_path: Guard.os_lock_path(store_dir)}
+    :ok = :logger.add_handler(id, __MODULE__, %{config: config})
+
+    try do
+      capture_log(fn ->
+        err = assert_raise Exnode.StorageError, fun
+        assert err.reason == {:store_lock_lost, Guard.os_lock_path(store_dir)}
+      end)
+    after
+      :logger.remove_handler(id)
+    end
+
+    assert_received {:tree, before}
+    assert tree(dir) == before
+  end
+
+  test "a canonical restore stops where its lock helper dies", %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    crashed_store!(chain_dir, blocks(3))
+    corrupt_db!(slot_dir(chain_dir, "primary"))
+
+    assert_stops_when_lost(chain_dir, chain_dir, "removing rejected primary", fn ->
+      Snapshot.restore!(chain_dir)
+    end)
+
+    assert File.exists?(slot_dir(chain_dir, "primary"))
+
+    assert {:ok, %{slot: :secondary}} =
+             with_log(fn -> Snapshot.restore!(chain_dir) end) |> elem(0)
+  end
+
+  test "a derived reconcile stops where a lock helper dies", %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    filters_dir = Path.join([chain_dir, "derived", "filters"])
+
+    for lost <- [chain_dir, filters_dir] do
+      File.rm_rf!(chain_dir)
+      crashed_store!(chain_dir, blocks(2))
+      # Clean, but its tip is in no canonical block.
+      gd = Guard.acquire!(filters_dir, require_clean_mark: false)
+      opts = [mode: :derived, column_families: [:filters], guard: gd]
+      {:ok, dkv} = KV.open(Path.join(filters_dir, "index"), opts)
+      :ok = KV.write(dkv, [{:put, :filters, "tip", <<9::32, 9::256>>}])
+      KV.close(dkv)
+      :ok = Guard.release_clean!(gd)
+
+      assert_stops_when_lost(chain_dir, lost, "reconciling derived:filters", fn ->
+        Snapshot.restore!(chain_dir)
+      end)
+
+      assert Guard.inspect_lock(filters_dir) == :clean
+      assert {:dirty, _} = Guard.inspect_lock(chain_dir)
+    end
+  end
+
+  test "a snapshot rotation changes nothing without the lock", %{tmp_dir: dir} do
+    chain_dir = Path.join(dir, "regtest")
+    {g, kv, a} = open_canonical(chain_dir)
+    a = connect_and_snap!(a, chain_dir, blocks(2))
+    before = tree(Snapshot.snapshots_dir(chain_dir))
+
+    capture_log(fn ->
+      System.cmd("kill", ["-KILL", "#{g.os_lock.os_pid}"])
+      Exnode.Test.Wait.wait_until(fn -> Guard.faulted?(g) end)
+      assert_raise Exnode.StorageError, ~r/no longer held/, fn -> take_snap!(a, chain_dir) end
+    end)
+
+    assert tree(Snapshot.snapshots_dir(chain_dir)) == before
+    simulate_crash(g, kv, a)
   end
 end

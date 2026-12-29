@@ -308,7 +308,11 @@ defmodule Exnode.Node do
     # Acquire clean-close lock BEFORE opening RocksDB or any segment file.
     # A dirty or faulted store is refused here and must be restored via
     # `mix exnode.restore` (or resynced).
-    canonical_guard = Guard.acquire!(chain_dir, name: "canonical", require_clean_mark: true)
+    #
+    # The guards belong to this supervisor and the store writers below it
+    # (`Guard.hold!/1`): if they are all killed, the OS locks are released too.
+    canonical_guard =
+      Guard.acquire!(chain_dir, name: "canonical", require_clean_mark: true, holder: self())
 
     {canonical_fds, staging_fds, derived_fds} =
       split_table_files(budget.table_files, derived_count)
@@ -824,7 +828,7 @@ defmodule Exnode.Node do
     name = "derived:#{cf}"
 
     try do
-      Guard.acquire!(store_dir, name: name, require_clean_mark: true)
+      Guard.acquire!(store_dir, name: name, require_clean_mark: true, holder: self())
     rescue
       e ->
         for g <- prior_guards do

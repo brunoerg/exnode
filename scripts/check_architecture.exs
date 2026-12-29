@@ -7,7 +7,9 @@
 
 defmodule Exnode.ArchCheck do
   @rocksdb_owner "lib/exnode/store/kv.ex"
-  @flush_lock_owner "lib/exnode/store/guard.ex"
+  # `flush.lock` (clean-close marker) and `store.lock` (OS lock).
+  @lock_files ["flush.lock", "store.lock"]
+  @lock_files_owner "lib/exnode/store/guard.ex"
 
   @ets_write_owners MapSet.new([
                       "lib/exnode/archive.ex",
@@ -146,11 +148,11 @@ defmodule Exnode.ArchCheck do
 
           {node, acc}
 
-        # Check 2: Single-owner "flush.lock" literal in code
-        "flush.lock" = node, acc ->
+        # Check 2: Single-owner lock file names in code
+        node, acc when node in @lock_files ->
           acc =
-            if path != @flush_lock_owner do
-              add_error(acc, path, [], "literal \"flush.lock\" outside #{@flush_lock_owner}")
+            if path != @lock_files_owner do
+              add_error(acc, path, [], "literal #{inspect(node)} outside #{@lock_files_owner}")
             else
               acc
             end

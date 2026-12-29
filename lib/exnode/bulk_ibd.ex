@@ -147,6 +147,9 @@ defmodule Exnode.BulkIBD do
   `:blockhash`/`:locs` ops, closing spools and `block_meta.bin`, syncing and
   closing all archive segments and readers) and returns a process-independent
   `{:ok, phase1_bundle}` ready to hand off to `finish_phase2/1` on any process.
+
+  The store's OS lock is released when the process that opened the session dies.
+  To run Phase 2 on another one, first add that process with `Guard.hold!/2`.
   """
   @spec close_phase1_session(map()) :: {:ok, map()} | {:error, term()}
   def close_phase1_session(session) do
@@ -229,8 +232,10 @@ defmodule Exnode.BulkIBD do
     } = bundle
 
     try do
-      with {:ok, p2a} <- run_phase2a(p1, cfg, dirs),
-           {:ok, p2b} <- run_phase2b(p1, p2a, cfg, dirs),
+      Guard.hold!(guard)
+
+      with {:ok, p2a} <- run_phase2a(guard, p1, cfg, dirs),
+           {:ok, p2b} <- run_phase2b(guard, p1, p2a, cfg, dirs),
            {:ok, p2c_ms} <- run_phase2c(hot_dir, guard, kv, p1, p2a, p2b, milestone, cfg, dirs) do
         write_staging_headers!(chain_dir, guard, Map.get(bundle, :staging_headers, []))
         finalize_clean_kv!(kv, guard, chain_dir, cfg.snapshot?, dirs.tmp)
@@ -266,7 +271,7 @@ defmodule Exnode.BulkIBD do
 
   @doc "Fail-closed cleanup for a `phase1_bundle` if Phase 2 is aborted."
   @spec abort_phase2(map()) :: :ok
-  def abort_phase2(%{kv: kv, dirs: %{tmp: tmp_dir}}) do
+  def abort_phase2(%{kv: kv, guard: guard, dirs: %{tmp: tmp_dir}}) do
     try do
       KV.close(kv)
     rescue
@@ -274,7 +279,7 @@ defmodule Exnode.BulkIBD do
     end
 
     File.rm_rf(tmp_dir)
-    :ok
+    Guard.abandon(guard)
   end
 
   @doc """
@@ -298,7 +303,8 @@ defmodule Exnode.BulkIBD do
 
   @doc """
   Fail-closed cleanup for an aborted Phase 1/2 session: closes open handles and
-  removes temporary spool files while retaining `flush.lock`.
+  removes temporary spool files while retaining `flush.lock`. The store's OS lock
+  is released.
   """
   @spec abort_session(map()) :: :ok
   def abort_session(session) do
@@ -369,10 +375,6 @@ defmodule Exnode.BulkIBD do
   end
 
   defp do_open_session(chain_dir, params, milestone, cfg, opts) do
-    t_total0 = System.monotonic_time(:millisecond)
-    index_dir = Path.join(chain_dir, "index")
-    hot_dir = Path.join(chain_dir, "archive")
-    cold_dir = Keyword.get(opts, :cold_dir, hot_dir)
     tmp_dir = Path.join(chain_dir, "bulk_ibd_tmp")
 
     dirs = %{
@@ -385,12 +387,30 @@ defmodule Exnode.BulkIBD do
       block_meta: Path.join(tmp_dir, "block_meta.bin")
     }
 
-    File.rm_rf!(tmp_dir)
+    # Before anything is touched: another session may be running on this store.
+    # Held by this process, so that killing it releases the OS lock.
+    guard = Guard.acquire!(chain_dir, name: "canonical", holder: self())
+
+    try do
+      open_locked_session(guard, chain_dir, params, milestone, cfg, opts, dirs)
+    catch
+      kind, reason ->
+        Guard.abandon(guard)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  defp open_locked_session(guard, chain_dir, params, milestone, cfg, opts, dirs) do
+    t_total0 = System.monotonic_time(:millisecond)
+    index_dir = Path.join(chain_dir, "index")
+    hot_dir = Path.join(chain_dir, "archive")
+    cold_dir = Keyword.get(opts, :cold_dir, hot_dir)
+
+    File.rm_rf!(dirs.tmp)
 
     for k <- [:spools, :spends_raw, :undo_raw, :undo_sorted, :ssts],
         do: File.mkdir_p!(Map.fetch!(dirs, k))
 
-    guard = Guard.acquire!(chain_dir, name: "canonical")
     File.write!(incomplete_marker(chain_dir), "")
 
     # BulkIBD performs zero RocksDB reads during Phase 1 & Phase 2a/2b, so keep
@@ -408,7 +428,14 @@ defmodule Exnode.BulkIBD do
     seg_opts =
       [segwit_height: params.segwit_height, cache_bytes: 0] ++ Keyword.get(opts, :seg_opts, [])
 
-    archive = Archive.open(kv, hot_dir, cold_dir, params.genesis, seg_opts)
+    archive =
+      try do
+        Archive.open(kv, hot_dir, cold_dir, params.genesis, seg_opts)
+      catch
+        kind, reason ->
+          KV.close(kv)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
 
     base = %{
       chain_dir: chain_dir,
@@ -658,7 +685,7 @@ defmodule Exnode.BulkIBD do
     end
 
     File.rm_rf(tmp_dir)
-    :ok
+    Guard.abandon(state.guard)
   end
 
   # Headers above the milestone that the bulk P2P stack already synced go to
@@ -695,10 +722,11 @@ defmodule Exnode.BulkIBD do
     end
 
     KV.close(kv)
+    # All before the release: the store may belong to another process after it.
+    File.rm_rf!(tmp_dir)
+    _ = File.rm(incomplete_marker(chain_dir))
     Guard.mark_clean_close!(guard)
     Guard.release_clean!(guard)
-    _ = File.rm(incomplete_marker(chain_dir))
-    File.rm_rf!(tmp_dir)
     :ok
   end
 
@@ -718,9 +746,18 @@ defmodule Exnode.BulkIBD do
         do: {:put, :locs, Codec.loc_key(kind, div(id, @sparse)), Codec.pack_loc(loc)}
   end
 
+  # Runs a Phase 2 worker, which writes files under the store directory from native
+  # code: that code keeps running if the ingest is killed, so it holds the lock.
+  defp hold_and_run(guard, worker_fun, job) do
+    Guard.hold!(guard)
+    worker_fun.(job)
+  rescue
+    e in Exnode.StorageError -> {:error, e}
+  end
+
   # --- Phase 2a: Parallel bucket hash-join & :txindex SST emission ------------
 
-  defp run_phase2a(p1, cfg, dirs) do
+  defp run_phase2a(guard, p1, cfg, dirs) do
     t0 = System.monotonic_time(:millisecond)
     total_outputs = p1.next.out
     total_blocks = p1.next.block
@@ -766,7 +803,11 @@ defmodule Exnode.BulkIBD do
 
     results =
       0..(cfg.buckets - 1)
-      |> Task.async_stream(worker_fun, max_concurrency: conc, ordered: false, timeout: :infinity)
+      |> Task.async_stream(&hold_and_run(guard, worker_fun, &1),
+        max_concurrency: conc,
+        ordered: false,
+        timeout: :infinity
+      )
       |> Enum.reduce({:ok, %{txs: 0, inputs: 0, dups: [], tx_ssts: %{}}}, fn
         {:ok, {:ok, r}}, {:ok, acc} ->
           ssts = if r.sst, do: Map.put(acc.tx_ssts, r.bucket, r.sst), else: acc.tx_ssts
@@ -820,7 +861,7 @@ defmodule Exnode.BulkIBD do
 
   # --- Phase 2b: Parallel spend range sort (double-spend check) & undo sort ---
 
-  defp run_phase2b(_p1, _p2a, cfg, dirs) do
+  defp run_phase2b(guard, _p1, _p2a, cfg, dirs) do
     t0 = System.monotonic_time(:millisecond)
     use_lz4 = if KV.compression() == :lz4, do: 1, else: 0
     aborted = :atomics.new(1, [])
@@ -873,7 +914,7 @@ defmodule Exnode.BulkIBD do
 
     results =
       (undo_jobs ++ spend_jobs)
-      |> Task.async_stream(worker_fun,
+      |> Task.async_stream(&hold_and_run(guard, worker_fun, &1),
         max_concurrency: cfg.workers,
         ordered: false,
         timeout: :infinity
