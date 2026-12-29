@@ -64,6 +64,29 @@ defmodule Exnode.Mempool.Accept do
           | :package_multi
           | :package_test
 
+  @modes [
+    :single,
+    :test_single,
+    :reorg_readd,
+    :single_in_package,
+    :package_multi,
+    :package_test
+  ]
+
+  # The flags `mode_policy/1` fixes.
+  @policy_keys [
+    :test_accept,
+    :bypass_limits,
+    :allow_replacement,
+    :allow_sibling_eviction,
+    :package_feerates,
+    :package_submission
+  ]
+
+  @doc "Every canonical mode (domain of `mode_policy/1`)."
+  @spec modes() :: [mode()]
+  def modes, do: @modes
+
   @doc """
   Pure total policy table mapping each canonical `MemPoolAccept` mode to its
   boolean flags (Core `ATMPArgs` constructors in `validation.cpp`).
@@ -151,6 +174,13 @@ defmodule Exnode.Mempool.Accept do
   `:verify` (script verifier fun) or `:script_engine` (an `Exnode.ScriptEngine`
   module, default `Exnode.ScriptEngine.default/0`); passing both raises
   `ArgumentError`.
+
+  `:mode` fixes every policy flag of `mode_policy/1` (`:test_accept`,
+  `:bypass_limits`, `:allow_replacement`, `:allow_sibling_eviction`,
+  `:package_feerates`, `:package_submission`): passing one of them alongside
+  `:mode` raises `ArgumentError`. Without `:mode` they override the `:single`
+  defaults.
+
   `state` is `%{pool, fees, opts}`.
   """
   # Core: MemPoolAccept::AcceptSingleTransactionInternal (validation.cpp)
@@ -226,13 +256,15 @@ defmodule Exnode.Mempool.Accept do
     end
   end
 
+  # The result never has `:mode`: it holds the policy keys, so normalizing it
+  # again (`Package` -> `accept/4`) would otherwise raise.
   @doc false
   def normalize_args(mode) when is_atom(mode), do: normalize_args(mode: mode)
 
   def normalize_args(args) do
     {mode, rest} =
       case Map.new(args) do
-        %{mode: m} = map -> {m, Map.delete(map, :mode)}
+        %{mode: m} = map -> {m, map |> Map.delete(:mode) |> reject_policy_keys!(m)}
         map -> {:single, map}
       end
 
@@ -243,6 +275,18 @@ defmodule Exnode.Mempool.Accept do
     |> mode_policy()
     |> Map.merge(%{package_coins: %{}, max_feerate: nil, time: nil, verify: verify})
     |> Map.merge(rest)
+  end
+
+  defp reject_policy_keys!(rest, mode) do
+    case Enum.filter(@policy_keys, &Map.has_key?(rest, &1)) do
+      [] ->
+        rest
+
+      bad ->
+        raise ArgumentError,
+              "cannot override policy key(s) #{inspect(bad)} when :mode (#{inspect(mode)}) " <>
+                "is given: mode_policy/1 fixes them"
+    end
   end
 
   @doc false

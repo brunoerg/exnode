@@ -81,6 +81,10 @@ defmodule Exnode.Store.Snapshot do
     end
   end
 
+  @doc "Every canonical lock tag (first argument of `restore_decision/5`)."
+  @spec lock_tags() :: [:clean | :dirty | :faulted | :corrupt_lock]
+  def lock_tags, do: [:clean, :dirty, :faulted, :corrupt_lock]
+
   @doc """
   Pure restore-mode decision table given:
   * `canonical_lock` (`:clean | :dirty | :faulted | :corrupt_lock`)

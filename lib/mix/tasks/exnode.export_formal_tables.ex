@@ -6,6 +6,10 @@ defmodule Mix.Tasks.Exnode.ExportFormalTables do
   finite domains and generates `formal/lean/ExnodeFormal/Generated.lean` so
   Lean 4 proofs verify the actual production tables with zero hand-copying.
 
+  The domains come from the production modules (`Outcome.kinds/0`,
+  `Accept.modes/0`, ...). An element with no Lean constructor below raises, so
+  a new one cannot be left out of the proofs.
+
   Usage:
       mix exnode.export_formal_tables          # write Generated.lean
       mix exnode.export_formal_tables --check  # fail non-zero if out of sync
@@ -20,6 +24,61 @@ defmodule Mix.Tasks.Exnode.ExportFormalTables do
   alias Exnode.Store.{Guard, Snapshot}
 
   @target "formal/lean/ExnodeFormal/Generated.lean"
+
+  # Elixir value => Lean constructor. Keep in step with the inductives in render/0.
+  @guard_states %{open: ".guardOpen", clean_closed: ".cleanClosed", faulted: ".faulted"}
+  @guard_events %{
+    mark_clean: ".markClean",
+    clear_clean: ".clearClean",
+    latch_fault: ".latchFault"
+  }
+  @guard_releases %{
+    :release => ".release",
+    {:keep, :unclean} => ".keepUnclean",
+    {:keep, :faulted} => ".keepFaulted"
+  }
+  @lock_tags %{
+    clean: ".clean",
+    dirty: ".dirty",
+    faulted: ".faulted",
+    corrupt_lock: ".corruptLock"
+  }
+  @restore_decisions %{
+    refuse_faulted: ".refuseFaulted",
+    already_clean: ".alreadyClean",
+    restore_derived_only: ".restoreDerivedOnly",
+    restore_canonical: ".restoreCanonical"
+  }
+  @outcome_stages %{check_block: ".checkBlock", contextual: ".contextual", connect: ".connect"}
+  @outcome_kinds %{
+    consensus: ".consensus",
+    mutated: ".mutated",
+    crash: ".crash",
+    local: ".localError",
+    quarantined: ".quarantined",
+    invalid_header: ".invalidHeader",
+    invalid_prev: ".invalidPrev",
+    missing_prev: ".missingPrev",
+    cached_invalid: ".cachedInvalid",
+    time_future: ".timeFuture",
+    header_low_work: ".headerLowWork"
+  }
+  @peer_dispositions %{misbehaving: ".misbehaving", ignore: ".ignore"}
+  @mempool_modes %{
+    single: ".single",
+    test_single: ".testSingle",
+    reorg_readd: ".reorgReadd",
+    single_in_package: ".singleInPackage",
+    package_multi: ".packageMulti",
+    package_test: ".packageTest"
+  }
+  @networks %{
+    mainnet: ".mainnet",
+    testnet: ".testnet",
+    testnet4: ".testnet4",
+    signet: ".signet",
+    regtest: ".regtest"
+  }
 
   @impl true
   def run(args) do
@@ -125,6 +184,8 @@ defmodule Mix.Tasks.Exnode.ExportFormalTables do
       | invalidPrev
       | missingPrev
       | cachedInvalid
+      | timeFuture
+      | headerLowWork
       deriving DecidableEq, Repr
 
     inductive PeerDisposition where
@@ -204,133 +265,65 @@ defmodule Mix.Tasks.Exnode.ExportFormalTables do
   end
 
   defp render_guard_transition do
-    states = [{:open, ".guardOpen"}, {:clean_closed, ".cleanClosed"}, {:faulted, ".faulted"}]
-
-    events = [
-      {:mark_clean, ".markClean"},
-      {:clear_clean, ".clearClean"},
-      {:latch_fault, ".latchFault"}
-    ]
-
-    for {s, sl} <- states, {e, el} <- events do
-      out =
-        case Guard.transition(s, e) do
-          :open -> ".guardOpen"
-          :clean_closed -> ".cleanClosed"
-          :faulted -> ".faulted"
-        end
-
-      "  | #{sl}, #{el} => #{out}"
+    for s <- Guard.states(), e <- Guard.events() do
+      "  | #{lean(@guard_states, s)}, #{lean(@guard_events, e)} => " <>
+        lean(@guard_states, Guard.transition(s, e))
     end
     |> Enum.join("\n")
   end
 
   defp render_guard_release do
-    for {s, sl} <- [
-          {:open, ".guardOpen"},
-          {:clean_closed, ".cleanClosed"},
-          {:faulted, ".faulted"}
-        ] do
-      out =
-        case Guard.release_decision(s) do
-          :release -> ".release"
-          {:keep, :unclean} -> ".keepUnclean"
-          {:keep, :faulted} -> ".keepFaulted"
-        end
-
-      "  | #{sl} => #{out}"
+    for s <- Guard.states() do
+      "  | #{lean(@guard_states, s)} => #{lean(@guard_releases, Guard.release_decision(s))}"
     end
     |> Enum.join("\n")
   end
 
   defp render_snapshot_restore do
-    locks = [
-      {:clean, ".clean"},
-      {:dirty, ".dirty"},
-      {:faulted, ".faulted"},
-      {:corrupt_lock, ".corruptLock"}
-    ]
-
     bools = [false, true]
 
-    for {l, ll} <- locks, df <- bools, dd <- bools, ff <- bools, fc <- bools do
-      out =
-        case Snapshot.restore_decision(l, df, dd, ff, fc) do
-          :refuse_faulted -> ".refuseFaulted"
-          :already_clean -> ".alreadyClean"
-          :restore_derived_only -> ".restoreDerivedOnly"
-          :restore_canonical -> ".restoreCanonical"
-        end
-
-      "  | #{ll}, #{df}, #{dd}, #{ff}, #{fc} => #{out}"
+    for l <- Snapshot.lock_tags(), df <- bools, dd <- bools, ff <- bools, fc <- bools do
+      out = lean(@restore_decisions, Snapshot.restore_decision(l, df, dd, ff, fc))
+      "  | #{lean(@lock_tags, l)}, #{df}, #{dd}, #{ff}, #{fc} => #{out}"
     end
     |> Enum.join("\n")
   end
 
-  defp outcome_kinds do
-    [
-      {:consensus, ".consensus"},
-      {:mutated, ".mutated"},
-      {:crash, ".crash"},
-      {:local, ".localError"},
-      {:quarantined, ".quarantined"},
-      {:invalid_header, ".invalidHeader"},
-      {:invalid_prev, ".invalidPrev"},
-      {:missing_prev, ".missingPrev"},
-      {:cached_invalid, ".cachedInvalid"}
-    ]
-  end
-
   defp render_outcome_header_invalidation do
-    stages = [{:check_block, ".checkBlock"}, {:contextual, ".contextual"}, {:connect, ".connect"}]
-
-    for {s, sl} <- stages, {k, kl} <- outcome_kinds() do
-      "  | #{sl}, #{kl} => #{Outcome.header_invalidation?(s, k)}"
+    for s <- Outcome.stages(), k <- Outcome.kinds() do
+      "  | #{lean(@outcome_stages, s)}, #{lean(@outcome_kinds, k)} => " <>
+        "#{Outcome.header_invalidation?(s, k)}"
     end
     |> Enum.join("\n")
   end
 
   defp render_outcome_quarantine do
-    for {k, kl} <- outcome_kinds() do
-      "  | #{kl} => #{Outcome.quarantine?(k)}"
+    for k <- Outcome.kinds() do
+      "  | #{lean(@outcome_kinds, k)} => #{Outcome.quarantine?(k)}"
     end
     |> Enum.join("\n")
   end
 
   defp render_outcome_shadow_reportable do
-    for {k, kl} <- outcome_kinds(), dup <- [false, true] do
-      "  | #{kl}, #{dup} => #{Outcome.shadow_reportable_rejection?(k, dup)}"
+    for k <- Outcome.kinds(), dup <- [false, true] do
+      "  | #{lean(@outcome_kinds, k)}, #{dup} => #{Outcome.shadow_reportable_rejection?(k, dup)}"
     end
     |> Enum.join("\n")
   end
 
   defp render_outcome_peer_action do
-    for {k, kl} <- outcome_kinds(), ib <- [false, true], vc <- [false, true] do
-      out =
-        case Outcome.peer_action(k, ib, vc) do
-          :misbehaving -> ".misbehaving"
-          :ignore -> ".ignore"
-        end
-
-      "  | #{kl}, #{ib}, #{vc} => #{out}"
+    for k <- Outcome.kinds(), ib <- [false, true], vc <- [false, true] do
+      out = lean(@peer_dispositions, Outcome.peer_action(k, ib, vc))
+      "  | #{lean(@outcome_kinds, k)}, #{ib}, #{vc} => #{out}"
     end
     |> Enum.join("\n")
   end
 
   defp render_mempool_mode_policy do
-    modes = [
-      {:single, ".single"},
-      {:test_single, ".testSingle"},
-      {:reorg_readd, ".reorgReadd"},
-      {:single_in_package, ".singleInPackage"},
-      {:package_multi, ".packageMulti"},
-      {:package_test, ".packageTest"}
-    ]
-
-    for {m, ml} <- modes do
+    for m <- Accept.modes() do
       p = Accept.mode_policy(m)
 
-      "  | #{ml} => { testAccept := #{p.test_accept}, bypassLimits := #{p.bypass_limits}, " <>
+      "  | #{lean(@mempool_modes, m)} => { testAccept := #{p.test_accept}, bypassLimits := #{p.bypass_limits}, " <>
         "allowReplacement := #{p.allow_replacement}, allowSiblingEviction := #{p.allow_sibling_eviction}, " <>
         "packageFeerates := #{p.package_feerates}, packageSubmission := #{p.package_submission} }"
     end
@@ -357,20 +350,14 @@ defmodule Mix.Tasks.Exnode.ExportFormalTables do
   end
 
   defp render_softfork_heights do
-    nets = [
-      {:mainnet, ".mainnet"},
-      {:testnet, ".testnet"},
-      {:testnet4, ".testnet4"},
-      {:signet, ".signet"},
-      {:regtest, ".regtest"}
-    ]
-
-    for {n, nl} <- nets do
+    for n <- ChainParams.networks() do
       p = ChainParams.get(n)
 
-      "  | #{nl} => { bip34 := #{p.bip34_height}, bip66 := #{p.bip66_height}, " <>
+      "  | #{lean(@networks, n)} => { bip34 := #{p.bip34_height}, bip66 := #{p.bip66_height}, " <>
         "bip65 := #{p.bip65_height}, csv := #{p.csv_height}, segwit := #{p.segwit_height} }"
     end
     |> Enum.join("\n")
   end
+
+  defp lean(constructors, value), do: Map.fetch!(constructors, value)
 end
