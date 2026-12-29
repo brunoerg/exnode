@@ -513,6 +513,10 @@ defmodule Exnode.CLI do
           Keyword.take(node_opts, [
             :connect,
             :max_connections,
+            :proxy,
+            :onion,
+            :proxy_randomize,
+            :onlynet,
             :static_bans,
             :bantime,
             :banlist_path,

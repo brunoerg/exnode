@@ -124,9 +124,15 @@ defmodule Exnode.BulkIBD.P2P do
         ) |||
         if(Keyword.get(opts, :v2_transport, true), do: Message.service(:p2p_v2), else: 0)
 
+    proxies = Exnode.P2P.Socks5.config(opts)
+    onlynet = Keyword.get(opts, :onlynet)
+
     node_ctx = %{
       params: params,
       clock: clock,
+      proxies: proxies,
+      onlynet: onlynet,
+      reachable_nets: Exnode.P2P.Socks5.reachable_nets(proxies, onlynet),
       headers: n.headers,
       addrman: n.addrman,
       banman: n.banman,
@@ -182,7 +188,14 @@ defmodule Exnode.BulkIBD.P2P do
         max_block_relay: Keyword.get(opts, :max_block_relay, default_block_relay),
         anchors_path: Path.join(chain_dir, "anchors.dat")
       ] ++
-        Keyword.take(opts, [:connect, :max_connections])
+        Keyword.take(opts, [
+          :connect,
+          :max_connections,
+          :proxy,
+          :onion,
+          :proxy_randomize,
+          :onlynet
+        ])
 
     decode_budget_bytes =
       Keyword.get(opts, :decode_budget_bytes, @default_bulk_decode_budget_bytes)
