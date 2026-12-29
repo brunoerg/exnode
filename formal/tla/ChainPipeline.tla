@@ -7,6 +7,10 @@
  * Verifies multi-turn reorg coalescing with Shadow.Monitor, reorg-end commit
  * before round flushing, non-reportable local/mutated/duplicate rejections,
  * and CVE-2012-2459 protection (:check_block failures never invalidate headers).
+ *
+ * `shadow_own` is the tip the shadow node computes by itself from the blocks it
+ * was sent (most work, first seen wins ties). `shadow_tip_*` is the tip exnode
+ * reported in the last round. Shadow.Monitor halts if the two differ.
  *)
 EXTENDS Naturals
 
@@ -18,7 +22,6 @@ VARIABLES
     tip_branch,
     tip_height,
     committed_height,
-    durable_epoch,
     reorg_work,
     activation_pending,
     round_connected,
@@ -26,11 +29,11 @@ VARIABLES
     b1_header_failed,
     shadow_tip_branch,
     shadow_tip_height,
-    shadow_halted
+    shadow_own
 
-vars == <<tip_branch, tip_height, committed_height, durable_epoch,
+vars == <<tip_branch, tip_height, committed_height,
           reorg_work, activation_pending, round_connected, round_rejected,
-          b1_header_failed, shadow_tip_branch, shadow_tip_height, shadow_halted>>
+          b1_header_failed, shadow_tip_branch, shadow_tip_height, shadow_own>>
 
 Branches == {"A", "B"}
 
@@ -38,7 +41,6 @@ TypeOK ==
     /\ tip_branch \in Branches
     /\ tip_height \in 0..3
     /\ committed_height \in 0..3
-    /\ durable_epoch \in 0..3
     /\ reorg_work \in 0..3
     /\ activation_pending \in BOOLEAN
     /\ round_connected \in BOOLEAN
@@ -46,14 +48,13 @@ TypeOK ==
     /\ b1_header_failed \in BOOLEAN
     /\ shadow_tip_branch \in Branches
     /\ shadow_tip_height \in 0..3
-    /\ shadow_halted \in BOOLEAN
+    /\ shadow_own \in Branches \X (0..3)
 
 (* Node starts synchronized on branch A at height 2 (work = 2) with Shadow. *)
 Init ==
     /\ tip_branch = "A"
     /\ tip_height = 2
     /\ committed_height = 2
-    /\ durable_epoch = 1
     /\ reorg_work = 0
     /\ activation_pending = FALSE
     /\ round_connected = FALSE
@@ -61,7 +62,7 @@ Init ==
     /\ b1_header_failed = FALSE
     /\ shadow_tip_branch = "A"
     /\ shadow_tip_height = 2
-    /\ shadow_halted = FALSE
+    /\ shadow_own = <<"A", 2>>
 
 (* Turn 1 of a multi-turn reorg from A2 (work 2) to B1->B2->B3 (work 3):
  * disconnects A2..A1 and connects B1; B2..B3 deferred to next turn. *)
@@ -77,8 +78,8 @@ StartMultiTurnReorg ==
     /\ reorg_work' = 2
     /\ activation_pending' = TRUE
     /\ round_connected' = TRUE
-    /\ UNCHANGED <<durable_epoch, round_rejected, b1_header_failed,
-                   shadow_tip_branch, shadow_tip_height, shadow_halted>>
+    /\ UNCHANGED <<round_rejected, b1_header_failed,
+                   shadow_tip_branch, shadow_tip_height, shadow_own>>
 
 (* Turn 2 succeeds: connects B2 and B3 (work 3 > reorg_work 2), activation done,
  * tip B3 is not yet committed until reorg-end commit runs. *)
@@ -90,9 +91,9 @@ FinishReorgTurn2Success ==
     /\ tip_height' = 3
     /\ activation_pending' = FALSE
     /\ round_connected' = TRUE
-    /\ UNCHANGED <<tip_branch, committed_height, durable_epoch, reorg_work,
+    /\ UNCHANGED <<tip_branch, committed_height, reorg_work,
                    round_rejected, b1_header_failed,
-                   shadow_tip_branch, shadow_tip_height, shadow_halted>>
+                   shadow_tip_branch, shadow_tip_height, shadow_own>>
 
 (* Turn 2 fails on B2 (consensus): disconnects B1, reconnects A1..A2, commits A2. *)
 FinishReorgTurn2FailRollback ==
@@ -105,8 +106,23 @@ FinishReorgTurn2FailRollback ==
     /\ committed_height' = 2
     /\ activation_pending' = FALSE
     /\ round_rejected' = TRUE
-    /\ UNCHANGED <<durable_epoch, reorg_work, round_connected, b1_header_failed,
-                   shadow_tip_branch, shadow_tip_height, shadow_halted>>
+    /\ UNCHANGED <<reorg_work, round_connected, b1_header_failed,
+                   shadow_tip_branch, shadow_tip_height, shadow_own>>
+
+Settled ==
+    /\ ~activation_pending
+    /\ reorg_work = 0
+    /\ ~round_connected
+    /\ ~round_rejected
+
+(* The shadow switches to a new tip only if it has strictly more work. *)
+Best(own, new) == IF new[2] > own[2] THEN new ELSE own
+
+(* Reports exnode's tip to Shadow.Monitor with the blocks of this round. *)
+ReportTipToShadow ==
+    /\ shadow_tip_branch' = tip_branch
+    /\ shadow_tip_height' = tip_height
+    /\ shadow_own' = Best(shadow_own, <<tip_branch, tip_height>>)
 
 (* Epilogue flush_round when reorg is settled: commits winning tip before
  * flushing to Shadow.Monitor, then clears reorg_work. *)
@@ -114,37 +130,51 @@ FlushRoundSettled ==
     /\ ~activation_pending
     /\ (round_connected \/ round_rejected \/ reorg_work > 0)
     /\ committed_height' = tip_height
-    /\ durable_epoch' = IF durable_epoch < 3 THEN durable_epoch + 1 ELSE durable_epoch
     /\ reorg_work' = 0
     /\ round_connected' = FALSE
     /\ round_rejected' = FALSE
-    /\ shadow_tip_branch' = tip_branch
-    /\ shadow_tip_height' = tip_height
-    /\ UNCHANGED <<tip_branch, tip_height, activation_pending, b1_header_failed, shadow_halted>>
+    /\ ReportTipToShadow
+    /\ UNCHANGED <<tip_branch, tip_height, activation_pending, b1_header_failed>>
 
-(* Buggy epilogue: flushes Shadow.Monitor mid-reorg (activation_pending or
- * uncommitted winning tip), causing Shadow.Monitor :tip_mismatch halt. *)
+(* Buggy epilogue: reports the intermediate, lower-work tip in the middle of a
+ * reorg, while the shadow still has the old branch as its best. *)
 BuggyPrematureFlushRound ==
     /\ BUG_FLUSH_DURING_REORG
     /\ round_connected
-    /\ (activation_pending \/ (reorg_work > 0 /\ committed_height < tip_height))
-    /\ shadow_halted' = TRUE
-    /\ UNCHANGED <<tip_branch, tip_height, committed_height, durable_epoch,
+    /\ activation_pending
+    /\ ReportTipToShadow
+    /\ UNCHANGED <<tip_branch, tip_height, committed_height,
                    reorg_work, activation_pending, round_connected, round_rejected,
-                   b1_header_failed, shadow_tip_branch, shadow_tip_height>>
+                   b1_header_failed>>
 
 (* Wire-malleated block B1 fails CheckBlock (stage :check_block):
- * CVE-2012-2459 protection forbids marking its header :failed or halting shadow. *)
+ * CVE-2012-2459 protection forbids marking its header :failed.
+ *
+ * This action and the next one are stutters in the fixed model, so they are only
+ * enabled at the settled tip A2. In any other state they would hide a deadlock,
+ * such as a reorg that never finishes or a round that is never flushed. *)
 CheckBlockMalleationOnB1 ==
+    /\ Settled
+    /\ tip_branch = "A"
     /\ ~b1_header_failed
-    /\ b1_header_failed' = IF BUG_INVALIDATE_ON_CHECK_BLOCK THEN TRUE ELSE FALSE
-    /\ UNCHANGED <<tip_branch, tip_height, committed_height, durable_epoch,
+    /\ b1_header_failed' = BUG_INVALIDATE_ON_CHECK_BLOCK
+    /\ UNCHANGED <<tip_branch, tip_height, committed_height,
                    reorg_work, activation_pending, round_connected, round_rejected,
-                   shadow_tip_branch, shadow_tip_height, shadow_halted>>
+                   shadow_tip_branch, shadow_tip_height, shadow_own>>
 
-(* Duplicate mutated tip, :crash, :local, or :quarantined never triggers shadow. *)
+(* Duplicate mutated tip, :crash, :local, or :quarantined never reaches the
+ * round that is sent to the shadow. *)
 NonReportableRejection ==
-    UNCHANGED vars
+    /\ Settled
+    /\ tip_branch = "A"
+    /\ UNCHANGED vars
+
+(* Benign termination: branch B won and its round was flushed. *)
+Done ==
+    /\ Settled
+    /\ tip_branch = "B"
+    /\ tip_height = 3
+    /\ UNCHANGED vars
 
 Next ==
     \/ StartMultiTurnReorg
@@ -154,19 +184,25 @@ Next ==
     \/ BuggyPrematureFlushRound
     \/ CheckBlockMalleationOnB1
     \/ NonReportableRejection
+    \/ Done
 
 Spec == Init /\ [][Next]_vars
 
 (* Invariants *)
-NoFalseShadowDivergence ==
-    ~shadow_halted
+OwnTipAgrees ==
+    shadow_own = <<shadow_tip_branch, shadow_tip_height>>
 
 CheckBlockNeverInvalidatesHeader ==
     ~b1_header_failed
 
 QuiescentShadowMatchesTip ==
-    (~activation_pending /\ reorg_work = 0 /\ ~round_connected /\ ~round_rejected)
+    Settled
         => (shadow_tip_branch = tip_branch
             /\ shadow_tip_height = tip_height
             /\ committed_height = tip_height)
+
+(* Properties *)
+(* Only a block whose failure rolled the tip back is reported as rejected. *)
+RejectionOnlyWithRollback ==
+    [][(round_rejected' /\ ~round_rejected) => tip_branch' # tip_branch]_vars
 ====
