@@ -69,6 +69,8 @@ defmodule Exnode.Mempool.Wave3HardeningTest do
       :package_test
     ]
 
+    assert Accept.modes() == modes
+
     for m <- modes do
       p = Accept.mode_policy(m)
       assert is_boolean(p.test_accept)
@@ -87,6 +89,54 @@ defmodule Exnode.Mempool.Wave3HardeningTest do
     assert Accept.mode_policy(:package_test).allow_replacement == false
     assert Accept.mode_policy(:package_multi).package_feerates == true
     assert Accept.mode_policy(:package_multi).allow_sibling_eviction == false
+  end
+
+  test "Accept.normalize_args/1 rejects policy keys alongside :mode, in any mode" do
+    for m <- Accept.modes(), {key, value} <- Accept.mode_policy(m), v <- [value, not value] do
+      assert_raise ArgumentError, ~r/#{key}.*#{inspect(m)}/, fn ->
+        Accept.normalize_args([{:mode, m}, {key, v}])
+      end
+    end
+
+    assert_raise ArgumentError, fn ->
+      Accept.normalize_args(mode: :test_single, test_accept: false)
+    end
+
+    assert_raise ArgumentError, fn ->
+      Accept.normalize_args(%{mode: :test_single, bypass_limits: true})
+    end
+  end
+
+  test "Accept.normalize_args/1 without :mode keeps ad-hoc policy keys over the :single defaults" do
+    args = Accept.normalize_args(test_accept: true)
+
+    assert Map.take(args, Map.keys(Accept.mode_policy(:single))) ==
+             Accept.mode_policy(:test_single)
+
+    args = Accept.normalize_args(bypass_limits: true, allow_replacement: false)
+    assert args.bypass_limits
+    refute args.allow_replacement
+    refute args.test_accept
+  end
+
+  test "Accept.normalize_args/1 is idempotent on a normalized map in every mode" do
+    for m <- Accept.modes() do
+      args =
+        Accept.normalize_args(
+          mode: m,
+          verify: fn _, _, _ -> :ok end,
+          max_feerate: {:package, 1_000}
+        )
+
+      refute Map.has_key?(args, :mode)
+      assert Accept.normalize_args(args) == args
+      assert Map.take(args, Map.keys(Accept.mode_policy(m))) == Accept.mode_policy(m)
+    end
+
+    # Package.accept_single_in_package/5 -> Accept.accept/4.
+    args = Accept.normalize_args(mode: :single_in_package, verify: fn _, _, _ -> :ok end)
+    assert Accept.normalize_args(args) == args
+    assert Accept.normalize_args(args).package_submission
   end
 
   test "Accept.prepare/4 skips cluster_limits (including RBF conflicts) when mode: :reorg_readd",

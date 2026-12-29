@@ -19,23 +19,22 @@ defmodule Exnode.FormalTablesTest do
   end
 
   test "Store.Guard pure transition and release_decision invariants" do
-    states = [:open, :clean_closed, :faulted]
-    events = [:mark_clean, :clear_clean, :latch_fault]
-
-    for e <- events do
+    for e <- Guard.events() do
       assert Guard.transition(:faulted, e) == :faulted
     end
 
-    for s <- states do
+    for s <- Guard.states() do
       assert Guard.transition(s, :latch_fault) == :faulted
+      refute Guard.transition(s, :clear_clean) == :clean_closed
       assert Guard.release_decision(s) == :release == (s == :clean_closed)
     end
 
+    assert Guard.transition(:open, :mark_clean) == :clean_closed
     assert Guard.release_decision(:faulted) == {:keep, :faulted}
   end
 
   test "Store.Snapshot.restore_decision/5 exhaustive invariants" do
-    locks = [:clean, :dirty, :faulted, :corrupt_lock]
+    locks = Snapshot.lock_tags()
     bools = [false, true]
 
     for l <- locks, df <- bools, dd <- bools, fc <- bools do
@@ -48,22 +47,34 @@ defmodule Exnode.FormalTablesTest do
       assert Snapshot.restore_decision(:clean, false, false, ff, false) == :already_clean
       assert Snapshot.restore_decision(:clean, false, true, ff, false) == :restore_derived_only
     end
+
+    for l <- [:dirty, :corrupt_lock], dd <- bools, ff <- bools, fc <- bools do
+      assert Snapshot.restore_decision(l, false, dd, ff, fc) == :restore_canonical
+    end
+
+    for l <- locks, l != :faulted, dd <- bools do
+      assert Snapshot.restore_decision(l, false, dd, false, true) == :restore_canonical
+    end
   end
 
   test "Chain.Outcome exhaustive consensus, CVE-2012-2459, shadow, and peer invariants" do
-    stages = [:check_block, :contextual, :connect]
+    stages = Outcome.stages()
+    kinds = Outcome.kinds()
 
-    kinds = [
-      :consensus,
-      :mutated,
-      :crash,
-      :local,
-      :quarantined,
-      :invalid_header,
-      :invalid_prev,
-      :missing_prev,
-      :cached_invalid
-    ]
+    for s <- stages, k <- kinds do
+      assert Outcome.header_invalidation?(s, k) ==
+               (s != :check_block and
+                  k in [:consensus, :invalid_header, :invalid_prev, :missing_prev])
+    end
+
+    for k <- kinds do
+      assert Outcome.quarantine?(k) == k in [:crash, :local]
+
+      for dup <- [false, true] do
+        assert Outcome.shadow_reportable_rejection?(k, dup) ==
+                 (not dup and k in [:consensus, :invalid_header])
+      end
+    end
 
     for k <- kinds do
       refute Outcome.header_invalidation?(:check_block, k)
@@ -85,19 +96,25 @@ defmodule Exnode.FormalTablesTest do
     for ib <- [false, true], k <- [:consensus, :mutated, :cached_invalid] do
       assert Outcome.peer_action(k, ib, true) == :ignore
     end
+
+    for ib <- [false, true] do
+      assert Outcome.peer_action(:consensus, ib, false) == :misbehaving
+      assert Outcome.peer_action(:mutated, ib, false) == :misbehaving
+
+      for vc <- [false, true] do
+        for k <- [:invalid_header, :invalid_prev, :missing_prev] do
+          assert Outcome.peer_action(k, ib, vc) == :misbehaving
+        end
+
+        for k <- [:time_future, :header_low_work] do
+          assert Outcome.peer_action(k, ib, vc) == :ignore
+        end
+      end
+    end
   end
 
   test "Mempool.Accept.mode_policy/1 Core ATMPArgs invariants" do
-    modes = [
-      :single,
-      :test_single,
-      :reorg_readd,
-      :single_in_package,
-      :package_multi,
-      :package_test
-    ]
-
-    for m <- modes do
+    for m <- Accept.modes() do
       p = Accept.mode_policy(m)
 
       if p.package_feerates do
@@ -106,8 +123,11 @@ defmodule Exnode.FormalTablesTest do
       end
 
       assert p.bypass_limits == (m == :reorg_readd)
+      assert p.test_accept == m in [:test_single, :package_test]
       if p.test_accept, do: refute(p.bypass_limits)
     end
+
+    refute Accept.mode_policy(:package_test).allow_replacement
   end
 
   test "BlockDownload.stall_decision/5 never self-stalls and enforces exact conditions" do
@@ -122,7 +142,7 @@ defmodule Exnode.FormalTablesTest do
   end
 
   test "ChainParams buried softfork height monotonicity across all networks" do
-    for net <- [:mainnet, :testnet, :testnet4, :signet, :regtest] do
+    for net <- ChainParams.networks() do
       p = ChainParams.get(net)
       assert p.bip34_height <= p.bip66_height
       assert p.bip66_height <= p.bip65_height

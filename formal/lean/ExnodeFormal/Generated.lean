@@ -140,6 +140,8 @@ inductive OutcomeKind where
   | invalidPrev
   | missingPrev
   | cachedInvalid
+  | timeFuture
+  | headerLowWork
   deriving DecidableEq, Repr
 
 inductive PeerDisposition where
@@ -157,6 +159,8 @@ def outcomeHeaderInvalidation : ValidationStage → OutcomeKind → Bool
   | .checkBlock, .invalidPrev => false
   | .checkBlock, .missingPrev => false
   | .checkBlock, .cachedInvalid => false
+  | .checkBlock, .timeFuture => false
+  | .checkBlock, .headerLowWork => false
   | .contextual, .consensus => true
   | .contextual, .mutated => false
   | .contextual, .crash => false
@@ -166,6 +170,8 @@ def outcomeHeaderInvalidation : ValidationStage → OutcomeKind → Bool
   | .contextual, .invalidPrev => true
   | .contextual, .missingPrev => true
   | .contextual, .cachedInvalid => false
+  | .contextual, .timeFuture => false
+  | .contextual, .headerLowWork => false
   | .connect, .consensus => true
   | .connect, .mutated => false
   | .connect, .crash => false
@@ -175,6 +181,8 @@ def outcomeHeaderInvalidation : ValidationStage → OutcomeKind → Bool
   | .connect, .invalidPrev => true
   | .connect, .missingPrev => true
   | .connect, .cachedInvalid => false
+  | .connect, .timeFuture => false
+  | .connect, .headerLowWork => false
 
 def outcomeQuarantine : OutcomeKind → Bool
   | .consensus => false
@@ -186,6 +194,8 @@ def outcomeQuarantine : OutcomeKind → Bool
   | .invalidPrev => false
   | .missingPrev => false
   | .cachedInvalid => false
+  | .timeFuture => false
+  | .headerLowWork => false
 
 def outcomeShadowReportable : OutcomeKind → Bool → Bool
   | .consensus, false => true
@@ -206,6 +216,10 @@ def outcomeShadowReportable : OutcomeKind → Bool → Bool
   | .missingPrev, true => false
   | .cachedInvalid, false => false
   | .cachedInvalid, true => false
+  | .timeFuture, false => false
+  | .timeFuture, true => false
+  | .headerLowWork, false => false
+  | .headerLowWork, true => false
 
 def outcomePeerAction : OutcomeKind → Bool → Bool → PeerDisposition
   | .consensus, false, false => .misbehaving
@@ -244,6 +258,14 @@ def outcomePeerAction : OutcomeKind → Bool → Bool → PeerDisposition
   | .cachedInvalid, false, true => .ignore
   | .cachedInvalid, true, false => .ignore
   | .cachedInvalid, true, true => .ignore
+  | .timeFuture, false, false => .ignore
+  | .timeFuture, false, true => .ignore
+  | .timeFuture, true, false => .ignore
+  | .timeFuture, true, true => .ignore
+  | .headerLowWork, false, false => .ignore
+  | .headerLowWork, false, true => .ignore
+  | .headerLowWork, true, false => .ignore
+  | .headerLowWork, true, true => .ignore
 
 inductive MempoolMode where
   | single

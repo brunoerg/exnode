@@ -42,6 +42,14 @@ defmodule Exnode.Store.Guard do
   @type release_outcome :: :release | {:keep, :unclean | :faulted}
   @type t :: %__MODULE__{}
 
+  @doc "Every guard state (domain of `transition/2` and `release_decision/1`)."
+  @spec states() :: [guard_state()]
+  def states, do: [:open, :clean_closed, :faulted]
+
+  @doc "Every guard event (domain of `transition/2`)."
+  @spec events() :: [guard_event()]
+  def events, do: [:mark_clean, :clear_clean, :latch_fault]
+
   @doc "Pure state transition table for an acquired guard (`:faulted` is absorbing)."
   @spec transition(guard_state(), guard_event()) :: guard_state()
   def transition(:open, :mark_clean), do: :clean_closed
