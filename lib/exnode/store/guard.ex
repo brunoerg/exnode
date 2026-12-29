@@ -397,6 +397,39 @@ defmodule Exnode.Store.Guard do
     :ok
   end
 
+  @doc """
+  Ensures `flush.lock` is present and fsynced before an offline restore mutates
+  `index/` or truncates segments.
+
+  An existing lock (dirty, faulted or corrupt) is left untouched, so a crash
+  mid-restore never downgrades `:faulted` to `:dirty`. On a `:clean` store (e.g.
+  `restore --force`) an open marker with `restoring: true` is written, so a
+  crash mid-restore cannot leave a clean-looking store with a missing `index/`.
+
+  Options:
+  * `:name` — human-readable store label (default `"canonical"`)
+  """
+  def ensure_restore_lock!(dir, opts \\ []) do
+    case inspect_lock(dir) do
+      :clean ->
+        File.mkdir_p!(dir)
+
+        info = %{
+          status: :open,
+          store: Keyword.get(opts, :name, "canonical"),
+          restoring: true,
+          os_pid: System.pid(),
+          opened_at: System.os_time(:second)
+        }
+
+        write_exclusive_synced!(lock_path(dir), encode_lock(info))
+        sync_dir!(dir)
+
+      _existing ->
+        :ok
+    end
+  end
+
   @doc "Removes `flush.lock` during explicit restore and fsyncs its directory."
   def remove_lock_for_restore!(dir) do
     path = lock_path(dir)

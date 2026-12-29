@@ -13,15 +13,23 @@ defmodule Exnode.Store.Snapshot do
      `SNAPSHOT_OK` sentinel, and rotates two slots on the same filesystem via
      atomic directory renames + directory fsyncs:
      `rm secondary -> rename(primary, secondary) -> rename(staging, primary)`.
-  2. At every instant during rotation, at least one complete snapshot (`primary`
-     or `secondary`) exists on disk.
+     If `primary` is missing (a prior crash between the renames), `secondary`
+     is kept and only the last rename runs.
+  2. Once a first snapshot was taken, at every instant during rotation at least
+     one complete snapshot (`primary`, `secondary` or `staging`) exists on disk.
   3. On restore (`restore!/2`), a dirty canonical `index/` is replaced whole
-     from a hard-linked clone of the latest valid snapshot (leaving the
-     snapshot itself intact for idempotency), append-only hot/cold segments are
-     truncated to the exact `ends` recorded in that snapshot's
-     `meta["archive"]`, ephemeral `staging/` is wiped, any dirty per-index
-     derived store is restored from its snapshot (or wiped if no snapshot
-     exists), and `flush.lock` is removed last.
+     from a hard-linked clone of the latest verified snapshot (`primary`, else
+     `secondary`, else a complete `staging`, which is then promoted to
+     `primary`), leaving the snapshot itself intact for idempotency. Slots
+     rejected in favour of an older one are removed before anything is truncated:
+     their `ends` point past the truncated segments, so they must never be
+     restored later. A slot is rejected only on positive evidence of damage (see
+     `damaged?/2`); after any other error, such as an I/O, permission or resource
+     error, the restore stops without changing anything;
+     append-only hot/cold segments are truncated to the exact `ends` recorded in
+     that snapshot's `meta["archive"]`, ephemeral `staging/` is wiped, any dirty
+     per-index derived store is restored from its snapshot (or wiped if no
+     snapshot exists), and `flush.lock` is removed last.
 
   Note: because snapshots hard-link immutable SST files on the same volume and
   share the append-only segment files, restoring from a local snapshot recovers
@@ -42,6 +50,14 @@ defmodule Exnode.Store.Snapshot do
   @sentinel "SNAPSHOT_OK"
   @tag "exnode-snapshot-ok"
   @version 1
+
+  # `check_slot/3` errors that prove a slot has no usable sentinel. Every other
+  # one is a `File.read/1` error, which says nothing about the snapshot itself.
+  @bad_sentinel [:enoent, :truncated, :checksum, :unknown_format, :undecodable, :not_canonical]
+
+  # Restore preference order. `staging` is a last resort for canonical stores
+  # only (see `check_slot/3`): derived stores are wiped and rebuilt instead.
+  @slots [{:primary, "primary"}, {:secondary, "secondary"}, {:staging, "staging"}]
 
   @doc "Path of the snapshots directory inside any store directory (`chain_dir` or `derived/<name>`)."
   def snapshots_dir(store_dir), do: Path.join(store_dir, "snapshots")
@@ -194,20 +210,26 @@ defmodule Exnode.Store.Snapshot do
   end
 
   @doc """
-  Returns the latest valid complete snapshot in `snaps_dir`:
-  `{:ok, :primary | :secondary, dir, sentinel_payload}` or `{:error, :no_valid_snapshot}`.
+  Returns the latest snapshot in `snaps_dir` with a valid `SNAPSHOT_OK` sentinel:
+  `{:ok, :primary | :secondary | :staging, dir, sentinel_payload}` or
+  `{:error, :no_valid_snapshot}`. `:staging` is returned only for a canonical
+  checkpoint, and only if neither `primary` nor `secondary` is valid.
   """
   def latest_valid(snaps_dir) do
-    with {:error, _} <- check_slot(snaps_dir, :primary, "primary"),
-         {:error, _} <- check_slot(snaps_dir, :secondary, "secondary") do
-      {:error, :no_valid_snapshot}
-    end
+    Enum.find_value(@slots, {:error, :no_valid_snapshot}, fn {slot_atom, slot_name} ->
+      case check_slot(snaps_dir, slot_atom, slot_name) do
+        {:ok, _, _, _} = found -> found
+        {:error, _} -> nil
+      end
+    end)
   end
 
   defp check_slot(snaps_dir, slot_atom, slot_name) do
     dir = Path.join(snaps_dir, slot_name)
 
     case read_sentinel(dir) do
+      {:ok, %{kind: :canonical} = payload} -> {:ok, slot_atom, dir, payload}
+      {:ok, _payload} when slot_atom == :staging -> {:error, :not_canonical}
       {:ok, payload} -> {:ok, slot_atom, dir, payload}
       {:error, _} = err -> err
     end
@@ -402,7 +424,15 @@ defmodule Exnode.Store.Snapshot do
     end
   end
 
+  # Removes `flush.lock` only after `index/` and `snapshots/` are durably gone, so
+  # a crash mid-wipe never leaves a clean-looking partial index. A clean store
+  # being reconciled has no lock yet, so one is written first.
   defp wipe_derived_store!(store_dir) do
+    Guard.ensure_restore_lock!(store_dir, name: "derived:#{Path.basename(store_dir)}")
+    File.rm_rf!(Path.join(store_dir, "index"))
+    File.rm_rf!(snapshots_dir(store_dir))
+    Guard.sync_dir!(store_dir)
+    Guard.remove_lock_for_restore!(store_dir)
     File.rm_rf!(store_dir)
     Guard.sync_dir!(Path.dirname(store_dir))
     :wiped
@@ -457,12 +487,15 @@ defmodule Exnode.Store.Snapshot do
     Guard.sync_dir!(snaps_dir, guard)
 
     # 3. Rotate primary -> secondary -> staging -> primary (each step + dir fsync).
-    if File.exists?(secondary) do
-      clean_path!(secondary, guard)
-      Guard.sync_dir!(snaps_dir, guard)
-    end
-
+    #    Only discard secondary when primary exists and will replace it: if primary
+    #    is missing (e.g. after a prior crash between the renames), keep secondary so
+    #    a complete rotated snapshot exists at every instant.
     if File.exists?(primary) do
+      if File.exists?(secondary) do
+        clean_path!(secondary, guard)
+        Guard.sync_dir!(snaps_dir, guard)
+      end
+
       rename_checked!(primary, secondary, guard)
       Guard.sync_dir!(snaps_dir, guard)
     end
@@ -475,29 +508,27 @@ defmodule Exnode.Store.Snapshot do
   defp do_restore!(chain_dir, hot, cold) do
     snaps = snapshots_dir(chain_dir)
 
-    {slot, snap_dir, sentinel} =
-      case latest_valid(snaps) do
-        {:ok, slot, dir, payload} ->
-          {slot, dir, payload}
-
-        {:error, :no_valid_snapshot} ->
-          raise StorageError,
-            source: :snapshot,
-            reason: :no_valid_snapshot,
-            message:
-              "no valid snapshot found under #{snaps}; cannot restore store — full resync from the network is required"
-      end
-
-    # Verify snapshot RocksDB is readable and its meta["archive"] agrees with SNAPSHOT_OK.
-    meta = verify_canonical_snapshot!(snap_dir, sentinel)
+    # Pick the latest snapshot whose RocksDB is readable and whose meta["archive"]
+    # agrees with SNAPSHOT_OK.
+    {slot, snap_dir, sentinel, meta} = latest_verified_canonical!(snaps)
     ends = meta.ends
     wpruned = Map.get(meta, :wpruned, -1)
+    rejected = rejected_slots!(snaps, slot)
 
     # Verify all hot and cold committed segments exist and are >= committed offsets
-    # BEFORE touching the live index or truncating anything.
+    # BEFORE touching the live index or truncating anything. A failure here is
+    # archive corruption: it must halt loudly, never fall back to an older slot.
     Segments.verify_committed_dir!(hot, :outputs, Map.fetch!(ends, :outputs), 0)
     Segments.verify_committed_dir!(cold, :inputs, Map.fetch!(ends, :inputs), 0)
     Segments.verify_committed_dir!(cold, :witness, Map.fetch!(ends, :witness), wpruned + 1)
+
+    # A clean store (`force: true`) has no flush.lock yet: make one durable before
+    # the first mutation, so a crash mid-restore cannot leave a clean-looking store
+    # without its index/.
+    Guard.ensure_restore_lock!(chain_dir, name: "canonical")
+
+    # Must be durable before the truncation below, which invalidates these slots.
+    retire_rejected_slots!(snaps, slot, rejected)
 
     # Replace live index/ whole from a hard-linked clone of the snapshot.
     index_dir = Path.join(chain_dir, "index")
@@ -524,6 +555,10 @@ defmodule Exnode.Store.Snapshot do
     # and reconcile any clean derived store that ended up ahead of or diverged
     # from the restored canonical archive.
     derived = restore_and_reconcile_derived!(chain_dir, index_dir, sentinel.tip)
+
+    # A rescued staging checkpoint becomes primary before staging is cleaned: it is
+    # the only valid snapshot on disk.
+    if slot == :staging, do: promote_staging!(snaps, snap_dir)
 
     # Clean any partial staging checkpoint left behind by a crash during rotation.
     clean_staging!(snaps)
@@ -659,52 +694,209 @@ defmodule Exnode.Store.Snapshot do
     ArgumentError -> false
   end
 
-  defp verify_canonical_snapshot!(snap_dir, sentinel) do
-    {:ok, ro} =
-      case KV.open_readonly(snap_dir, mode: :canonical) do
-        {:ok, ro} ->
-          {:ok, ro}
+  # The slots on disk preferred over `chosen`, all of which failed verification.
+  # Raises if one cannot be told present or absent: `retire_rejected_slots!/3`
+  # would leave it behind.
+  defp rejected_slots!(snaps_dir, chosen) do
+    for {slot, name} <- Enum.take_while(@slots, fn {slot, _} -> slot != chosen end),
+        path = Path.join(snaps_dir, name),
+        present?(snaps_dir, slot, path),
+        do: {slot, path}
+  end
 
-        {:error, reason} ->
-          raise StorageError,
-            source: :snapshot,
-            reason: {:snapshot_open_failed, snap_dir, reason},
-            message: "snapshot #{snap_dir} failed read-only verification: #{inspect(reason)}"
+  defp present?(snaps_dir, slot, path) do
+    case File.lstat(path) do
+      {:ok, _} -> true
+      {:error, :enoent} -> false
+      {:error, reason} -> raise_unavailable!(snaps_dir, slot, reason)
+    end
+  end
+
+  # Left on disk, a rejected slot that became readable again (or whose `ends` are
+  # covered by later appends) would be restored over segments holding other blocks,
+  # and the next rotation would replace a good `secondary` with it. `chosen` is not
+  # touched, so a crash here retries from it.
+  defp retire_rejected_slots!(snaps_dir, chosen, rejected) do
+    for {slot, path} <- rejected do
+      Logger.warning("removing rejected #{slot} snapshot #{path}: restoring from #{chosen}")
+      rm_rf_checked!(path, nil)
+    end
+
+    if rejected != [], do: Guard.sync_dir!(snaps_dir)
+    :ok
+  end
+
+  # The first slot that passes sentinel, DB open and metadata checks. A slot that
+  # fails without proof of damage raises at once, before anything was changed:
+  # falling back would discard a snapshot that may be good. If no slot passes,
+  # raises the failure of the first slot whose sentinel was valid (its message
+  # lists the other slots' failures), or `:no_valid_snapshot`.
+  defp latest_verified_canonical!(snaps_dir) do
+    found =
+      Enum.reduce_while(@slots, [], fn {slot_atom, slot_name}, failures ->
+        with {:ok, ^slot_atom, dir, payload} <- check_slot(snaps_dir, slot_atom, slot_name),
+             {:ok, meta} <- verify_canonical_snapshot(dir, payload) do
+          {:halt, {:ok, {slot_atom, dir, payload, meta}, failures}}
+        else
+          {:error, reason} ->
+            if not damaged?(Path.join(snaps_dir, slot_name), reason),
+              do: raise_unavailable!(snaps_dir, slot_atom, reason)
+
+            {:cont, [{slot_atom, reason} | failures]}
+        end
+      end)
+
+    case found do
+      {:ok, verified, []} ->
+        verified
+
+      {:ok, {slot, _, _, _} = verified, failures} ->
+        Logger.warning(
+          "falling back to #{slot} snapshot under #{snaps_dir}: #{format_failures(Enum.reverse(failures))}"
+        )
+
+        verified
+
+      failures ->
+        raise_no_verified_snapshot!(snaps_dir, Enum.reverse(failures))
+    end
+  end
+
+  # Whether a slot's failure proves that the slot is damaged, incomplete or not a
+  # canonical snapshot. Unknown failures do not.
+  defp damaged?(dir, %StorageError{reason: {kind, _dir, reason}})
+       when kind in [:snapshot_open_failed, :snapshot_read_failed],
+       do: KV.damaged?(dir, reason)
+
+  defp damaged?(_dir, %StorageError{reason: :missing_snapshot_meta}), do: true
+  defp damaged?(_dir, %StorageError{reason: {:corrupt_snapshot_meta, _}}), do: true
+  defp damaged?(_dir, %StorageError{reason: {:snapshot_meta_mismatch, _, _}}), do: true
+  defp damaged?(_dir, %StorageError{reason: {:not_canonical_snapshot, _}}), do: true
+  defp damaged?(_dir, reason), do: reason in @bad_sentinel
+
+  defp raise_unavailable!(snaps_dir, slot, reason) do
+    detail =
+      case reason do
+        %StorageError{message: message} -> message
+        posix -> inspect(posix)
       end
 
-    try do
-      meta =
-        case KV.get(ro, :meta, "archive") do
-          {:ok, bin} ->
-            try do
-              :erlang.binary_to_term(bin)
-            rescue
-              e in ArgumentError ->
-                raise StorageError,
-                  source: :snapshot,
-                  reason: {:corrupt_snapshot_meta, e},
-                  message: "snapshot #{snap_dir} has corrupt archive metadata"
-            end
+    raise StorageError,
+      source: :snapshot,
+      reason: {:snapshot_unavailable, slot, reason},
+      message:
+        "cannot read the #{slot} snapshot under #{snaps_dir}, but the error does not prove " <>
+          "that it is damaged (#{detail}). Nothing was changed: fix the cause (e.g. file " <>
+          "ownership or mode, open-file limit, memory, a failing or detached disk) and retry"
+  end
 
-          :not_found ->
-            raise StorageError,
-              source: :snapshot,
-              reason: :missing_snapshot_meta,
-              message: "snapshot #{snap_dir} is missing archive metadata"
-        end
-
-      if meta.tip != sentinel.tip.id or meta.ends != sentinel.ends or
-           Map.get(meta, :wpruned, -1) != sentinel.wpruned do
+  defp raise_no_verified_snapshot!(snaps_dir, failures) do
+    case Enum.find(failures, &match?({_slot, %StorageError{}}, &1)) do
+      nil ->
         raise StorageError,
           source: :snapshot,
-          reason: {:snapshot_meta_mismatch, sentinel, meta},
-          message: "snapshot #{snap_dir} metadata does not match SNAPSHOT_OK sentinel"
-      end
+          reason: :no_valid_snapshot,
+          message:
+            "no valid snapshot found under #{snaps_dir}; cannot restore store — full resync from the network is required"
 
-      meta
-    after
-      KV.close(ro)
+      {slot, err} ->
+        others = List.keydelete(failures, slot, 0)
+
+        raise %{
+          err
+          | message: "#{err.message}; no other usable snapshot: #{format_failures(others)}"
+        }
     end
+  end
+
+  defp format_failures(failures) do
+    Enum.map_join(failures, "; ", fn
+      {slot, %StorageError{message: message}} -> "#{slot}: #{message}"
+      {slot, reason} -> "#{slot}: no valid SNAPSHOT_OK (#{inspect(reason)})"
+    end)
+  end
+
+  # Verifies that the snapshot RocksDB is readable and its meta["archive"] agrees
+  # with SNAPSHOT_OK. Returns `{:ok, meta}` or `{:error, %StorageError{}}`.
+  defp verify_canonical_snapshot(
+         snap_dir,
+         %{kind: :canonical, tip: %{id: _}, ends: _, wpruned: _} = sentinel
+       ) do
+    # Listed as well as opened: the restore lists the slot to clone it.
+    with {:ok, _names} <- File.ls(snap_dir),
+         {:ok, ro} <- KV.open_readonly(snap_dir, mode: :canonical) do
+      try do
+        verify_canonical_meta(snap_dir, sentinel, KV.get(ro, :meta, "archive"))
+      rescue
+        e in KV.Error ->
+          snapshot_error(
+            {:snapshot_read_failed, snap_dir, e.reason},
+            "snapshot #{snap_dir} failed read-only verification: #{Exception.message(e)}"
+          )
+      after
+        KV.close(ro)
+      end
+    else
+      {:error, reason} ->
+        snapshot_error(
+          {:snapshot_open_failed, snap_dir, reason},
+          "snapshot #{snap_dir} failed read-only verification: #{inspect(reason)}"
+        )
+    end
+  end
+
+  defp verify_canonical_snapshot(snap_dir, sentinel) do
+    snapshot_error(
+      {:not_canonical_snapshot, sentinel},
+      "snapshot #{snap_dir} SNAPSHOT_OK sentinel does not describe a canonical store"
+    )
+  end
+
+  defp verify_canonical_meta(snap_dir, _sentinel, :not_found) do
+    snapshot_error(:missing_snapshot_meta, "snapshot #{snap_dir} is missing archive metadata")
+  end
+
+  defp verify_canonical_meta(snap_dir, sentinel, {:ok, bin}) do
+    case :erlang.binary_to_term(bin) do
+      %{tip: tip, ends: ends} = meta ->
+        if tip == sentinel.tip.id and ends == sentinel.ends and
+             Map.get(meta, :wpruned, -1) == sentinel.wpruned do
+          {:ok, meta}
+        else
+          snapshot_error(
+            {:snapshot_meta_mismatch, sentinel, meta},
+            "snapshot #{snap_dir} metadata does not match SNAPSHOT_OK sentinel"
+          )
+        end
+
+      other ->
+        snapshot_error(
+          {:corrupt_snapshot_meta, other},
+          "snapshot #{snap_dir} has corrupt archive metadata"
+        )
+    end
+  rescue
+    e in ArgumentError ->
+      snapshot_error(
+        {:corrupt_snapshot_meta, e},
+        "snapshot #{snap_dir} has corrupt archive metadata"
+      )
+  end
+
+  defp snapshot_error(reason, message),
+    do: {:error, %StorageError{source: :snapshot, reason: reason, message: message}}
+
+  # Moves a rescued `snapshots/staging` into `primary`, whose unusable occupant
+  # `retire_rejected_slots!/3` already removed.
+  defp promote_staging!(snaps_dir, staging) do
+    primary = Path.join(snaps_dir, "primary")
+
+    Logger.warning(
+      "restored from #{staging} (no usable primary or secondary snapshot); promoting it to #{primary}"
+    )
+
+    rename_checked!(staging, primary, nil)
+    Guard.sync_dir!(snaps_dir)
   end
 
   # Replaces `live_dir` atomically with a fresh clone of `snap_dir`, leaving
@@ -812,22 +1004,23 @@ defmodule Exnode.Store.Snapshot do
   end
 
   defp clean_path!(path, guard) do
-    if File.exists?(path) do
-      case File.rm_rf(path) do
-        {:ok, _} ->
-          :ok
-
-        {:error, reason, bad_path} ->
-          StorageError.raise_and_latch!(
-            guard,
-            :snapshot,
-            {:rm_rf_failed, bad_path, reason},
-            "failed to remove #{bad_path}: #{inspect(reason)}"
-          )
-      end
-    end
-
+    if File.exists?(path), do: rm_rf_checked!(path, guard)
     :ok
+  end
+
+  defp rm_rf_checked!(path, guard) do
+    case File.rm_rf(path) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason, bad_path} ->
+        StorageError.raise_and_latch!(
+          guard,
+          :snapshot,
+          {:rm_rf_failed, bad_path, reason},
+          "failed to remove #{bad_path}: #{inspect(reason)}"
+        )
+    end
   end
 
   defp rename_checked!(from, to, guard) do
