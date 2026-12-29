@@ -102,6 +102,41 @@ defmodule Exnode.Store.GuardTest do
     end
   end
 
+  test "ensure_restore_lock! writes a restoring marker on a clean store only", %{tmp_dir: dir} do
+    # Clean (and even missing) directory: a durable dirty lock that blocks acquire!.
+    clean = Path.join(dir, "clean")
+    assert :ok == Guard.ensure_restore_lock!(clean, name: "canonical")
+
+    assert {:dirty, %{status: :open, restoring: true, store: "canonical"}} =
+             Guard.inspect_lock(clean)
+
+    assert_raise Exnode.StorageError, ~r/did not close cleanly/, fn -> Guard.acquire!(clean) end
+
+    # Existing locks are left byte-identical, whatever their state.
+    dirty = Path.join(dir, "dirty")
+    Guard.abandon(Guard.acquire!(dirty))
+
+    faulted = Path.join(dir, "faulted")
+    g = Guard.acquire!(faulted)
+    capture_log(fn -> Guard.latch_fault(g, :kv, :eio, "io error") end)
+    Guard.abandon(g)
+
+    corrupt = Path.join(dir, "corrupt")
+    File.mkdir_p!(corrupt)
+    File.write!(Guard.lock_path(corrupt), "garbage")
+
+    for d <- [clean, dirty, faulted, corrupt] do
+      before = File.read!(Guard.lock_path(d))
+      assert :ok == Guard.ensure_restore_lock!(d)
+      assert File.read!(Guard.lock_path(d)) == before
+    end
+
+    assert {:dirty, info} = Guard.inspect_lock(dirty)
+    refute Map.has_key?(info, :restoring)
+    assert {:faulted, %{source: :kv, message: "io error"}} = Guard.inspect_lock(faulted)
+    assert {:corrupt_lock, :truncated} == Guard.inspect_lock(corrupt)
+  end
+
   test "corrupt flush.lock refuses acquire!", %{tmp_dir: dir} do
     File.write!(Guard.lock_path(dir), "garbage")
     assert {:corrupt_lock, :truncated} == Guard.inspect_lock(dir)

@@ -207,9 +207,8 @@ defmodule Exnode.Store.KV do
     mode = Keyword.get(opts, :mode, :canonical)
     names = Keyword.get_lazy(opts, :column_families, fn -> default_cfs_for(mode) end)
 
-    if not File.dir?(path) do
-      {:error, :enoent}
-    else
+    # Not File.dir?/1, which reports every stat failure as a missing directory.
+    with {:ok, _stat} <- File.stat(path) do
       {:ok, cache} =
         :rocksdb.new_cache(:lru, Keyword.get(opts, :block_cache_bytes, 16 * 1024 * 1024))
 
@@ -239,6 +238,63 @@ defmodule Exnode.Store.KV do
       end
     end
   end
+
+  # The start of the RocksDB messages that prove damage. These are literals in
+  # RocksDB's own source (`Status::ToString`, `OpenForReadOnlyWithoutCheck`), not
+  # strerror(3) texts, so no locale changes them. The second one is what a
+  # MANIFEST cut at a record boundary gives: every record left is intact, but the
+  # column families added by the lost ones are gone.
+  @damage_prefixes ["Corruption: ", "Invalid argument: Column family not found: "]
+
+  @doc """
+  True only if `reason`, an error of opening (`open_readonly/2`) or reading the
+  store at `path`, is positive evidence of damage to that store: RocksDB found
+  corruption or a column family missing, or a file the store needs does not exist.
+
+  Anything else is `false`, whatever its cause: another I/O error (EIO, ESTALE,
+  ENOSPC, EACCES, EMFILE...), an unsupported feature, or an unknown error. The
+  store may then be intact.
+
+  RocksDB reports `Corruption` around an I/O error only for a missing file. A
+  missing file reported as a plain `IO error` is confirmed on the filesystem,
+  never by the message text.
+  """
+  @spec damaged?(Path.t(), term()) :: boolean()
+  def damaged?(path, :enoent), do: missing?(path)
+
+  def damaged?(path, {_tag, msg}) when is_list(msg) or is_binary(msg) do
+    msg = IO.iodata_to_binary(msg)
+
+    String.starts_with?(msg, @damage_prefixes) or
+      (String.starts_with?(msg, "IO error: ") and missing_file?(path, msg))
+  rescue
+    # Not a RocksDB message.
+    ArgumentError -> false
+  end
+
+  def damaged?(_path, _reason), do: false
+
+  # Whether CURRENT, the MANIFEST it names, or a table or blob file of this store
+  # named in `msg` does not exist.
+  defp missing_file?(path, msg) do
+    current = Path.join(path, "CURRENT")
+
+    manifest =
+      case File.read(current) do
+        {:ok, "MANIFEST-" <> _ = name} -> [String.trim_trailing(name, "\n")]
+        _ -> []
+      end
+
+    named =
+      ~r{#{Regex.escape(path)}/+(\d+\.(?:sst|blob))}
+      |> Regex.scan(msg, capture: :all_but_first)
+      |> List.flatten()
+
+    missing?(current) or Enum.any?(manifest ++ named, &missing?(Path.join(path, &1)))
+  end
+
+  # Only ENOENT: any other stat error says nothing about the file.
+  defp missing?(path), do: File.stat(path) == {:error, :enoent}
 
   defp default_cfs_for(:canonical), do: @canonical_cfs
   defp default_cfs_for(:staging), do: @staging_cfs
