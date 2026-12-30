@@ -217,10 +217,13 @@ defmodule Exnode.Functional.AddrRelayTest do
     end
   end
 
-  defp traffic(net, peers, steps) do
-    # A block-relay-only connection never carries addresses.
-    rpc!(net.a, "addconnection", ["127.0.0.1:#{net.b.port}", "block-relay-only", true])
+  # Found by the property: peer 0 sends 24 addresses within seconds.
+  scenario "a peer that sends many addresses at once", nodes: [a: :exnode, b: :exnode] do
+    steps = [{0, :ipv4, 1}, {0, :many, 1}, {1, :ipv4, 1}, {0, :many, 1}, {0, :ipv4, 1}]
+    traffic(net, List.duplicate({false, false}, 6), steps)
+  end
 
+  defp traffic(net, peers, steps) do
     peers =
       for {{joined, addrv2}, i} <- Enum.with_index(peers) do
         opts = [name: "peer#{i}", features: if(addrv2, do: [:sendaddrv2], else: [])]
@@ -228,8 +231,29 @@ defmodule Exnode.Functional.AddrRelayTest do
         %{peer: peer, addrv2: addrv2, joined: joined}
       end
 
-    # So that no address is over the rate limit.
-    advance(net, seconds: 150)
+    # So that no address is over the rate limit. A peer starts with one and is
+    # allowed one more every 10 s; a :many step is 11 addresses. Wait only as
+    # long as the peer that sends the most needs.
+    most =
+      steps
+      |> Enum.group_by(&elem(&1, 0))
+      |> Enum.map(fn {_, ss} ->
+        Enum.sum(for {_, k, _} <- ss, do: if(k == :many, do: 11, else: 1))
+      end)
+      |> Enum.max()
+
+    advance(net, seconds: max(150, 10 * most))
+
+    # A block-relay-only connection never carries addresses. Opened only now:
+    # it is closed after 20 minutes, as the other node has no chain to offer.
+    # What follows takes 1000 s at most.
+    rpc!(net.a, "addconnection", ["127.0.0.1:#{net.b.port}", "block-relay-only", true])
+
+    # addconnection returns before the connection is up.
+    await(net, "the block-relay-only connection", fn ->
+      match?([%{"connection_type" => "inbound"}], rpc!(net.b, "getpeerinfo"))
+    end)
+
     everyone = Enum.with_index(peers)
 
     {sent, _} =
@@ -250,6 +274,10 @@ defmodule Exnode.Functional.AddrRelayTest do
       end)
 
     advance(net, seconds: 400)
+    # All are still connected, and none was over the limit.
+    limited = for info <- rpc!(net.a, "getpeerinfo"), do: info["addr_rate_limited"]
+    assert limited == List.duplicate(0, length(peers) + 1)
+
     got = for {%{peer: peer}, i} <- everyone, a <- addrs(peer), do: {i, a.addr}
     assert got == Enum.uniq(got)
 
