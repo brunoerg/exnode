@@ -10,7 +10,6 @@ them; the checks that gate a change are `scripts/check_model_sync.exs`,
 | `driver.exs` | Random operations on the real `Exnode.P2P.BlockDownload`, checking its bookkeeping after each one |
 | `snapshot_faults.exs` | Crash and fault injection into the snapshot code, on real RocksDB |
 | `probe.sh` | Breaks the specs on purpose, to check that the gates notice |
-| `stub_nif.c` | NIF library without functions, to load modules without building their native code |
 
 ## `tla/MempoolTipMC.tla`
 
