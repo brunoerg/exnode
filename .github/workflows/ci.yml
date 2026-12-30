@@ -30,6 +30,7 @@ jobs:
   format:
     name: Format & architecture ratchets
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: erlef/setup-beam@v1
@@ -42,8 +43,67 @@ jobs:
   formal:
     name: Formal verification (TLA+ & Lean 4)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      MIX_ENV: test
     steps:
       - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+
+      # The Lean tables come from pure functions, so this job builds exnode without
+      # Core, libbitcoin or RocksDB: MAKE=/bin/true skips the native builds, and
+      # stubs replace the NIFs that need those libraries.
+      - name: Cache Mix deps and build (no NIFs)
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: formal-no-nifs-${{ runner.os }}-${{ hashFiles('.tool-versions') }}-${{ hashFiles('mix.lock') }}
+
+      # Every dependency in mix.lock but rocksdb; add new ones here.
+      - name: Fetch and compile dependencies except RocksDB
+        env:
+          MAKE: /bin/true
+        run: |
+          mix deps.get
+          mix deps.compile elixir_make jason mime telemetry plug_crypto plug hpax \
+            thousand_island websock bandit stream_data lib_secp256k1 bitcoin_script
+
+      # Modules load their NIF at compile time, when another module calls them.
+      - name: Build lightweight and stub NIFs
+        run: |
+          mkdir -p priv/native
+          for n in sort overlay bitset fadvise; do make "$PWD/priv/native/${n}_nif.so"; done
+          ERTS_INC="$(erl -noshell -eval 'io:format("~ts/erts-~ts/include", [code:root_dir(), erlang:system_info(version)]), halt().')"
+          stub() { cc -shared -fPIC -I"$ERTS_INC" -DMOD="$2" scripts/ci/stub_nif.c -o "priv/native/$1.so"; }
+          stub kernel_nif Elixir.Exnode.Kernel
+          stub secp_nif Elixir.Exnode.Crypto.Secp
+          stub bulk_ibd_nif Elixir.Exnode.BulkIBD.Native
+
+      # No --warnings-as-errors: without RocksDB its modules are undefined. The
+      # test job compiles with it.
+      - name: Check generated Lean tables
+        env:
+          MAKE: /bin/true
+        run: |
+          mix do compile --no-deps-check + exnode.export_formal_tables --check
+          test ! -e _build/test/lib/rocksdb
+
+      # The script runs mix itself, which would build RocksDB without the wrapper.
+      - name: Check model sync
+        env:
+          MAKE: /bin/true
+        run: |
+          mkdir -p "$RUNNER_TEMP/mix-shim"
+          printf '#!/bin/sh\nexec "%s" do compile --no-deps-check + "$@"\n' "$(command -v mix)" > "$RUNNER_TEMP/mix-shim/mix"
+          chmod +x "$RUNNER_TEMP/mix-shim/mix"
+          PATH="$RUNNER_TEMP/mix-shim:$PATH" elixir scripts/check_model_sync.exs
+          test ! -e _build/test/lib/rocksdb
 
       - uses: actions/setup-java@v4
         with:
@@ -75,9 +135,50 @@ jobs:
           lake-package-directory: formal/lean
           build: true
 
+      # `lake build` only warns about sorry, and accepts axioms and native_decide.
+      - name: Lean hygiene and axiom check
+        shell: bash
+        working-directory: formal/lean
+        run: |
+          rc=0
+          grep -nE '\b(sorry|admit|native_decide)\b|^axiom\b' ExnodeFormal.lean ExnodeFormal/*.lean || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::sorry, admit, native_decide or axiom in the Lean sources (grep exit $rc)"
+            exit 1
+          fi
+
+          # Ask Lean for the axioms of every theorem. One that is declared in a form
+          # the first pattern misses fails the count instead of being skipped.
+          code="$(sed 's/--.*//' ExnodeFormal/Proofs.lean)"
+          names="$(sed -nE 's/^theorem ([^[:space:]:({]+).*/\1/p' <<<"$code")"
+          total="$(grep -cE '\btheorem\b' <<<"$code")"
+          if [ "$(wc -w <<<"$names")" -ne "$total" ]; then
+            echo "::error::Proofs.lean has $total theorems, but not all start a line with 'theorem <name>'"
+            exit 1
+          fi
+          {
+            echo "import ExnodeFormal"
+            echo "open ExnodeFormal"
+            sed 's/^/#print axioms /' <<<"$names"
+          } > "$RUNNER_TEMP/axioms.lean"
+          lake env lean "$RUNNER_TEMP/axioms.lean" | tee "$RUNNER_TEMP/axioms.out"
+
+          # Only Lean's three standard axioms are fine: not sorryAx, and not
+          # Lean.ofReduceBool (native_decide). Long lists span several lines.
+          reports="$(grep -cE "' (does not depend on any axioms|depends on axioms: )" "$RUNNER_TEMP/axioms.out" || true)"
+          bad="$(tr '\n' ' ' < "$RUNNER_TEMP/axioms.out" | { grep -oE 'axioms: \[[^]]*\]' || true; } |
+            sed -E 's/^axioms: \[//; s/\]$//' | tr -s ', ' '\n' |
+            { grep -vxE 'propext|Classical\.choice|Quot\.sound|' || true; } | sort -u | tr '\n' ' ')"
+          if [ "$reports" -ne "$total" ] || [ -n "$bad" ]; then
+            echo "::error::$reports of $total theorems checked, forbidden axioms: ${bad:-none}"
+            exit 1
+          fi
+          echo "$total theorems use only standard axioms"
+
   test:
     name: Build, ratchets, sanitizers, and test
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       MIX_ENV: test
     steps:
@@ -228,6 +329,7 @@ jobs:
   test-macos:
     name: Build and test (macOS)
     runs-on: macos-15
+    timeout-minutes: 60
     env:
       MIX_ENV: test
       # Erlang/OTP is built from source by mise (kerl); cached afterwards.

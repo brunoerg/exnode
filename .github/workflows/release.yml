@@ -22,6 +22,7 @@ jobs:
   build:
     name: Build (${{ matrix.run }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       matrix:
         run: [a, b]
@@ -38,6 +39,7 @@ jobs:
     name: Compare
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
       - name: Both builds are identical

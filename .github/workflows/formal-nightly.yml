@@ -1,0 +1,50 @@
+name: Formal verification (nightly)
+
+# The TLA+ specs with larger bounds (formal/tla/nightly). The formal job in ci.yml
+# checks the default bounds on every pull request.
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Keep in step with ci.yml.
+  TLA_VERSION: v1.7.4
+  TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+
+jobs:
+  tla-large:
+    name: TLA+ specs with large bounds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache TLA+ tools
+        id: tla-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/tla2tools.jar
+          key: tla2tools-${{ env.TLA_VERSION }}-${{ env.TLA_SHA256 }}
+
+      - name: Download pinned tla2tools.jar
+        if: steps.tla-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache
+          curl -fsSL -o .cache/tla2tools.jar \
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+
+      - name: Verify tla2tools.jar checksum and run TLC specs
+        env:
+          JDK_JAVA_OPTIONS: -Xmx4g
+        run: |
+          echo "${TLA_SHA256}  .cache/tla2tools.jar" | sha256sum -c -
+          bash scripts/run_tla.sh --nightly .cache/tla2tools.jar
