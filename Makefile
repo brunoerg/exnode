@@ -142,7 +142,7 @@ $(PRIV)/shadow_validator: native/shadow_validator/shadow_validator.c $(KERNEL_IN
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -std=c11 -D_POSIX_C_SOURCE=200809L -I$(KERNEL_INC) $< -o $@ $(HARDEN_LDFLAGS) -L$(KERNEL_LIB) -lbitcoinkernel -Wl,-rpath,'$(KERNEL_RPATH)'
 
 libbitcoin:
-	@test -d "$(LIBBITCOIN_DIR)/builds/cmake" || { echo "no libbitcoin-system in $(LIBBITCOIN_DIR) (see README)" >&2; exit 1; }
+	@test -d "$(LIBBITCOIN_DIR)/builds/cmake" || { echo "no libbitcoin-system in $(LIBBITCOIN_DIR) (see docs/building.md)" >&2; exit 1; }
 ifeq ($(LIBBITCOIN_SECP),external)
 	cmake -S $(CORE_DIR)/src/secp256k1 -B $(LIBBITCOIN_SECP_BUILD) \
 	  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \

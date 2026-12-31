@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  # Pinned Bitcoin Core (see README "Building").
+  # Pinned Bitcoin Core (see docs/building.md).
   CORE_TAG: v32.1
   CORE_COMMIT: f0de87f040621468b956f01f526a43a010310501
   # Pinned libbitcoin-system, for the optional script engine.
