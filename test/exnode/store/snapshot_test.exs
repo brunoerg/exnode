@@ -1285,23 +1285,68 @@ defmodule Exnode.Store.SnapshotTest do
 
   @doc false
   # Logger handlers run in the process that logs, so this stops the restore there.
+  # Any failure is sent back to `pid` because `:logger` catches and swallows
+  # exceptions raised inside a handler.
   def log(%{msg: {:string, msg}, meta: %{pid: pid}}, %{config: %{pid: pid} = config}) do
     if IO.chardata_to_string(msg) =~ config.at do
-      {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "pid=,args="])
+      try do
+        target = Path.expand(config.lock_path)
 
-      for line <- String.split(out, "\n"), String.contains?(line, config.lock_path) do
-        [os_pid | _] = String.split(line)
-        System.cmd("kill", ["-KILL", os_pid])
+        {owner, os_pid} =
+          Enum.find_value(Process.get_keys(), fn
+            {FileLock, owner} ->
+              case lock_helper(owner) do
+                {os_pid, cmd} -> if String.contains?(cmd, target), do: {owner, os_pid}
+                nil -> nil
+              end
+
+            _ ->
+              nil
+          end) || raise "no live lock helper found for #{target}"
+
+        mon = Process.monitor(owner)
+        {_, 0} = System.cmd("kill", ["-KILL", "#{os_pid}"])
+
+        receive do
+          {:DOWN, ^mon, :process, ^owner, _} -> :ok
+        after
+          15_000 ->
+            Process.demonitor(mon, [:flush])
+            raise "lock owner #{inspect(owner)} did not exit after killing helper #{os_pid}"
+        end
+
+        send(pid, {:tree, tree(config.dir)})
+      catch
+        kind, reason ->
+          send(pid, {:handler_error, kind, reason, __STACKTRACE__})
       end
-
-      # The lock's owner exits once it has noticed.
-      owners = for {FileLock, owner} <- Process.get_keys(), do: owner
-      Exnode.Test.Wait.wait_until(fn -> not Enum.all?(owners, &Process.alive?/1) end)
-      send(pid, {:tree, tree(config.dir)})
     end
   end
 
   def log(_event, _config), do: :ok
+
+  # The helper of the lock owned by `owner`: its OS pid and command line.
+  # The owner is linked to the port that runs the helper.
+  defp lock_helper(owner) do
+    with {:links, links} <- Process.info(owner, :links),
+         port when is_port(port) <- Enum.find(links, &is_port/1),
+         {:os_pid, os_pid} <- Port.info(port, :os_pid) do
+      {os_pid, helper_cmdline(os_pid)}
+    else
+      _ -> nil
+    end
+  end
+
+  defp helper_cmdline(os_pid) do
+    proc = "/proc/#{os_pid}/cmdline"
+
+    if File.exists?(proc) do
+      proc |> File.read!() |> String.replace(<<0>>, " ")
+    else
+      {out, 0} = System.cmd("ps", ["-ww", "-p", "#{os_pid}", "-o", "args="])
+      out
+    end
+  end
 
   # Runs `fun` and kills the helper of `store_dir`'s lock when `at` is logged;
   # `dir` must not change after that.
@@ -1312,7 +1357,18 @@ defmodule Exnode.Store.SnapshotTest do
 
     try do
       capture_log(fn ->
-        err = assert_raise Exnode.StorageError, fun
+        err =
+          try do
+            assert_raise Exnode.StorageError, fun
+          after
+            receive do
+              {:handler_error, kind, reason, stack} ->
+                :erlang.raise(kind, reason, stack)
+            after
+              0 -> :ok
+            end
+          end
+
         assert err.reason == {:store_lock_lost, Guard.os_lock_path(store_dir)}
       end)
     after

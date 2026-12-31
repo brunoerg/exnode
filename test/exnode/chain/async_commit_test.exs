@@ -3,6 +3,7 @@ defmodule Exnode.Chain.AsyncCommitTest do
 
   alias Exnode.{Archive, ChainParams}
   alias Exnode.Chain.{Headers, State}
+  alias Exnode.Node.Runtime
   alias Exnode.Replay.Seed
   alias Exnode.Store.{FileLock, Guard, KV, Snapshot}
   alias Exnode.Test.{Fifo, SpendChain}
@@ -185,11 +186,20 @@ defmodule Exnode.Chain.AsyncCommitTest do
 
     wait_until(fn -> State.tip(n1.chain_state).height >= 40 end, 10_000)
     # Brutal kill mid-batch/mid-async-commit!
+    os_lock = Runtime.kv(name1).guard.os_lock
+    lock_owner = os_lock.owner
     ref = Process.monitor(sup1)
-    rt_ref = Process.monitor(Process.whereis(n1.runtime))
+    lock_ref = Process.monitor(lock_owner)
     Process.exit(sup1, :kill)
     assert_receive {:DOWN, ^ref, :process, ^sup1, :killed}, 5_000
-    assert_receive {:DOWN, ^rt_ref, :process, _, _}, 5_000
+
+    # Two holders of store.lock can outlive the supervisor: the chain state, which
+    # traps exits and holds it until its terminate/2 returns, and the flush worker,
+    # which is not linked to the node and holds it while it writes. The owner exits
+    # once all holders are gone and RocksDB is closed.
+    assert_receive {:DOWN, ^lock_ref, :process, ^lock_owner, :normal}, 15_000
+    # It also exits normally if the lock helper died, which is not a release.
+    refute FileLock.lost?(os_lock)
 
     # Dirty lock must exist and restore cleanly via Snapshot.restore!
     assert {:dirty, _} = Guard.inspect_lock(chain_dir)

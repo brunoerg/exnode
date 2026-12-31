@@ -751,14 +751,17 @@ defmodule Exnode.P2P.TxRelayConcurrencyTest do
        <<1::256>>}
     )
 
+    # The block makes the relay send itself :orphan_work, which can land behind
+    # the first of these calls but not behind the second.
     _ = :sys.get_state(relay)
+    st = :sys.get_state(relay)
 
     # Mempool is busy: TxRelay must stop after the first busy rejection rather
     # than tight-looping all 4 peers, and must keep all 4 orphans queued.
     assert BusyOrphanMempool.calls(mp) == 1
-    assert length(TxRelay.orphans(relay)) == 4
-    st = :sys.get_state(relay)
+    refute st.orphan_work_scheduled
     assert MapSet.size(st.orphan_work_set) == 4
+    assert length(TxRelay.orphans(relay)) == 4
 
     # Once Mempool is no longer busy, triggering a verdict/tick resumes and
     # drains all 4 orphans.
