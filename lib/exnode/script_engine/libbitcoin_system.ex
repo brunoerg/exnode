@@ -9,7 +9,7 @@ defmodule Exnode.ScriptEngine.LibbitcoinSystem do
   `config :exnode, script_engine: Exnode.ScriptEngine.LibbitcoinSystem`.
 
   The NIF is optional: `make libbitcoin` builds the library and the next
-  `mix compile` the NIF (README "libbitcoin-system script engine"). Without it
+  `mix compile` the NIF (docs/building.md). Without it
   `available?/0` is false and a node refuses to start with this engine.
 
   The arguments and results match `Exnode.Kernel`: `flags` is the

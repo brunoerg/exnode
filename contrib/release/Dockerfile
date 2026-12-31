@@ -1,5 +1,5 @@
-# Reproducible release build: contrib/release/build.sh runs it and README
-# "Reproducible release" explains it. Every input is pinned: the base image by
+# Reproducible release build: contrib/release/build.sh runs it and
+# docs/building.md explains it. Every input is pinned: the base image by
 # digest, Debian packages by snapshot date, and each download by hash. The
 # build runs under fixed paths (/src, /build, /opt) with SOURCE_DATE_EPOCH set
 # from the commit, so its output does not depend on the machine, the checkout

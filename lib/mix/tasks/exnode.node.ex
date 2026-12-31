@@ -18,7 +18,7 @@ defmodule Mix.Tasks.Exnode.Node do
   automatic handover to `Exnode.Node` for `M + 1 .. tip`; requires
   `--sync-mode milestone` and `--milestone`, incompatible with `--shadow`),
   `--script-engine kernel|bitcoin-script|libbitcoin-system` (default `kernel`;
-  the last needs its optional library, see README),
+  the last needs its optional library, see docs/building.md),
   `--shadow` (cross-check every verdict with Core's engine),
   `--no-halt-on-divergence`.
 
