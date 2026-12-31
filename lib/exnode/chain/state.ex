@@ -1513,13 +1513,9 @@ defmodule Exnode.Chain.State do
       end
     else
       if st.flushing != nil do
-        %{mref: mref} = st.flushing
-
-        receive do
-          {:DOWN, ^mref, :process, _, _} -> :ok
-        after
-          30_000 -> Process.demonitor(mref, [:flush])
-        end
+        # The worker is not killed: it holds the lock while it writes.
+        %{pid: pid, mref: mref} = st.flushing
+        await_down(renew_monitor(pid, mref), 30_000)
       end
 
       Logger.warning(
@@ -2505,21 +2501,40 @@ defmodule Exnode.Chain.State do
     pending_apre =
       for {_, %{apre: {:pending, _tag, pid, mref}}} <- plan.items, do: {pid, mref}
 
-    for {pid, _mref} <- pending_apre, do: Process.exit(pid, :kill)
-
     if wait? do
-      for {_pid, mref} <- pending_apre do
-        receive do
-          {:DOWN, ^mref, :process, _, _} -> :ok
-        after
-          5_000 -> Process.demonitor(mref, [:flush])
+      refs =
+        for {pid, mref} <- pending_apre do
+          ref = renew_monitor(pid, mref)
+          Process.exit(pid, :kill)
+          ref
         end
-      end
+
+      for ref <- refs, do: await_down(ref, 5_000)
     else
-      for {_pid, mref} <- pending_apre, do: Process.demonitor(mref, [:flush])
+      for {pid, mref} <- pending_apre do
+        Process.exit(pid, :kill)
+        Process.demonitor(mref, [:flush])
+      end
     end
 
     %{st | plan: nil, a: Archive.clear_last_commit(st.a)}
+  end
+
+  # When a callback exits, `terminate/2` gets the state from before it, whose
+  # monitors the callback may have removed or whose `:DOWN` it may have taken:
+  # waiting on such a ref runs to the timeout, with store.lock held. A new
+  # monitor on a dead pid delivers `:noproc` at once (see `Prefetch.stop/2`).
+  defp renew_monitor(pid, mref) do
+    Process.demonitor(mref, [:flush])
+    Process.monitor(pid)
+  end
+
+  defp await_down(ref, timeout) do
+    receive do
+      {:DOWN, ^ref, :process, _, _} -> :ok
+    after
+      timeout -> Process.demonitor(ref, [:flush])
+    end
   end
 
   defp maybe_clear_last_commit(%__MODULE__{a: %Archive{last_commit: nil}} = st), do: st

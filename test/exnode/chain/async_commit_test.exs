@@ -193,8 +193,10 @@ defmodule Exnode.Chain.AsyncCommitTest do
     Process.exit(sup1, :kill)
     assert_receive {:DOWN, ^ref, :process, ^sup1, :killed}, 5_000
 
-    # The flush worker is not linked to the node and keeps store.lock while it
-    # writes. The owner exits once all holders are gone and RocksDB is closed.
+    # Two holders of store.lock can outlive the supervisor: the chain state, which
+    # traps exits and holds it until its terminate/2 returns, and the flush worker,
+    # which is not linked to the node and holds it while it writes. The owner exits
+    # once all holders are gone and RocksDB is closed.
     assert_receive {:DOWN, ^lock_ref, :process, ^lock_owner, :normal}, 15_000
     # It also exits normally if the lock helper died, which is not a release.
     refute FileLock.lost?(os_lock)
