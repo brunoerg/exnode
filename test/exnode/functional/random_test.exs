@@ -54,6 +54,20 @@ defmodule Exnode.Functional.RandomTest do
     end
   end
 
+  @interop_programs [
+    # Restarted OS node rolls back a block, then gets an equal-work fork before
+    # fetching the base tip that its miner just announced.
+    [{:restart, 0}, {:fork, 0, 3, 1, 0}]
+  ]
+
+  for {program, i} <- Enum.with_index(@interop_programs, 1) do
+    @program program
+    @tag :interop
+    test "exnode and Core agree with the model: program #{i}", ctx do
+      Random.run(ctx, [:exnode_os, :core, :exnode], @program)
+    end
+  end
+
   @tag :interop
   property "Core nodes agree with the model: it is right", ctx do
     check all(program <- Random.program(), max_runs: runs(4), max_shrinking_steps: 20) do

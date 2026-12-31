@@ -60,13 +60,18 @@ defmodule Exnode.Lab.Peer do
     sock = FakePeer.dial(node.port, handshake: false)
     {:ok, {_, local_port}} = :inet.sockname(sock)
 
+    chain = Keyword.get(opts, :chain)
+
     st = %{
       sock: sock,
       node: node,
       local_port: local_port,
       name: Keyword.fetch!(opts, :name),
       timeline: Keyword.fetch!(opts, :timeline),
-      chain: Keyword.get(opts, :chain),
+      chain: chain,
+      # Keep blocks from earlier chains too: a node that saw an equal-work tip
+      # before a new announce can still ask for it by hash.
+      blocks: chain_blocks(chain),
       txs:
         opts
         |> Keyword.get(:txs, [])
@@ -98,7 +103,8 @@ defmodule Exnode.Lab.Peer do
 
   def handle_call({:announce, chain}, _from, st) do
     locator = if st.chain, do: [Chain.tip(st.chain).hash], else: []
-    {:reply, :ok, announce_headers(%{st | chain: chain}, locator)}
+    blocks = Map.merge(st.blocks, chain_blocks(chain))
+    {:reply, :ok, announce_headers(%{st | chain: chain, blocks: blocks}, locator)}
   end
 
   def handle_call({:find, fun}, _from, st) do
@@ -175,9 +181,8 @@ defmodule Exnode.Lab.Peer do
     blocks =
       for %{type: type, hash: hash} <- items,
           type in [:block, :cmpct_block],
-          chain = st.chain,
           not MapSet.member?(st.withhold, hash),
-          block = Chain.block(chain, hash),
+          block = st.blocks[hash],
           do: {type, block}
 
     st = push(st, txs ++ Enum.map(blocks, &block_msg/1))
@@ -185,6 +190,11 @@ defmodule Exnode.Lab.Peer do
   end
 
   defp react(st, _msg), do: st
+
+  defp chain_blocks(nil), do: %{}
+
+  defp chain_blocks(%Chain{blocks: blocks}),
+    do: Map.new(blocks, fn {_height, block} -> {block.header.hash, block} end)
 
   defp announce_headers(st, locator) do
     case Chain.headers_after(st.chain, locator) do
