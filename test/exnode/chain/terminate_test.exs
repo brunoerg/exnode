@@ -95,15 +95,19 @@ defmodule Exnode.Chain.TerminateTest do
     Exnode.Test.Wait.wait_until(fn -> :sys.get_state(cs).flushing != nil end)
     st = :sys.get_state(cs)
     assert Archive.committed_tip(st.a).height == 0
-    Map.merge(ctx, %{worker: st.flushing.pid, segment: segment})
+    witness = Path.join(st.a.segs.witness.dir, "00000.seg")
+    Map.merge(ctx, %{worker: st.flushing.pid, segment: segment, witness: witness})
   end
 
   test "a crash on a failed flush does not wait for the finished worker", %{tmp_dir: dir} do
-    %{cs: cs, ref: ref, worker: worker, segment: segment} = start_flushing(dir)
+    %{cs: cs, ref: ref, worker: worker, segment: segment, witness: witness} = start_flushing(dir)
     worker_ref = Process.monitor(worker)
 
-    # A pipe cannot be fsynced: the worker reports the error and exits. The
-    # callback that gets the report demonitors the worker, then raises.
+    # Remove a segment the worker has not opened yet (:witness follows :outputs
+    # in a.segs) so run_flush_io fails with :enoent on every OS. Relying on
+    # fsync(2) failing on the FIFO only works on Linux: on macOS fsync on a
+    # FIFO returns 0, so the flush succeeds and the chain state never crashes.
+    File.rm!(witness)
     Fifo.release(segment)
     assert_receive {:DOWN, ^worker_ref, :process, ^worker, :normal}, 10_000
     assert_receive {:DOWN, ^ref, :process, ^cs, reason}, @limit
