@@ -51,6 +51,19 @@ defmodule Exnode.Functional.LabTest do
     assert_tip(net.a, longer)
   end
 
+  scenario "a peer still serves earlier blocks after announcing an equal-work fork", @one_node do
+    base = Chain.mine(Chain.new(), 5)
+    fork = base |> Chain.fork(2, "b") |> Chain.mine(3)
+
+    # Announce base, then immediately announce an equal-work fork before the
+    # node downloads base: the node keeps its first-seen header tip (base)
+    # and requests base's blocks from the same peer.
+    peer = peer(net.a, chain: base)
+    announce(peer, fork)
+    tick(net)
+    assert_tip(net.a, base)
+  end
+
   # An hour after genesis: out of IBD, when blocks are announced.
   @t0 @regtest.genesis.header.time + 3600
 
