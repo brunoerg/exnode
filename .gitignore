@@ -33,3 +33,5 @@ exnode-*.tar
 /dist/
 /.cache/
 /formal/lean/.lake/
+/.nix-mix/
+/.nix-hex/
